@@ -58,7 +58,7 @@ function render(state){
       state.passkeys.map(k=>'<p>패스키 …'+esc(k.id_suffix)+' · '+esc(when(k.created_at))+
         ' <button data-action="revoke-passkey" data-id="'+esc(k.id)+'">패스키 철회</button></p>').join(''):'')+
     '<button data-action="logout">로그아웃</button></section>'+
-    (state.transfers?.length?'<section><h2>등록 PC 간 파일 전송</h2><p>파일 1개씩, 최대 8 MiB. 원본 경로와 해시 확인 뒤에만 패스키로 승인합니다.</p>'+
+    (state.transfers?.length?'<section><h2>등록 PC 간 파일 전송</h2><p>파일별 설정된 크기 한도 내에서 전송합니다. 원본 경로와 해시 확인 뒤에만 패스키로 승인합니다.</p>'+
       state.transfers.map(t=>'<article><h3>'+esc(t.source_device)+' → '+esc(t.target_device)+'</h3><p>원본: <code>'+esc(t.source_path)+
         '</code> · 크기: '+esc(t.size_bytes??'확인 중')+' bytes · SHA-256: <code>'+esc(t.sha256??'확인 중')+
         '</code></p><p>상태: '+esc(t.state)+' · 송신 에이전트: '+(t.source_agent_online?'온라인':'오프라인')+
