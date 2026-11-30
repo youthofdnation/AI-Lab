@@ -1,4 +1,4 @@
-/** Exact 1Q -> EEM transfer tools and agent task API. Owner approval is browser-only. */
+/** Exact registered-device transfer tools and agent task API. Owner approval is browser-only. */
 import {TenantDirectory} from './tenant-artifact-core.mjs';
 import {TransferIntents} from './transfer-intents.mjs';
 import {publicError} from './long-job-http.mjs';
@@ -14,7 +14,7 @@ async function body(request){
   try{const value=JSON.parse(raw);exact(value,Object.keys(value));return value;}catch{throw Error('INVALID_BODY');}
 }
 const TOOLS=[
-  {name:'rian_v2_request_transfer',description:'Prepare one exact file transfer from DESKTOP-1QGT8D6 to DESKTOP-EEMFO3L. Returns a request ID; source inspection then separate owner passkey approval at the fixed permission center are required. Maximum 8 MiB. No shell or unrestricted file access.',inputSchema:{type:'object',properties:{source_device:{type:'string'},target_device:{type:'string'},source_path:{type:'string'},request_key:{type:'string'}},required:['source_device','target_device','source_path','request_key'],additionalProperties:false}},
+  {name:'rian_v2_request_transfer',description:'Prepare one exact file copy between two explicitly enrolled devices on an approved directed route in the same tenant. Returns a request ID; source inspection then separate owner passkey approval at the fixed permission center are required. Maximum 8 MiB. No shell or unrestricted file access.',inputSchema:{type:'object',properties:{source_device:{type:'string'},target_device:{type:'string'},source_path:{type:'string'},request_key:{type:'string'}},required:['source_device','target_device','source_path','request_key'],additionalProperties:false}},
   {name:'rian_v2_transfer_status',description:'Check exact transfer progress for this owner and OAuth connection. No approval can be given through this tool.',inputSchema:{type:'object',properties:{request_id:{type:'string'}},required:['request_id'],additionalProperties:false}},
   {name:'rian_v2_cancel_transfer',description:'Cancel one pending or active exact-file transfer; a delivered file remains in the approved destination inbox.',inputSchema:{type:'object',properties:{request_id:{type:'string'}},required:['request_id'],additionalProperties:false}}
 ];
@@ -49,7 +49,8 @@ export function createTransferHandler({directory,intents,publicOrigin}){
         return json({jsonrpc:'2.0',id,result});
       }
       if(actor.kind!=='agent')throw Error('ACCESS_DENIED');
-      if(path==='/v2/transfer-requests/next'&&method==='GET')return json(intents.next(actor));
+      const poll=/^\/v2\/transfer-requests\/next(?:\/(source|destination))?$/.exec(path);
+      if(poll&&method==='GET')return json(intents.next(actor,poll[1]||null));
       const m=/^\/v2\/transfer-requests\/([0-9a-f-]{36})\/(manifest|fail)$/.exec(path);
       if(!m||method!=='POST')return json({error:'NOT_FOUND'},404);
       const x=await body(request);
