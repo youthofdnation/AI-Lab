@@ -53,7 +53,7 @@ export class TransferIntents {
     (row.expires<=this.#now()?'EXPIRED':row.state):row.state;}
   #summary(row,{includePath=false}={}){
     let state=this.#state(row),transfer=null;
-    const seen=this.#store.db.prepare('SELECT device,seen FROM transfer_agent_seen WHERE tenant=? AND device IN (?,?)')
+    const seen=this.#store.db.prepare('SELECT device,role,seen FROM transfer_role_seen WHERE tenant=? AND ((device=? AND role=\'source\') OR (device=? AND role=\'destination\'))')
       .all(row.tenant,row.src,row.dst);
     const lastSeen=new Map(seen.map(x=>[x.device,x.seen]));
     if(row.transfer_id&&state==='TRANSFERRING'){
@@ -166,8 +166,8 @@ export class TransferIntents {
     }
     if((role==='source'&&!canSend)||(role==='destination'&&!canReceive)||
       !['source','destination'].includes(role))throw Error('ACCESS_DENIED');
-    this.#store.db.prepare('INSERT INTO transfer_agent_seen(tenant,device,seen) VALUES(?,?,?) ON CONFLICT(tenant,device) DO UPDATE SET seen=excluded.seen')
-      .run(actor.tenantId,actor.deviceId,this.#now());
+    this.#store.db.prepare('INSERT INTO transfer_role_seen(tenant,device,role,seen) VALUES(?,?,?,?) ON CONFLICT(tenant,device,role) DO UPDATE SET seen=excluded.seen')
+      .run(actor.tenantId,actor.deviceId,role,this.#now());
     const rows=this.#store.db.prepare("SELECT * FROM transfer_intents WHERE tenant=? AND (src=? OR dst=?) AND state IN ('INSPECTING','TRANSFERRING') AND expires>? ORDER BY created LIMIT 50")
       .all(actor.tenantId,actor.deviceId,actor.deviceId,this.#now());
     for(const row of rows){
