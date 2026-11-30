@@ -64,7 +64,8 @@ export class StagingSqlite {
         'CREATE TABLE IF NOT EXISTS transfer_intents (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, owner TEXT NOT NULL, client_ref TEXT NOT NULL, src TEXT NOT NULL, dst TEXT NOT NULL, source_path_cipher BLOB NOT NULL, source_path_iv BLOB NOT NULL, source_path_tag BLOB NOT NULL, name TEXT NOT NULL, request_key TEXT NOT NULL, state TEXT NOT NULL, size INTEGER, sha TEXT, transfer_id TEXT, error TEXT, created INTEGER NOT NULL, expires INTEGER NOT NULL, inspected INTEGER, approved INTEGER, UNIQUE(tenant,owner,request_key))',
         'CREATE INDEX IF NOT EXISTS idx_transfer_intents_agent ON transfer_intents(tenant,state,src,dst,created)',
         'CREATE TABLE IF NOT EXISTS transfer_agent_seen (tenant TEXT NOT NULL, device TEXT NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY(tenant,device))',
-        'CREATE TABLE IF NOT EXISTS transfer_role_seen (tenant TEXT NOT NULL, device TEXT NOT NULL, role TEXT NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY(tenant,device,role))'
+        'CREATE TABLE IF NOT EXISTS transfer_role_seen (tenant TEXT NOT NULL, device TEXT NOT NULL, role TEXT NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY(tenant,device,role))',
+        'CREATE TABLE IF NOT EXISTS transfer_batches (tenant TEXT NOT NULL, owner TEXT NOT NULL, request_key TEXT NOT NULL, spec_sha TEXT NOT NULL, request_ids TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(tenant,owner,request_key))'
       ];
       this.#db.exec(ddl.join(';')+';');
       const policyRequestColumns=this.#db.prepare('PRAGMA table_info(read_policy_requests)').all().map(c=>c.name);
@@ -125,6 +126,7 @@ export class StagingSqlite {
       this.db.prepare('DELETE FROM transfer_intents WHERE expires < ?').run(now-7*86400);
       this.db.prepare('DELETE FROM transfer_agent_seen WHERE seen < ?').run(now-7*86400);
       this.db.prepare('DELETE FROM transfer_role_seen WHERE seen < ?').run(now-7*86400);
+      this.db.prepare('DELETE FROM transfer_batches WHERE created < ?').run(now-7*86400);
       this.db.prepare('DELETE FROM approval_nonces WHERE expires <= ?').run(now);
       this.db.prepare('DELETE FROM owner_center_sessions WHERE expires <= ?').run(now);
       this.db.prepare('DELETE FROM owner_login_failures WHERE until <= ?').run(now);
