@@ -5,7 +5,7 @@ import {randomBytes,createHash} from 'node:crypto';
 import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {TenantDirectory,OwnerTransferApproval,ARTIFACT_CHUNK_BYTES} from './tenant-artifact-core.mjs';
+import {TenantDirectory,OwnerTransferApproval,ARTIFACT_CHUNK_BYTES,ARTIFACT_MAX_BYTES,ARTIFACT_LARGE_MAX_BYTES} from './tenant-artifact-core.mjs';
 import {OwnerJobApproval,validateJobAction} from './tenant-job-policy.mjs';
 import {StagingSqlite} from './staging-sqlite.mjs';
 import {DurableTenantArtifactBroker} from './durable-tenant-artifacts.mjs';
@@ -13,20 +13,20 @@ import {DurableTenantJobQueue} from './durable-tenant-jobs.mjs';
 import {createStagingArtifactHandler} from './tenant-artifact-http.mjs';
 
 const sha=b=>createHash('sha256').update(b).digest('hex');
-function fixture(t) {
+function fixture(t,{maxBytes=ARTIFACT_MAX_BYTES}={}) {
  const dir=mkdtempSync(join(tmpdir(),'rian-stage-')),file=join(dir,'state.db');
  const key=randomBytes(32).toString('hex'),tkn=Object.fromEntries(['oa','ob','sa','ta','sb','tb'].map(x=>[x,randomBytes(40).toString('base64url')]));
  const directory=new TenantDirectory({devices:[{id:'A1',tenantId:'A'},{id:'A2',tenantId:'A'},{id:'B1',tenantId:'B'},{id:'B2',tenantId:'B'}],
   principals:[['oa','A','owner'],['sa','A','agent','A1'],['ta','A','agent','A2'],['ob','B','owner'],['sb','B','agent','B1'],['tb','B','agent','B2']]
    .map(([id,tenantId,kind,deviceId])=>({id,tenantId,kind,...(deviceId?{deviceId}:{}),tokenSha256:sha(tkn[id])}))});
  const actors=Object.fromEntries(Object.keys(tkn).map(x=>[x,directory.authenticate('Bearer '+tkn[x])]));
- const approval=new OwnerTransferApproval(randomBytes(64).toString('hex'));
+ const approval=new OwnerTransferApproval(randomBytes(64).toString('hex'),{maxBytes});
  const jobApproval=new OwnerJobApproval(randomBytes(64).toString('hex'));
  let timestamp=1763600400000;
  let store;
  function open(){
   store=new StagingSqlite({filename:file,encryptionKeyHex:key});
-  return {store,broker:new DurableTenantArtifactBroker({directory,approval,store,clock:()=>timestamp}),jobs:new DurableTenantJobQueue({directory,approval:jobApproval,store,clock:()=>timestamp})};
+  return {store,broker:new DurableTenantArtifactBroker({directory,approval,store,clock:()=>timestamp,maxBytes}),jobs:new DurableTenantJobQueue({directory,approval:jobApproval,store,clock:()=>timestamp})};
  }
  function close(){if(store){store.close();store=null;}}
  t.after(()=>{close();rmSync(dir,{recursive:true,force:true})});
@@ -167,4 +167,28 @@ test('audit records only IDs/action types, not job args, file contents or bearer
  jobs.enqueue({actor:f.actors.oa,deviceId:'A1',action:'read_file',args:{path:'Documents/private-path.txt'},requestKey:'Z'.repeat(24)});
  const rows=store.db.prepare('SELECT tenant,actor,action FROM audit ORDER BY id').all();
  assert(rows.length>=2);assert(rows.every(x=>!JSON.stringify(x).includes('private')&&!JSON.stringify(x).includes(f.tkn.oa)));
+});
+
+test('large-file opt-in: full encrypted chunk round trip above default limit and bounded reservation',t=>{
+ const legacy=fixture(t),{broker:legacyBroker}=legacy.open();
+ const bytes=Buffer.alloc(ARTIFACT_MAX_BYTES+17,0x53);
+ assert.throws(()=>legacy.begin(legacyBroker,bytes),/INVALID_MANIFEST|INVALID_GRANT/);
+ const f=fixture(t,{maxBytes:ARTIFACT_LARGE_MAX_BYTES}),{broker,store}=f.open();
+ const m=f.begin(broker,bytes);
+ assert.equal(m.sizeBytes,bytes.length);
+ for(let i=0;i<m.totalChunks;i++)f.upload(broker,f.actors.sa,m.transferId,i,bytes.subarray(i*ARTIFACT_CHUNK_BYTES,(i+1)*ARTIFACT_CHUNK_BYTES));
+ assert.equal(broker.finalize(f.actors.sa,m.transferId).state,'READY');
+ const h=createHash('sha256');
+ for(let i=0;i<m.totalChunks;i++)h.update(Buffer.from(broker.download({actor:f.actors.ta,transferId:m.transferId,index:i}).base64,'base64'));
+ assert.equal(h.digest('hex'),sha(bytes));
+ // Reservation is global within the opt-in service, even across tenants.
+ const cap=Buffer.alloc(ARTIFACT_LARGE_MAX_BYTES);
+ assert.throws(()=>f.begin(broker,cap,'B'),/TRANSFER_STORAGE_QUOTA_EXCEEDED/);
+ assert.equal(broker.acknowledge({actor:f.actors.ta,transferId:m.transferId,receivedSha256:sha(bytes)}).state,'DELIVERED');
+ assert.equal(store.db.prepare('SELECT COUNT(*) n FROM transfer_chunks').get().n,0);
+ const limit=f.begin(broker,cap,'B');
+ assert.equal(limit.sizeBytes,ARTIFACT_LARGE_MAX_BYTES);
+ assert.throws(()=>f.begin(broker,Buffer.from('x'),'A'),/TRANSFER_STORAGE_QUOTA_EXCEEDED/);
+ broker.cancel(f.actors.ob,limit.transferId);
+ assert.throws(()=>f.grant(Buffer.alloc(ARTIFACT_LARGE_MAX_BYTES+1)),/INVALID_GRANT/);
 });
