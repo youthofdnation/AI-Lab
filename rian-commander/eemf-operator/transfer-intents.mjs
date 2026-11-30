@@ -1,6 +1,6 @@
 /** One-passkey, exact-path transfer requests over the existing encrypted broker. */
 import {randomBytes,randomUUID} from 'node:crypto';
-import {TenantDirectory,OwnerTransferApproval,ARTIFACT_MAX_BYTES} from './tenant-artifact-core.mjs';
+import {TenantDirectory,OwnerTransferApproval,ARTIFACT_MAX_BYTES,validateArtifactLimit} from './tenant-artifact-core.mjs';
 import {DurableTenantArtifactBroker} from './durable-tenant-artifacts.mjs';
 import {StagingSqlite} from './staging-sqlite.mjs';
 
@@ -27,18 +27,19 @@ export function safeTransferPath(value){
 }
 
 export class TransferIntents {
-  #store;#directory;#approval;#broker;#pairs;#clock;
-  constructor({store,directory,approval,broker,allowedPairs,clock=()=>Date.now()}){
+  #store;#directory;#approval;#broker;#pairs;#clock;#maxBytes;
+  constructor({store,directory,approval,broker,allowedPairs,clock=()=>Date.now(),maxBytes=ARTIFACT_MAX_BYTES}){
     if(!(store instanceof StagingSqlite)||!(directory instanceof TenantDirectory)||
       !(approval instanceof OwnerTransferApproval)||!(broker instanceof DurableTenantArtifactBroker)||
       !Array.isArray(allowedPairs)||!allowedPairs.length)throw Error('INVALID_TRANSFER_CONFIG');
     this.#store=store;this.#directory=directory;this.#approval=approval;this.#broker=broker;
-    this.#clock=clock;this.#pairs=new Set(allowedPairs.map(p=>{
+    this.#clock=clock;this.#maxBytes=validateArtifactLimit(maxBytes);this.#pairs=new Set(allowedPairs.map(p=>{
       if(!p||typeof p.sourceDeviceId!=='string'||typeof p.targetDeviceId!=='string'||
         p.sourceDeviceId===p.targetDeviceId)throw Error('INVALID_TRANSFER_PAIR');
       return JSON.stringify([p.sourceDeviceId,p.targetDeviceId]);
     }));
   }
+  get maxBytes(){return this.#maxBytes;}
   #now(){return Math.floor(this.#clock()/1000);}
   #row(actor,id){
     this.#directory.assertActor(actor);
@@ -65,7 +66,7 @@ export class TransferIntents {
     }
     return {request_id:row.id,state,source_device:row.src,target_device:row.dst,name:row.name,
       ...(includePath?{source_path:this.#path(row)}:{}),size_bytes:row.size,sha256:row.sha,
-      transfer_id:row.transfer_id,transfer_state:transfer?.state??null,
+      max_file_bytes:this.#maxBytes,transfer_id:row.transfer_id,transfer_state:transfer?.state??null,
       uploaded_chunks:transfer?.uploadedChunks??null,total_chunks:transfer?.totalChunks??null,
       error:row.error,expires_at:row.expires,created_at:row.created,
       source_agent_last_seen_at:lastSeen.get(row.src)??null,target_agent_last_seen_at:lastSeen.get(row.dst)??null,
@@ -100,7 +101,7 @@ export class TransferIntents {
   manifest({actor,id,sizeBytes,sha256,name}){
     const row=this.#row(actor,id);this.#directory.assertAgent(actor,row.tenant,row.src);
     if(this.#state(row)!=='INSPECTING'&&this.#state(row)!=='AWAITING_APPROVAL')throw Error('INSPECTION_NOT_PENDING');
-    if(name!==row.name||!Number.isSafeInteger(sizeBytes)||sizeBytes<1||sizeBytes>ARTIFACT_MAX_BYTES||
+    if(name!==row.name||!Number.isSafeInteger(sizeBytes)||sizeBytes<1||sizeBytes>this.#maxBytes||
       typeof sha256!=='string'||!SHA.test(sha256))throw Error('INVALID_MANIFEST');
     return this.#store.transaction(()=>{
       const fresh=this.#row(actor,id);
