@@ -36,7 +36,7 @@ export class TransferIntents {
     this.#clock=clock;this.#pairs=new Set(allowedPairs.map(p=>{
       if(!p||typeof p.sourceDeviceId!=='string'||typeof p.targetDeviceId!=='string'||
         p.sourceDeviceId===p.targetDeviceId)throw Error('INVALID_TRANSFER_PAIR');
-      return p.sourceDeviceId+'>'+p.targetDeviceId;
+      return JSON.stringify([p.sourceDeviceId,p.targetDeviceId]);
     }));
   }
   #now(){return Math.floor(this.#clock()/1000);}
@@ -77,7 +77,7 @@ export class TransferIntents {
     this.#directory.assertOwner(actor);
     this.#directory.assertDevice(actor.tenantId,sourceDeviceId);
     this.#directory.assertDevice(actor.tenantId,targetDeviceId);
-    if(!this.#pairs.has(sourceDeviceId+'>'+targetDeviceId))throw Error('TRANSFER_PAIR_NOT_ALLOWED');
+    if(!this.#pairs.has(JSON.stringify([sourceDeviceId,targetDeviceId])))throw Error('TRANSFER_PAIR_NOT_ALLOWED');
     if(typeof clientRef!=='string'||!REF.test(clientRef)||typeof requestKey!=='string'||!KEY.test(requestKey))
       throw Error('INVALID_TRANSFER_REQUEST');
     const safe=safeTransferPath(sourcePath),id=randomUUID(),now=this.#now();
@@ -124,6 +124,7 @@ export class TransferIntents {
   approve(actor,id){
     this.#directory.assertOwner(actor);const row=this.#row(actor,id);
     if(row.owner!==actor.id||this.#state(row)!=='AWAITING_APPROVAL')throw Error('TRANSFER_APPROVAL_EXPIRED');
+    if(!this.#pairs.has(JSON.stringify([row.src,row.dst])))throw Error('TRANSFER_PAIR_NOT_ALLOWED');
     const now=this.#now(),proof=this.#approval.issue({tenantId:row.tenant,ownerId:row.owner,
       sourceDeviceId:row.src,targetDeviceId:row.dst,sizeBytes:row.size,sha256:row.sha,
       expiresAt:now+120,nonce:randomBytes(16).toString('hex')});
@@ -153,20 +154,31 @@ export class TransferIntents {
     return this.#store.db.prepare('SELECT * FROM transfer_intents WHERE tenant=? AND owner=? ORDER BY created DESC LIMIT ?')
       .all(actor.tenantId,actor.id,Math.max(1,Math.min(limit,50))).map(row=>this.#summary(row,{includePath:true}));
   }
-  next(actor){
+  next(actor,role=null){
     this.#directory.assertActor(actor);if(actor.kind!=='agent')throw Error('ACCESS_DENIED');
+    const pairs=[...this.#pairs].map(p=>JSON.parse(p));
+    const canSend=pairs.some(p=>p[0]===actor.deviceId),canReceive=pairs.some(p=>p[1]===actor.deviceId);
+    // Older one-role agents can continue using /next; a dual-role device
+    // must specify which worker/root is polling. Never send it a wrong-role task.
+    if(role===null){
+      if(canSend&&canReceive)throw Error('TRANSFER_ROLE_REQUIRED');
+      role=canSend?'source':canReceive?'destination':null;
+    }
+    if((role==='source'&&!canSend)||(role==='destination'&&!canReceive)||
+      !['source','destination'].includes(role))throw Error('ACCESS_DENIED');
     this.#store.db.prepare('INSERT INTO transfer_agent_seen(tenant,device,seen) VALUES(?,?,?) ON CONFLICT(tenant,device) DO UPDATE SET seen=excluded.seen')
       .run(actor.tenantId,actor.deviceId,this.#now());
     const rows=this.#store.db.prepare("SELECT * FROM transfer_intents WHERE tenant=? AND (src=? OR dst=?) AND state IN ('INSPECTING','TRANSFERRING') AND expires>? ORDER BY created LIMIT 50")
       .all(actor.tenantId,actor.deviceId,actor.deviceId,this.#now());
     for(const row of rows){
-      if(row.src===actor.deviceId&&row.state==='INSPECTING')return {kind:'inspect',request_id:row.id,source_path:this.#path(row)};
+      if(!this.#pairs.has(JSON.stringify([row.src,row.dst])))continue;
+      if(role==='source'&&row.src===actor.deviceId&&row.state==='INSPECTING')return {kind:'inspect',request_id:row.id,source_path:this.#path(row)};
       if(!row.transfer_id)continue;
       let transfer;
       try{transfer=this.#broker.status(actor,row.transfer_id);}catch{continue;}
-      if(row.src===actor.deviceId&&transfer.state==='UPLOADING')
+      if(role==='source'&&row.src===actor.deviceId&&transfer.state==='UPLOADING')
         return {kind:'upload',request_id:row.id,transfer_id:row.transfer_id,source_path:this.#path(row)};
-      if(row.dst===actor.deviceId&&transfer.state==='READY')
+      if(role==='destination'&&row.dst===actor.deviceId&&transfer.state==='READY')
         return {kind:'download',request_id:row.id,transfer_id:row.transfer_id};
     }
     return {kind:'idle'};
