@@ -53,6 +53,9 @@ export class TransferIntents {
     (row.expires<=this.#now()?'EXPIRED':row.state):row.state;}
   #summary(row,{includePath=false}={}){
     let state=this.#state(row),transfer=null;
+    const seen=this.#store.db.prepare('SELECT device,seen FROM transfer_agent_seen WHERE tenant=? AND device IN (?,?)')
+      .all(row.tenant,row.src,row.dst);
+    const lastSeen=new Map(seen.map(x=>[x.device,x.seen]));
     if(row.transfer_id&&state==='TRANSFERRING'){
       try{
         const owner=this.#directory.ownerFromVerifiedSession(row.tenant,row.owner);
@@ -65,6 +68,9 @@ export class TransferIntents {
       transfer_id:row.transfer_id,transfer_state:transfer?.state??null,
       uploaded_chunks:transfer?.uploadedChunks??null,total_chunks:transfer?.totalChunks??null,
       error:row.error,expires_at:row.expires,created_at:row.created,
+      source_agent_last_seen_at:lastSeen.get(row.src)??null,target_agent_last_seen_at:lastSeen.get(row.dst)??null,
+      source_agent_online:(lastSeen.get(row.src)??0)>this.#now()-30,
+      target_agent_online:(lastSeen.get(row.dst)??0)>this.#now()-30,
       approval_required:state==='AWAITING_APPROVAL'};
   }
   request({actor,sourceDeviceId,targetDeviceId,sourcePath,clientRef,requestKey}){
@@ -149,6 +155,8 @@ export class TransferIntents {
   }
   next(actor){
     this.#directory.assertActor(actor);if(actor.kind!=='agent')throw Error('ACCESS_DENIED');
+    this.#store.db.prepare('INSERT INTO transfer_agent_seen(tenant,device,seen) VALUES(?,?,?) ON CONFLICT(tenant,device) DO UPDATE SET seen=excluded.seen')
+      .run(actor.tenantId,actor.deviceId,this.#now());
     const rows=this.#store.db.prepare("SELECT * FROM transfer_intents WHERE tenant=? AND (src=? OR dst=?) AND state IN ('INSPECTING','TRANSFERRING') AND expires>? ORDER BY created LIMIT 50")
       .all(actor.tenantId,actor.deviceId,actor.deviceId,this.#now());
     for(const row of rows){

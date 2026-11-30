@@ -36,6 +36,8 @@ Install `tenant-artifact-agent.py` as a dedicated outbound HTTPS process only af
 
 The service polls only tasks for its device token. Inspection cannot upload. After passkey approval the source rechecks the file's complete hash before uploading 64 KiB chunks. The destination validates each chunk and the full file, commits without overwriting an existing name, then acknowledges. A per-role OS file lock stops duplicate local workers. Network failure leaves a resumable partial file in the inbox; the final name is not exposed until verification succeeds.
 
+Transfer status and the permission center distinguish the dedicated source and destination agents' last polls (online means seen in the past 30 seconds). Legacy Commander fleet presence alone is not evidence that either transfer agent is installed.
+
 ## Validation and rollback
 
 Local checks: Node security and WebAuthn tests, Windows Python tests, a PowerShell installer syntax check, and a real loopback HTTP service with separate Python source/target processes and a synthetic 131,123-byte file. CI must additionally pass on Windows, macOS and Linux, build the staging Docker image, and test gateway forwarding. A real 1Q/EEM test must check consent, cross-tenant denial, restart, cancellation, token revocation, and existing-file conflict before release.

@@ -39,7 +39,9 @@ test('one exact 1Q to EEM request needs manifest and owner approval, then surviv
     sourcePath:'reviews/result.txt',clientRef:'a'.repeat(32),requestKey:'approved-synthetic-001'};
   const requested=intents.request(input);
   assert.equal(requested.state,'INSPECTING');
+  assert.equal(requested.source_agent_online,false);
   assert.deepEqual(intents.next(f.actors.source),{kind:'inspect',request_id:requested.request_id,source_path:'reviews/result.txt'});
+  assert.equal(intents.status({actor:f.actors.owner,id:requested.request_id,clientRef:'a'.repeat(32)}).source_agent_online,true);
   assert.deepEqual(intents.next(f.actors.target),{kind:'idle'});
   assert.throws(()=>intents.manifest({actor:f.actors.target,id:requested.request_id,name:'result.txt',sizeBytes:bytes.length,sha256:sha(bytes)}),/ACCESS_DENIED/);
   assert.equal(intents.manifest({actor:f.actors.source,id:requested.request_id,name:'result.txt',sizeBytes:bytes.length,sha256:sha(bytes)}).state,'AWAITING_APPROVAL');
