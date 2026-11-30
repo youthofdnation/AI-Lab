@@ -165,7 +165,7 @@ export class TransferIntents {
     if(!FAILURE.has(code)||!['INSPECTING','TRANSFERRING'].includes(this.#state(row))||
       actor.kind!=='agent'||![row.src,row.dst].includes(actor.deviceId))throw Error('INVALID_TRANSFER_FAILURE');
     if(row.state==='INSPECTING'&&actor.deviceId!==row.src)throw Error('ACCESS_DENIED');
-    if(row.state==='TRANSFERRING'&&actor.deviceId===row.src&&!['SOURCE_FILE_INVALID','SOURCE_HASH_MISMATCH','PATH_OUTSIDE_APPROVED_ROOT','SYMLINK_NOT_ALLOWED'].includes(code))
+    if(row.state==='TRANSFERRING'&&actor.deviceId===row.src&&!['SOURCE_FILE_INVALID','SOURCE_HASH_MISMATCH','PATH_OUTSIDE_APPROVED_ROOT','SYMLINK_NOT_ALLOWED','APPROVED_ROOT_NOT_DIRECTORY'].includes(code))
       throw Error('INVALID_TRANSFER_FAILURE');
     if(row.transfer_id){
       try{this.#broker.cancel(this.#directory.ownerFromVerifiedSession(row.tenant,row.owner),row.transfer_id);}

@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import ssl
+import stat
 import sys
 import time
 from contextlib import contextmanager
@@ -89,7 +90,13 @@ def safe_name(raw):
 def authorized_path(root, relative, *, must_exist):
     if not root or not Path(root).is_absolute():
         raise TransferError("APPROVED_ROOT_REQUIRED")
-    root = Path(root).resolve(strict=True)
+    raw_root = Path(root)
+    if raw_root.is_symlink() or (hasattr(raw_root, "is_junction") and raw_root.is_junction()):
+        raise TransferError("SYMLINK_NOT_ALLOWED")
+    try:
+        root = raw_root.resolve(strict=True)
+    except OSError:
+        raise TransferError("APPROVED_ROOT_NOT_DIRECTORY") from None
     if not root.is_dir():
         raise TransferError("APPROVED_ROOT_NOT_DIRECTORY")
     if not isinstance(relative, str) or not relative or "\x00" in relative:
@@ -110,6 +117,33 @@ def authorized_path(root, relative, *, must_exist):
     except (ValueError, OSError):
         raise TransferError("PATH_OUTSIDE_APPROVED_ROOT") from None
     return result
+
+
+def read_source_file(source_root, relative_name):
+    """Bind each read to the checked file identity, then recheck the path."""
+    path = authorized_path(source_root, relative_name, must_exist=True)
+    try:
+        before = path.stat(follow_symlinks=False)
+        if not stat.S_ISREG(before.st_mode) or not (1 <= before.st_size <= MAX_BYTES):
+            raise TransferError("SOURCE_FILE_INVALID")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(path, flags), "rb") as reader:
+            opened = os.fstat(reader.fileno())
+            if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+                raise TransferError("SOURCE_FILE_INVALID")
+            checked = authorized_path(source_root, relative_name, must_exist=True)
+            after_path = checked.stat(follow_symlinks=False)
+            if (after_path.st_dev, after_path.st_ino) != (opened.st_dev, opened.st_ino):
+                raise TransferError("SOURCE_FILE_INVALID")
+            content = reader.read(MAX_BYTES + 1)
+            after_read = os.fstat(reader.fileno())
+            if (after_read.st_dev, after_read.st_ino, after_read.st_size, after_read.st_mtime_ns) != (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns):
+                raise TransferError("SOURCE_FILE_INVALID")
+        if len(content) != before.st_size:
+            raise TransferError("SOURCE_FILE_INVALID")
+        return path, content
+    except (OSError, ValueError):
+        raise TransferError("SOURCE_FILE_INVALID") from None
 
 
 class Client:
@@ -171,21 +205,12 @@ def fetch_manifest(client, transfer_id):
 
 
 def upload(client, source_root, relative_name, transfer_id):
-    path = authorized_path(source_root, relative_name, must_exist=True)
-    if not path.is_file() or path.stat().st_size > MAX_BYTES:
-        raise TransferError("SOURCE_FILE_INVALID")
+    path, content = read_source_file(source_root, relative_name)
     manifest = fetch_manifest(client, transfer_id)
     if manifest["state"] not in ("UPLOADING", "READY"):
         raise TransferError("TRANSFER_NOT_UPLOADABLE")
     if manifest["name"] != path.name:
         raise TransferError("MANIFEST_FILENAME_MISMATCH")
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    if path.is_symlink():
-        raise TransferError("SYMLINK_NOT_ALLOWED")
-    with os.fdopen(os.open(path, flags), "rb") as reader:
-        content = reader.read(MAX_BYTES + 1)
     if len(content) != manifest["sizeBytes"] or sha256(content) != manifest["sha256"]:
         raise TransferError("SOURCE_HASH_MISMATCH")
     if manifest["state"] == "READY":
@@ -205,15 +230,8 @@ def upload(client, source_root, relative_name, transfer_id):
 
 
 def inspect_source(source_root, relative_name):
-    path = authorized_path(source_root, relative_name, must_exist=True)
-    if not path.is_file() or not (1 <= path.stat().st_size <= MAX_BYTES):
-        raise TransferError("SOURCE_FILE_INVALID")
+    path, content = read_source_file(source_root, relative_name)
     safe_name(path.name)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    with os.fdopen(os.open(path, flags), "rb") as reader:
-        content = reader.read(MAX_BYTES + 1)
-    if not (1 <= len(content) <= MAX_BYTES):
-        raise TransferError("SOURCE_FILE_INVALID")
     return {"size_bytes": len(content), "sha256": sha256(content), "name": path.name}
 
 
@@ -264,6 +282,10 @@ def run_once(client, role, root):
         if kind == "upload":
             return upload(client, root, task.get("source_path"), valid_id(task.get("transfer_id")))
         return download(client, root, valid_id(task.get("transfer_id")))
+    except OSError:
+        err = TransferError("SOURCE_FILE_INVALID" if role == "source" else "APPROVED_INBOX_INVALID")
+        client.request("POST", f"/v2/transfer-requests/{request_id}/fail", {"code": str(err)})
+        raise err from None
     except TransferError as err:
         failure = str(err)
         allowed = {"SOURCE_FILE_INVALID", "SOURCE_HASH_MISMATCH", "PATH_OUTSIDE_APPROVED_ROOT",
@@ -278,7 +300,10 @@ def run_once(client, role, root):
 def load_agent_config(filename):
     if not filename or not Path(filename).is_absolute():
         raise TransferError("AGENT_CONFIG_REQUIRED")
-    config_path = Path(filename).resolve(strict=True)
+    try:
+        config_path = Path(filename).resolve(strict=True)
+    except OSError:
+        raise TransferError("AGENT_CONFIG_INVALID") from None
     try:
         cfg = json.loads(config_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError):
@@ -312,7 +337,10 @@ def load_agent_config(filename):
 def download(client, approved_inbox_root, transfer_id):
     if not approved_inbox_root or not Path(approved_inbox_root).is_absolute():
         raise TransferError("APPROVED_INBOX_INVALID")
-    root = Path(approved_inbox_root).resolve(strict=True)
+    try:
+        root = Path(approved_inbox_root).resolve(strict=True)
+    except OSError:
+        raise TransferError("APPROVED_INBOX_INVALID") from None
     if not root.is_dir():
         raise TransferError("APPROVED_INBOX_INVALID")
     manifest = fetch_manifest(client, transfer_id)

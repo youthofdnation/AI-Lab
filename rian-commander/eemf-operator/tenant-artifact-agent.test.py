@@ -8,6 +8,7 @@ import hashlib
 import base64
 import os
 import json
+from types import SimpleNamespace
 from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location('rian_artifact_agent', Path(__file__).with_name('tenant-artifact-agent.py'))
@@ -112,6 +113,17 @@ class AgentTests(unittest.TestCase):
     def test_empty_source_root_is_never_current_directory(self):
         with self.assertRaisesRegex(agent.TransferError,'APPROVED_ROOT_REQUIRED'):
             agent.authorized_path('','result.bin',must_exist=True)
+
+    def test_changed_file_identity_is_rejected_before_manifest(self):
+        path=self.source/'result.bin'
+        path.write_bytes(b'approved')
+        original=os.fstat
+        def changed(fd):
+            value=original(fd)
+            return SimpleNamespace(st_dev=value.st_dev,st_ino=value.st_ino+1)
+        with patch.object(agent.os,'fstat',side_effect=changed):
+            with self.assertRaisesRegex(agent.TransferError,'SOURCE_FILE_INVALID'):
+                agent.inspect_source(self.source,'result.bin')
 
     def test_protected_profile_pins_device_role_and_local_token_file(self):
         token_file=self.root/'device.token'
