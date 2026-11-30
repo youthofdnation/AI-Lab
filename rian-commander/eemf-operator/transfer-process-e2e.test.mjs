@@ -33,6 +33,11 @@ test('two enrolled PCs transfer approved synthetic files in both directions over
       {sourceDeviceId:'DESKTOP-EEMFO3L',targetDeviceId:'DESKTOP-1QGT8D6'}])};
   const config=stagingConfigFromEnv(envConfig);
   assert.equal(config.transferPairs.length,2);
+  assert.equal(config.transferMaxBytes,8*1024*1024);
+  assert.equal(stagingConfigFromEnv({...envConfig,RIAN_STAGE_TRANSFER_LARGE_FILES:'1'}).transferMaxBytes,64*1024*1024);
+  assert.throws(()=>stagingConfigFromEnv({...envConfig,RIAN_STAGE_TRANSFER_LARGE_FILES:'1',RIAN_STAGE_TRANSFER_ENABLED:'0'}),/LARGE_FILES_REQUIRE_TRANSFER_MODE/);
+  assert.throws(()=>stagingConfigFromEnv({...envConfig,RIAN_STAGE_TRANSFER_LARGE_FILES:'yes'}),/INVALID_TRANSFER_SIZE_CONFIG/);
+
   for(const bad of [
     [{sourceDeviceId:'DESKTOP-1QGT8D6',targetDeviceId:'OTHER'}],
     [{sourceDeviceId:'DESKTOP-1QGT8D6',targetDeviceId:'DESKTOP-1QGT8D6'}],
@@ -61,6 +66,14 @@ test('two enrolled PCs transfer approved synthetic files in both directions over
     const {stdout}=await execute('python',['-c',script],{env,timeout:30000});
     return JSON.parse(stdout.trim());
   };
+  const routes=await rpc('rian_v2_transfer_routes',{});
+  assert.equal(routes.routes.length,2);
+  assert.equal(routes.max_file_bytes,8*1024*1024);
+  const batch=await rpc('rian_v2_request_transfer_batch',{source_device:'DESKTOP-1QGT8D6',target_device:'DESKTOP-EEMFO3L',
+    source_paths:['one.txt','two.txt'],request_key:'synthetic-mcp-batch-001'});
+  assert.equal(batch.requests.length,2);
+  assert(batch.requests.every(r=>r.state==='INSPECTING'));
+  for(const r of batch.requests)assert.equal((await rpc('rian_v2_cancel_transfer',{request_id:r.request_id})).state,'CANCELLED');
   const created=await rpc('rian_v2_request_transfer',{source_device:'DESKTOP-1QGT8D6',target_device:'DESKTOP-EEMFO3L',
     source_path:name,request_key:'synthetic-process-file-001'});
   assert.equal(created.state,'INSPECTING');
