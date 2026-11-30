@@ -53,7 +53,7 @@ export class OwnerCenterStore {
     });
   }
   createChallenge({kind,challenge,tenant=null,owner=null,sessionSha=null,flowSha=null,requestId=null,scopeHash=null,scopeJson=null}){
-    if(!['register','login','approve_policy','approve_job','google_login'].includes(kind)||typeof challenge!=='string'||challenge.length<32)
+    if(!['register','login','approve_policy','approve_job','approve_transfer','google_login'].includes(kind)||typeof challenge!=='string'||challenge.length<32)
       throw Error('INVALID_PASSKEY_CHALLENGE');
     const id=randomUUID(),now=this.#now();
     this.#db().prepare('INSERT INTO passkey_challenges(id,kind,challenge,tenant,owner,session_sha,flow_sha,request_id,scope_hash,scope_json,created,expires) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')

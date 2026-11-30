@@ -7,6 +7,8 @@ from uuid import uuid4
 import hashlib
 import base64
 import os
+import json
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location('rian_artifact_agent', Path(__file__).with_name('tenant-artifact-agent.py'))
 agent = importlib.util.module_from_spec(SPEC)
@@ -86,6 +88,49 @@ class AgentTests(unittest.TestCase):
         target_result=agent.download(transfer.client('target'),self.target,transfer.id)
         self.assertEqual(target_result['state'],'DELIVERED')
         self.assertEqual((self.target/'result.bin').read_bytes(),content)
+
+    def test_inspection_is_read_only_and_reports_exact_manifest(self):
+        content=b'synthetic approved file'
+        (self.source/'result.bin').write_bytes(content)
+        request_id=str(uuid4())
+        class InspectClient:
+            calls=[]
+            def request(self,method,path,payload=None):
+                self.calls.append((method,path,payload))
+                if path=='/v2/transfer-requests/next':
+                    return {'kind':'inspect','request_id':request_id,'source_path':'result.bin'}
+                return {'state':'AWAITING_APPROVAL'}
+        client=InspectClient()
+        with agent.single_agent_lock(self.root,'source'):
+            with self.assertRaisesRegex(agent.TransferError,'AGENT_ALREADY_RUNNING'):
+                with agent.single_agent_lock(self.root,'source'):
+                    pass
+            self.assertEqual(agent.run_once(client,'source',self.source)['state'],'AWAITING_APPROVAL')
+        self.assertEqual(client.calls[1][2],{'size_bytes':len(content),'sha256':agent.sha256(content),'name':'result.bin'})
+        self.assertFalse((self.source/'.rian-transfer-source.lock').exists())
+
+    def test_empty_source_root_is_never_current_directory(self):
+        with self.assertRaisesRegex(agent.TransferError,'APPROVED_ROOT_REQUIRED'):
+            agent.authorized_path('','result.bin',must_exist=True)
+
+    def test_protected_profile_pins_device_role_and_local_token_file(self):
+        token_file=self.root/'device.token'
+        token_file.write_text('A'*48)
+        config=self.root/'agent.json'
+        profile={'device_id':'DESKTOP-1QGT8D6','role':'source','relay_url':'https://transfer.example.test',
+                 'root':str(self.source),'state_dir':str(self.root),'token_file':str(token_file),'poll_seconds':10}
+        config.write_text(json.dumps(profile))
+        with patch.dict(os.environ,{'COMPUTERNAME':'DESKTOP-1QGT8D6'}):
+            loaded,token=agent.load_agent_config(str(config))
+            self.assertEqual(loaded['root'],str(self.source))
+            self.assertEqual(token,'A'*48)
+            config.write_text(json.dumps({**profile,'role':'destination'}))
+            with self.assertRaisesRegex(agent.TransferError,'AGENT_DEVICE_ROLE_MISMATCH'):
+                agent.load_agent_config(str(config))
+            (self.source/'outside.token').write_text('B'*48)
+            config.write_text(json.dumps({**profile,'token_file':str(self.source/'outside.token')}))
+            with self.assertRaisesRegex(agent.TransferError,'AGENT_TOKEN_FILE_INVALID'):
+                agent.load_agent_config(str(config))
 
     def test_upload_interruption_then_idempotent_retry(self):
         content=os.urandom(agent.CHUNK_BYTES+17)

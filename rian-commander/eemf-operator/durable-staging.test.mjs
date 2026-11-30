@@ -1,4 +1,5 @@
 import test from 'node:test';
+import './transfer-intents.test.mjs';
 import assert from 'node:assert/strict';
 import {randomBytes,createHash} from 'node:crypto';
 import {mkdtempSync,readFileSync,rmSync} from 'node:fs';

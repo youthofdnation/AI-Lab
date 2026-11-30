@@ -58,6 +58,14 @@ function render(state){
       state.passkeys.map(k=>'<p>패스키 …'+esc(k.id_suffix)+' · '+esc(when(k.created_at))+
         ' <button data-action="revoke-passkey" data-id="'+esc(k.id)+'">패스키 철회</button></p>').join(''):'')+
     '<button data-action="logout">로그아웃</button></section>'+
+    (state.transfers?.length?'<section><h2>1Q → EEM 파일 전송</h2><p>파일 1개씩, 최대 8 MiB. 원본 경로와 해시 확인 뒤에만 패스키로 승인합니다.</p>'+
+      state.transfers.map(t=>'<article><h3>'+esc(t.source_device)+' → '+esc(t.target_device)+'</h3><p>원본: <code>'+esc(t.source_path)+
+        '</code> · 크기: '+esc(t.size_bytes??'확인 중')+' bytes · SHA-256: <code>'+esc(t.sha256??'확인 중')+
+        '</code></p><p>상태: '+esc(t.state)+' · 만료: '+esc(when(t.expires_at))+
+        (t.error?' · 오류: '+esc(t.error):'')+'</p>'+
+        (t.state==='AWAITING_APPROVAL'?'<button data-action="approve-transfer" data-id="'+esc(t.request_id)+'">이 파일만 패스키로 승인</button>':'')+
+        (['INSPECTING','AWAITING_APPROVAL','TRANSFERRING'].includes(t.state)?'<button data-action="cancel-transfer" data-id="'+esc(t.request_id)+'">전송 취소</button>':'')+
+        '</article>').join('')+'</section>':'')+
     '<section><h2>승인 대기 <small>자동 갱신</small></h2>'+
     (pending.length?pending.map(p=>'<article><h3>'+esc(p.device)+' · '+esc(p.account)+'</h3><p>계정: '+esc(p.account_type)+
       ' · OAuth 연결 …'+esc(p.client_ref_suffix)+' · 상태: '+(p.state==='EXPIRED'?'원래 15분 경과, 같은 요청에서 승인 가능':'승인 대기')+
@@ -126,6 +134,15 @@ async function approveJob(id){
   notify('작업 승인 완료 · '+result.state+' · 작업 ID '+result.jobId);
   await refresh(true);
 }
+async function approveTransfer(id){
+  if(!available())return;
+  notify('표시된 원본 경로·크기·해시의 파일 한 개에 대한 패스키 인증을 시작합니다.');
+  const options=await post('approve/options',{transfer_id:id});
+  const response=await webauthn.startAuthentication({optionsJSON:options.optionsJSON});
+  const result=await post('approve/verify',{challenge_id:options.challenge_id,response,kind:'approve_transfer'});
+  notify('파일 전송 승인 완료 · '+result.state+' · 요청 '+result.request_id);
+  await refresh(true);
+}
 center?.addEventListener('submit',async event=>{
   const form=event.target.closest('form[data-action]');if(!form)return;
   event.preventDefault();
@@ -146,6 +163,12 @@ center?.addEventListener('click',async event=>{
   try{
     if(button.dataset.action==='register')await enroll();
     else if(button.dataset.action==='approve-job')await approveJob(button.dataset.id);
+    else if(button.dataset.action==='approve-transfer')await approveTransfer(button.dataset.id);
+    else if(button.dataset.action==='cancel-transfer'){
+      if(confirm('이 파일 전송을 취소하시겠습니까?')){
+        await post('transfer/cancel',{request_id:button.dataset.id});notify('파일 전송 취소 완료');await refresh(true);
+      }
+    }
     else if(button.dataset.action==='revoke'){
       if(confirm('이 권한을 즉시 철회하시겠습니까?')){
         const result=await post('revoke',{grant_id:button.dataset.id});

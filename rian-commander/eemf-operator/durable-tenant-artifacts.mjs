@@ -126,12 +126,12 @@ export class DurableTenantArtifactBroker extends TenantArtifactBroker {
    return {index,base64:plain.toString('base64'),sha256:row.sha};
  }
  acknowledge({actor,transferId,receivedSha256}){
-   const rec=this.#load(actor,transferId);
-   this.#directory.assertAgent(actor,rec.tenant,rec.dst);
-   if(rec.state==='DELIVERED'&&equal(receivedSha256,rec.sha))return this.#summary(rec);
-   if(rec.state!=='READY')throw Error('TRANSFER_NOT_READY');
-   if(!equal(receivedSha256,rec.sha))throw Error('DESTINATION_HASH_MISMATCH');
    return this.#store.transaction(()=>{
+     const rec=this.#load(actor,transferId);
+     this.#directory.assertAgent(actor,rec.tenant,rec.dst);
+     if(rec.state==='DELIVERED'&&equal(receivedSha256,rec.sha))return this.#summary(rec);
+     if(rec.state!=='READY')throw Error('TRANSFER_NOT_READY');
+     if(!equal(receivedSha256,rec.sha))throw Error('DESTINATION_HASH_MISMATCH');
      this.#store.db.prepare("UPDATE transfers SET state='DELIVERED' WHERE id=? AND state='READY'").run(rec.id);
      this.#store.db.prepare('DELETE FROM transfer_chunks WHERE transfer_id=?').run(rec.id);
      this.#store.audit(rec.tenant,actor.id,rec.id,'TRANSFER_DELIVERED',this.#now());
@@ -140,9 +140,9 @@ export class DurableTenantArtifactBroker extends TenantArtifactBroker {
  }
  cancel(actor,transferId){
    this.#directory.assertOwner(actor);
-   const rec=this.#load(actor,transferId);
-   if(rec.state==='DELIVERED')throw Error('DELIVERED_CANNOT_CANCEL');
    return this.#store.transaction(()=>{
+     const rec=this.#load(actor,transferId);
+     if(rec.state==='DELIVERED')throw Error('DELIVERED_CANNOT_CANCEL');
      this.#store.db.prepare("UPDATE transfers SET state='CANCELLED' WHERE id=?").run(rec.id);
      this.#store.db.prepare('DELETE FROM transfer_chunks WHERE transfer_id=?').run(rec.id);
      this.#store.audit(rec.tenant,actor.id,rec.id,'TRANSFER_CANCELLED',this.#now());

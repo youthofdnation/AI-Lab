@@ -42,7 +42,7 @@ function html(content,status=200){
       'referrer-policy':'no-referrer','content-security-policy':"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}});
 }
 
-export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,formSecret,googleOwner=null,googleClient=null,clock=()=>Date.now()}){
+export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,formSecret,googleOwner=null,googleClient=null,transferIntents=null,clock=()=>Date.now()}){
   const rpID=new URL(publicOrigin).hostname;
   if(!/^https:\/\//.test(publicOrigin)&&!/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(publicOrigin))throw Error('HTTPS_ORIGIN_REQUIRED');
   if(typeof formSecret!=='string'||Buffer.byteLength(formSecret)<48)throw Error('INVALID_FORM_SECRET');
@@ -81,7 +81,8 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       grants:queue.listGrants(a),pending_jobs:pendingJobs.map(p=>({job_id:p.jobId,device:p.device,kind:p.kind,
         label:p.label,lines:p.lines,params:p.params,state:p.state,renewable:p.renewable})),
       jobs:queue.list({actor:a,limit:30}).map(j=>({job_id:j.job_id,device:j.device,kind:j.kind,state:j.state,
-        created_at:j.created_at,finished_at:j.finished_at,outcome:j.outcome})),audit};
+        created_at:j.created_at,finished_at:j.finished_at,outcome:j.outcome})),
+      transfers:transferIntents?transferIntents.list(a):[],audit};
   };
   const scopeFor=(p,input)=>{
     exact(input,['features','duration','maxSyncDays','maxSyncMessages'],['features','duration','maxSyncDays','maxSyncMessages']);
@@ -96,6 +97,9 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
     replace_policy_id:p.replace_policy_id,scope}));
   const jobDigest=p=>sha(JSON.stringify({id:p.jobId,tenant:p.tenantId,owner:p.ownerId,device:p.device,
     kind:p.kind,params:p.params,state:p.state,renewable:p.renewable}));
+  const transferDigest=p=>sha(JSON.stringify({id:p.request_id,tenant:p.tenant,owner:p.owner,
+    client_ref:p.client_ref,src:p.source_device,dst:p.target_device,path:p.source_path,
+    name:p.name,size:p.size_bytes,sha:p.sha256,expires:p.expires_at,state:p.state}));
   const authenticationOptions=async credentials=>generateAuthenticationOptions({rpID,userVerification:'required',
     allowCredentials:credentials.map(k=>({id:k.id,transports:k.transports}))});
   const verifyAssertion=async(response,challenge,tenant=null,owner=null)=>{
@@ -166,13 +170,23 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       exact(x,['grant_id'],['grant_id']);
       return json(queue.revokeGrant({actor:actor(s),grantId:x.grant_id}));
     }
+    if(path==='/v2/permissions/api/transfer/cancel'){
+      exact(x,['request_id'],['request_id']);
+      if(!transferIntents)throw Error('TRANSFER_NOT_CONFIGURED');
+      return json(transferIntents.cancel(actor(s),x.request_id));
+    }
     if(path==='/v2/permissions/api/approve/options'){
-      exact(x,['request_id','job_id','scope']);
-      if(!!x.request_id===!!x.job_id)throw Error('INVALID_APPROVAL_TARGET');
+      exact(x,['request_id','job_id','transfer_id','scope']);
+      if([x.request_id,x.job_id,x.transfer_id].filter(Boolean).length!==1)throw Error('INVALID_APPROVAL_TARGET');
       const keys=passkeys(s);
       if(!keys.length)throw Error('PASSKEY_NOT_REGISTERED');
       let kind,requestId,scopeHash,scopeJson=null;
-      if(x.request_id){
+      if(x.transfer_id){
+        if(!transferIntents)throw Error('TRANSFER_NOT_CONFIGURED');
+        const p=transferIntents.preview(actor(s),x.transfer_id);
+        if(p.state!=='AWAITING_APPROVAL')throw Error('APPROVAL_NOT_PENDING');
+        kind='approve_transfer';requestId=p.request_id;scopeHash=transferDigest(p);
+      }else if(x.request_id){
         const p=queue.readPolicyPreview(x.request_id);
         if(p.tenant!==s.tenant||p.owner!==s.owner||!(p.state==='PENDING'||p.renewable))throw Error('APPROVAL_NOT_PENDING');
         const chosen=scopeFor(p,x.scope);
@@ -190,9 +204,15 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
     }
     if(path==='/v2/permissions/api/approve/verify'){
       exact(x,['challenge_id','response','kind'],['challenge_id','response','kind']);
-      if(!['approve_policy','approve_job'].includes(x.kind))throw Error('INVALID_APPROVAL_TARGET');
+      if(!['approve_policy','approve_job','approve_transfer'].includes(x.kind))throw Error('INVALID_APPROVAL_TARGET');
       const c=auth.consumeChallenge({id:x.challenge_id,kind:x.kind,tenant:s.tenant,owner:s.owner,sessionSha:s.sha});
       await verifyAssertion(x.response,c.challenge,s.tenant,s.owner);
+      if(c.kind==='approve_transfer'){
+        if(!transferIntents)throw Error('TRANSFER_NOT_CONFIGURED');
+        const p=transferIntents.preview(actor(s),c.request_id);
+        if(p.state!=='AWAITING_APPROVAL'||transferDigest(p)!==c.scope_hash)throw Error('TRANSFER_SCOPE_CHANGED');
+        return json(transferIntents.approve(actor(s),c.request_id));
+      }
       if(c.kind==='approve_policy'){
         const p=queue.readPolicyPreview(c.request_id),chosen=JSON.parse(c.scope_json);
         if(p.tenant!==s.tenant||p.owner!==s.owner||policyDigest(p,chosen)!==c.scope_hash)

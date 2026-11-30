@@ -59,7 +59,10 @@ export class StagingSqlite {
         'CREATE TABLE IF NOT EXISTS passkey_credentials (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, owner TEXT NOT NULL, rp_id TEXT NOT NULL, public_key_cipher BLOB NOT NULL, public_key_iv BLOB NOT NULL, public_key_tag BLOB NOT NULL, counter INTEGER NOT NULL, transports TEXT NOT NULL, status TEXT NOT NULL, created INTEGER NOT NULL)',
         'CREATE INDEX IF NOT EXISTS idx_passkeys_owner ON passkey_credentials(tenant,owner,status)',
         'CREATE TABLE IF NOT EXISTS passkey_challenges (id TEXT PRIMARY KEY, kind TEXT NOT NULL, challenge TEXT NOT NULL, tenant TEXT, owner TEXT, session_sha TEXT, flow_sha TEXT, request_id TEXT, scope_hash TEXT, scope_json TEXT, created INTEGER NOT NULL, expires INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0)',
-        'CREATE TABLE IF NOT EXISTS owner_identity_bindings (tenant TEXT NOT NULL, owner TEXT NOT NULL, provider TEXT NOT NULL, subject_sha TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(tenant,owner,provider), UNIQUE(provider,subject_sha))'
+        'CREATE TABLE IF NOT EXISTS owner_identity_bindings (tenant TEXT NOT NULL, owner TEXT NOT NULL, provider TEXT NOT NULL, subject_sha TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(tenant,owner,provider), UNIQUE(provider,subject_sha))',
+        // Additive and rollback-compatible. Relative source paths stay encrypted.
+        'CREATE TABLE IF NOT EXISTS transfer_intents (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, owner TEXT NOT NULL, client_ref TEXT NOT NULL, src TEXT NOT NULL, dst TEXT NOT NULL, source_path_cipher BLOB NOT NULL, source_path_iv BLOB NOT NULL, source_path_tag BLOB NOT NULL, name TEXT NOT NULL, request_key TEXT NOT NULL, state TEXT NOT NULL, size INTEGER, sha TEXT, transfer_id TEXT, error TEXT, created INTEGER NOT NULL, expires INTEGER NOT NULL, inspected INTEGER, approved INTEGER, UNIQUE(tenant,owner,request_key))',
+        'CREATE INDEX IF NOT EXISTS idx_transfer_intents_agent ON transfer_intents(tenant,state,src,dst,created)'
       ];
       this.#db.exec(ddl.join(';')+';');
       const policyRequestColumns=this.#db.prepare('PRAGMA table_info(read_policy_requests)').all().map(c=>c.name);
@@ -116,6 +119,8 @@ export class StagingSqlite {
   sweep(now) {
     this.transaction(()=>{
       this.db.prepare('DELETE FROM transfers WHERE expires <= ?').run(now);
+      // Retain encrypted request metadata for seven days after its 24-hour approval window.
+      this.db.prepare('DELETE FROM transfer_intents WHERE expires < ?').run(now-7*86400);
       this.db.prepare('DELETE FROM approval_nonces WHERE expires <= ?').run(now);
       this.db.prepare('DELETE FROM owner_center_sessions WHERE expires <= ?').run(now);
       this.db.prepare('DELETE FROM owner_login_failures WHERE until <= ?').run(now);

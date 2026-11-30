@@ -17,6 +17,8 @@ from pathlib import Path
 import re
 import ssl
 import sys
+import time
+from contextlib import contextmanager
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -85,6 +87,8 @@ def safe_name(raw):
 
 
 def authorized_path(root, relative, *, must_exist):
+    if not root or not Path(root).is_absolute():
+        raise TransferError("APPROVED_ROOT_REQUIRED")
     root = Path(root).resolve(strict=True)
     if not root.is_dir():
         raise TransferError("APPROVED_ROOT_NOT_DIRECTORY")
@@ -98,7 +102,7 @@ def authorized_path(root, relative, *, must_exist):
     walk = root
     for part in user_path.parts:
         walk = walk / part
-        if walk.is_symlink():
+        if walk.is_symlink() or (hasattr(walk, "is_junction") and walk.is_junction()):
             raise TransferError("SYMLINK_NOT_ALLOWED")
     try:
         result = candidate.resolve(strict=must_exist)
@@ -200,7 +204,114 @@ def upload(client, source_root, relative_name, transfer_id):
     return {"state": "READY", "transferId": transfer_id}
 
 
+def inspect_source(source_root, relative_name):
+    path = authorized_path(source_root, relative_name, must_exist=True)
+    if not path.is_file() or not (1 <= path.stat().st_size <= MAX_BYTES):
+        raise TransferError("SOURCE_FILE_INVALID")
+    safe_name(path.name)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(path, flags), "rb") as reader:
+        content = reader.read(MAX_BYTES + 1)
+    if not (1 <= len(content) <= MAX_BYTES):
+        raise TransferError("SOURCE_FILE_INVALID")
+    return {"size_bytes": len(content), "sha256": sha256(content), "name": path.name}
+
+
+@contextmanager
+def single_agent_lock(state_dir, role):
+    """One worker per device role; state lives outside the read-only source root."""
+    if not state_dir or not Path(state_dir).is_absolute() or role not in ("source", "destination"):
+        raise TransferError("AGENT_STATE_DIR_REQUIRED")
+    state = Path(state_dir).resolve(strict=True)
+    if not state.is_dir():
+        raise TransferError("AGENT_STATE_DIR_REQUIRED")
+    lock_path = state / (".rian-transfer-" + role + ".lock")
+    with open(lock_path, "a+b") as lock:
+        lock.write(b"0")
+        lock.flush()
+        lock.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise TransferError("AGENT_ALREADY_RUNNING") from None
+        try:
+            yield
+        finally:
+            lock.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def run_once(client, role, root):
+    task = client.request("GET", "/v2/transfer-requests/next")
+    if task.get("kind") == "idle":
+        return {"state": "IDLE"}
+    kind = task.get("kind")
+    if kind not in (("inspect", "upload") if role == "source" else ("download",)):
+        raise TransferError("UNEXPECTED_AGENT_TASK")
+    request_id = valid_id(task.get("request_id"))
+    try:
+        if kind == "inspect":
+            manifest = inspect_source(root, task.get("source_path"))
+            return client.request("POST", f"/v2/transfer-requests/{request_id}/manifest", manifest)
+        if kind == "upload":
+            return upload(client, root, task.get("source_path"), valid_id(task.get("transfer_id")))
+        return download(client, root, valid_id(task.get("transfer_id")))
+    except TransferError as err:
+        failure = str(err)
+        allowed = {"SOURCE_FILE_INVALID", "SOURCE_HASH_MISMATCH", "PATH_OUTSIDE_APPROVED_ROOT",
+                   "SYMLINK_NOT_ALLOWED", "DESTINATION_EXISTS_DIFFERENT_CONTENT",
+                   "APPROVED_ROOT_NOT_DIRECTORY", "APPROVED_INBOX_INVALID",
+                   "ATOMIC_COMMIT_UNAVAILABLE", "FULL_FILE_HASH_MISMATCH"}
+        if failure in allowed:
+            client.request("POST", f"/v2/transfer-requests/{request_id}/fail", {"code": failure})
+        raise
+
+
+def load_agent_config(filename):
+    if not filename or not Path(filename).is_absolute():
+        raise TransferError("AGENT_CONFIG_REQUIRED")
+    config_path = Path(filename).resolve(strict=True)
+    try:
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        raise TransferError("AGENT_CONFIG_INVALID") from None
+    required = {"device_id", "role", "relay_url", "root", "state_dir", "token_file", "poll_seconds"}
+    if not isinstance(cfg, dict) or set(cfg) != required:
+        raise TransferError("AGENT_CONFIG_INVALID")
+    expected = {"source": "DESKTOP-1QGT8D6", "destination": "DESKTOP-EEMFO3L"}
+    if not isinstance(cfg["role"], str) or cfg["role"] not in expected or cfg["device_id"] != expected[cfg["role"]]:
+        raise TransferError("AGENT_DEVICE_ROLE_MISMATCH")
+    if os.name == "nt" and os.environ.get("COMPUTERNAME", "").upper() != cfg["device_id"]:
+        raise TransferError("AGENT_DEVICE_ROLE_MISMATCH")
+    if type(cfg["poll_seconds"]) is not int or not 3 <= cfg["poll_seconds"] <= 60 or not isinstance(cfg["relay_url"], str):
+        raise TransferError("AGENT_CONFIG_INVALID")
+    for key in ("root", "state_dir", "token_file"):
+        if not isinstance(cfg[key], str) or not Path(cfg[key]).is_absolute():
+            raise TransferError("AGENT_CONFIG_INVALID")
+    try:
+        token_path = Path(cfg["token_file"]).resolve(strict=True)
+    except OSError:
+        raise TransferError("AGENT_TOKEN_FILE_INVALID") from None
+    if token_path.parent != config_path.parent or not token_path.is_file():
+        raise TransferError("AGENT_TOKEN_FILE_INVALID")
+    try:
+        token = token_path.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        raise TransferError("AGENT_TOKEN_FILE_INVALID") from None
+    return cfg, token
+
+
 def download(client, approved_inbox_root, transfer_id):
+    if not approved_inbox_root or not Path(approved_inbox_root).is_absolute():
+        raise TransferError("APPROVED_INBOX_INVALID")
     root = Path(approved_inbox_root).resolve(strict=True)
     if not root.is_dir():
         raise TransferError("APPROVED_INBOX_INVALID")
@@ -264,17 +375,51 @@ def download(client, approved_inbox_root, transfer_id):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="RIAN Commander exact-grant artifact transfer")
-    parser.add_argument("action", choices=["upload", "download"])
-    parser.add_argument("--transfer-id", required=True)
+    parser.add_argument("action", choices=["upload", "download", "serve", "once"])
+    parser.add_argument("--transfer-id")
     parser.add_argument("--file", help="Relative file under approved source root; upload only")
+    parser.add_argument("--role", choices=["source", "destination"], help="Required for serve/once")
+    parser.add_argument("--poll-seconds", type=int, default=10)
+    parser.add_argument("--config", help="Absolute, ACL-protected device profile for serve/once")
     opts = parser.parse_args(argv)
     try:
-        client = Client(os.environ.get("RIAN_ARTIFACT_RELAY_URL", ""), os.environ.get("RIAN_ARTIFACT_DEVICE_TOKEN", ""))
-        if opts.action == "upload":
+        cfg = None
+        if opts.config:
+            if opts.action not in ("serve", "once"):
+                raise TransferError("INVALID_AGENT_OPTIONS")
+            cfg, token = load_agent_config(opts.config)
+            if opts.role and opts.role != cfg["role"]:
+                raise TransferError("AGENT_DEVICE_ROLE_MISMATCH")
+            role = cfg["role"]
+            client = Client(cfg["relay_url"], token)
+        else:
+            role = opts.role
+            client = Client(os.environ.get("RIAN_ARTIFACT_RELAY_URL", ""), os.environ.get("RIAN_ARTIFACT_DEVICE_TOKEN", ""))
+        if opts.action in ("serve", "once"):
+            poll_seconds = cfg["poll_seconds"] if cfg else opts.poll_seconds
+            if not role or opts.file or opts.transfer_id or not 3 <= poll_seconds <= 60:
+                raise TransferError("INVALID_AGENT_OPTIONS")
+            root = cfg["root"] if cfg else os.environ.get("RIAN_ARTIFACT_SOURCE_ROOT" if role == "source" else "RIAN_ARTIFACT_INBOX_ROOT", "")
+            state_dir = cfg["state_dir"] if cfg else os.environ.get("RIAN_ARTIFACT_STATE_DIR", "")
+            with single_agent_lock(state_dir, role):
+                if opts.action == "once":
+                    result = run_once(client, role, root)
+                else:
+                    while True:
+                        try:
+                            run_once(client, role, root)
+                        except TransferError as err:
+                            print(json.dumps({"error": str(err)}), file=sys.stderr)
+                        time.sleep(poll_seconds)
+        elif opts.action == "upload":
+            if not opts.transfer_id:
+                raise TransferError("TRANSFER_ID_REQUIRED")
             if not opts.file:
                 raise TransferError("SOURCE_FILE_REQUIRED")
             result = upload(client, os.environ.get("RIAN_ARTIFACT_SOURCE_ROOT", ""), opts.file, opts.transfer_id)
         else:
+            if not opts.transfer_id:
+                raise TransferError("TRANSFER_ID_REQUIRED")
             if opts.file:
                 raise TransferError("DOWNLOAD_FILENAME_COMES_FROM_APPROVED_MANIFEST")
             result = download(client, os.environ.get("RIAN_ARTIFACT_INBOX_ROOT", ""), opts.transfer_id)
