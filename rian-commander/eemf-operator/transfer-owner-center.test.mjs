@@ -80,4 +80,31 @@ test('an exact inspected transfer needs one real WebAuthn assertion and cannot r
   assert.equal(intents.next(source).kind,'upload');
   assert.equal((await post('/v2/permissions/api/approve/verify',{challenge_id:options.challenge_id,
     kind:'approve_transfer',response:key.assertion(options.optionsJSON.challenge,2)},cookie)).status,409);
+  const batchInput={actor:owner,sourceDeviceId:'DESKTOP-1QGT8D6',targetDeviceId:'DESKTOP-EEMFO3L',clientRef:'a'.repeat(32),
+    sourcePaths:['safe/alpha.txt','safe/beta.txt'],requestKey:'synthetic-center-batch-001'};
+  const batch=intents.requestBatch(batchInput).requests;
+  for(const r of batch)intents.manifest({actor:source,id:r.request_id,name:r.name,sizeBytes:bytes.length,sha256:sha(bytes)});
+  const ids=batch.map(r=>r.request_id);
+  const foreign=intents.request({...batchInput,sourcePath:'safe/foreign.txt',clientRef:'b'.repeat(32),requestKey:'synthetic-foreign-client-001'});
+  intents.manifest({actor:source,id:foreign.request_id,name:foreign.name,sizeBytes:bytes.length,sha256:sha(bytes)});
+  assert.equal((await post('/v2/permissions/api/approve/options',{transfer_ids:[ids[0],foreign.request_id]},cookie)).status,400);
+  const batchOptions=await (await post('/v2/permissions/api/approve/options',{transfer_ids:ids},cookie)).json();
+  assert(batchOptions.challenge_id);
+  const result=await post('/v2/permissions/api/approve/verify',{challenge_id:batchOptions.challenge_id,
+    kind:'approve_transfer_batch',response:key.assertion(batchOptions.optionsJSON.challenge,2)},cookie);
+  assert.equal(result.status,200,await result.clone().text());
+  const accepted=await result.json();
+  assert.equal(accepted.state,'TRANSFERRING');
+  assert.equal(accepted.admitted.length,2);assert.equal(accepted.blocked.length,0);
+  assert.equal(intents.preview(owner,foreign.request_id).state,'AWAITING_APPROVAL');
+  assert.equal((await post('/v2/permissions/api/approve/verify',{challenge_id:batchOptions.challenge_id,
+    kind:'approve_transfer_batch',response:key.assertion(batchOptions.optionsJSON.challenge,3)},cookie)).status,409);
+  const changed=intents.requestBatch({...batchInput,sourcePaths:['safe/gamma.txt','safe/delta.txt'],requestKey:'synthetic-changed-batch-001'}).requests;
+  for(const r of changed)intents.manifest({actor:source,id:r.request_id,name:r.name,sizeBytes:bytes.length,sha256:sha(bytes)});
+  const changedOptions=await (await post('/v2/permissions/api/approve/options',{transfer_ids:changed.map(r=>r.request_id)},cookie)).json();
+  intents.cancel(owner,changed[0].request_id);
+  const changedResult=await post('/v2/permissions/api/approve/verify',{challenge_id:changedOptions.challenge_id,
+    kind:'approve_transfer_batch',response:key.assertion(changedOptions.optionsJSON.challenge,3)},cookie);
+  assert.equal(changedResult.status,409);
+  assert.equal(intents.preview(owner,changed[1].request_id).state,'AWAITING_APPROVAL');
 });
