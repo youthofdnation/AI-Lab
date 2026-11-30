@@ -6,7 +6,7 @@
  */
 import {createServer} from 'node:http';
 import {StagingSqlite} from './staging-sqlite.mjs';
-import {TenantDirectory,OwnerTransferApproval} from './tenant-artifact-core.mjs';
+import {TenantDirectory,OwnerTransferApproval,ARTIFACT_MAX_BYTES,ARTIFACT_LARGE_MAX_BYTES} from './tenant-artifact-core.mjs';
 import {DurableTenantArtifactBroker} from './durable-tenant-artifacts.mjs';
 import {createStagingArtifactHandler} from './tenant-artifact-http.mjs';
 import {LongJobQueue} from './durable-long-jobs.mjs';
@@ -24,8 +24,10 @@ function parseJson(text,label){
 export function stagingConfigFromEnv(env){
   const artifactsEnabled=env.RIAN_STAGE_API_ENABLED==='1',jobsEnabled=env.RIAN_STAGE_JOBS_ENABLED==='1';
   const transferEnabled=env.RIAN_STAGE_TRANSFER_ENABLED==='1';
+  if(env.RIAN_STAGE_TRANSFER_LARGE_FILES!==undefined&&!['0','1'].includes(env.RIAN_STAGE_TRANSFER_LARGE_FILES))throw Error('INVALID_TRANSFER_SIZE_CONFIG');
+  if(env.RIAN_STAGE_TRANSFER_LARGE_FILES==='1'&&!transferEnabled)throw Error('LARGE_FILES_REQUIRE_TRANSFER_MODE');
   if(transferEnabled&&(!artifactsEnabled||!jobsEnabled))throw Error('TRANSFER_REQUIRES_OWNER_CENTER_AND_ARTIFACTS');
-  const cfg={artifactsEnabled,jobsEnabled,transferEnabled,allowDiagnostics:env.RIAN_STAGE_ALLOW_DIAGNOSTICS==='1',allowMailReviewTools:env.RIAN_STAGE_MAIL_REVIEW_TOOLS==='1'};
+  const cfg={artifactsEnabled,jobsEnabled,transferEnabled,transferMaxBytes:env.RIAN_STAGE_TRANSFER_LARGE_FILES==='1'?ARTIFACT_LARGE_MAX_BYTES:ARTIFACT_MAX_BYTES,allowDiagnostics:env.RIAN_STAGE_ALLOW_DIAGNOSTICS==='1',allowMailReviewTools:env.RIAN_STAGE_MAIL_REVIEW_TOOLS==='1'};
   if(artifactsEnabled||jobsEnabled){
     cfg.principals=parseJson(env.RIAN_STAGE_PRINCIPALS_JSON,'TENANT_CONFIGURATION');
     cfg.devices=parseJson(env.RIAN_STAGE_DEVICES_JSON,'TENANT_CONFIGURATION');
@@ -73,10 +75,11 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
   let artifactHandler=null,jobHandler=null,ownerCenter=null,jobs=null,directory=null,transferHandler=null,intents=null;
   if(config.artifactsEnabled||config.jobsEnabled)directory=new TenantDirectory({principals:config.principals,devices:config.devices});
   if(config.artifactsEnabled){
-    const approval=new OwnerTransferApproval(config.artifactApprovalSecret);
-    const broker=new DurableTenantArtifactBroker({directory,approval,store,clock});
+    const maxBytes=config.transferEnabled?(config.transferMaxBytes??ARTIFACT_MAX_BYTES):ARTIFACT_MAX_BYTES;
+    const approval=new OwnerTransferApproval(config.artifactApprovalSecret,{maxBytes});
+    const broker=new DurableTenantArtifactBroker({directory,approval,store,clock,maxBytes});
     if(config.transferEnabled){
-      intents=new TransferIntents({store,directory,approval,broker,allowedPairs:config.transferPairs,clock});
+      intents=new TransferIntents({store,directory,approval,broker,allowedPairs:config.transferPairs,clock,maxBytes});
       transferHandler=createTransferHandler({directory,intents,publicOrigin:config.publicOrigin,clock});
     }
     artifactHandler=createStagingArtifactHandler({directory,broker,intentOnly:config.transferEnabled});
