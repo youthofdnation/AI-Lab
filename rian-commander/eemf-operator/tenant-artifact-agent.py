@@ -28,6 +28,13 @@ from uuid import UUID
 
 CHUNK_BYTES = 65536
 MAX_BYTES = 8 * 1024 * 1024
+LARGE_MAX_BYTES = 64 * 1024 * 1024
+
+
+def validate_limit(value):
+    if type(value) is not int or value not in (MAX_BYTES, LARGE_MAX_BYTES):
+        raise TransferError("INVALID_ARTIFACT_LIMIT")
+    return value
 SHA = re.compile(r"^[a-f0-9]{64}$")
 NAME = re.compile(r"^[^/\\\x00-\x1f\x7f<>:\"|?*]{1,120}$")
 
@@ -125,12 +132,13 @@ def authorized_path(root, relative, *, must_exist):
     return result
 
 
-def read_source_file(source_root, relative_name):
+def read_source_file(source_root, relative_name, max_bytes=MAX_BYTES):
     """Bind each read to the checked file identity, then recheck the path."""
+    max_bytes = validate_limit(max_bytes)
     path = authorized_path(source_root, relative_name, must_exist=True)
     try:
         before = path.stat(follow_symlinks=False)
-        if not stat.S_ISREG(before.st_mode) or not (1 <= before.st_size <= MAX_BYTES):
+        if not stat.S_ISREG(before.st_mode) or not (1 <= before.st_size <= max_bytes):
             raise TransferError("SOURCE_FILE_INVALID")
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         with os.fdopen(os.open(path, flags), "rb") as reader:
@@ -141,7 +149,7 @@ def read_source_file(source_root, relative_name):
             after_path = checked.stat(follow_symlinks=False)
             if (after_path.st_dev, after_path.st_ino) != (opened.st_dev, opened.st_ino):
                 raise TransferError("SOURCE_FILE_INVALID")
-            content = reader.read(MAX_BYTES + 1)
+            content = reader.read(max_bytes + 1)
             after_read = os.fstat(reader.fileno())
             if (after_read.st_dev, after_read.st_ino, after_read.st_size, after_read.st_mtime_ns) != (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns):
                 raise TransferError("SOURCE_FILE_INVALID")
@@ -195,14 +203,15 @@ class Client:
             raise TransferError("INVALID_BROKER_RESPONSE") from None
 
 
-def fetch_manifest(client, transfer_id):
+def fetch_manifest(client, transfer_id, max_bytes=MAX_BYTES):
+    max_bytes = validate_limit(max_bytes)
     t = client.request("GET", "/v2/transfers/" + valid_id(transfer_id))
     required = ("transferId", "state", "name", "sizeBytes", "sha256", "chunkBytes", "totalChunks")
     if not all(field in t for field in required):
         raise TransferError("INVALID_MANIFEST")
     if t["transferId"] != transfer_id or not SHA.fullmatch(str(t["sha256"])):
         raise TransferError("INVALID_MANIFEST")
-    if not isinstance(t["sizeBytes"], int) or not (1 <= t["sizeBytes"] <= MAX_BYTES) or t["chunkBytes"] != CHUNK_BYTES:
+    if not isinstance(t["sizeBytes"], int) or not (1 <= t["sizeBytes"] <= max_bytes) or t["chunkBytes"] != CHUNK_BYTES:
         raise TransferError("UNSUPPORTED_MANIFEST")
     if t["totalChunks"] != (t["sizeBytes"] + CHUNK_BYTES - 1) // CHUNK_BYTES:
         raise TransferError("INVALID_MANIFEST")
@@ -210,9 +219,10 @@ def fetch_manifest(client, transfer_id):
     return t
 
 
-def upload(client, source_root, relative_name, transfer_id):
-    path, content = read_source_file(source_root, relative_name)
-    manifest = fetch_manifest(client, transfer_id)
+def upload(client, source_root, relative_name, transfer_id, max_bytes=MAX_BYTES):
+    # Capture a bounded immutable in-memory snapshot before sending any bytes.
+    path, content = read_source_file(source_root, relative_name, max_bytes)
+    manifest = fetch_manifest(client, transfer_id, max_bytes)
     if manifest["state"] not in ("UPLOADING", "READY"):
         raise TransferError("TRANSFER_NOT_UPLOADABLE")
     if manifest["name"] != path.name:
@@ -235,8 +245,8 @@ def upload(client, source_root, relative_name, transfer_id):
     return {"state": "READY", "transferId": transfer_id}
 
 
-def inspect_source(source_root, relative_name):
-    path, content = read_source_file(source_root, relative_name)
+def inspect_source(source_root, relative_name, max_bytes=MAX_BYTES):
+    path, content = read_source_file(source_root, relative_name, max_bytes)
     safe_name(path.name)
     return {"size_bytes": len(content), "sha256": sha256(content), "name": path.name}
 
@@ -273,7 +283,7 @@ def single_agent_lock(state_dir, role):
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
-def run_once(client, role, root):
+def run_once(client, role, root, max_bytes=MAX_BYTES):
     if role not in ("source", "destination"):
         raise TransferError("AGENT_DEVICE_ROLE_MISMATCH")
     task = client.request("GET", "/v2/transfer-requests/next/" + role)
@@ -285,11 +295,11 @@ def run_once(client, role, root):
     request_id = valid_id(task.get("request_id"))
     try:
         if kind == "inspect":
-            manifest = inspect_source(root, task.get("source_path"))
+            manifest = inspect_source(root, task.get("source_path"), max_bytes)
             return client.request("POST", f"/v2/transfer-requests/{request_id}/manifest", manifest)
         if kind == "upload":
-            return upload(client, root, task.get("source_path"), valid_id(task.get("transfer_id")))
-        return download(client, root, valid_id(task.get("transfer_id")))
+            return upload(client, root, task.get("source_path"), valid_id(task.get("transfer_id")), max_bytes)
+        return download(client, root, valid_id(task.get("transfer_id")), max_bytes)
     except OSError:
         err = TransferError("SOURCE_FILE_INVALID" if role == "source" else "APPROVED_INBOX_INVALID")
         client.request("POST", f"/v2/transfer-requests/{request_id}/fail", {"code": str(err)})
@@ -317,8 +327,9 @@ def load_agent_config(filename):
     except (OSError, UnicodeError, ValueError):
         raise TransferError("AGENT_CONFIG_INVALID") from None
     required = {"device_id", "role", "relay_url", "root", "state_dir", "token_file", "poll_seconds"}
-    if not isinstance(cfg, dict) or set(cfg) != required:
+    if not isinstance(cfg, dict) or not required <= set(cfg) or set(cfg) - required - {"max_file_bytes"}:
         raise TransferError("AGENT_CONFIG_INVALID")
+    cfg["max_file_bytes"] = validate_limit(cfg.get("max_file_bytes", MAX_BYTES))
     # Role and root are explicitly provisioned by the owner on each host.
     # The broker independently enforces the device token and directed pair.
     local_device = os.environ.get("COMPUTERNAME", "") if os.name == "nt" else socket.gethostname()
@@ -345,7 +356,15 @@ def load_agent_config(filename):
     return cfg, token
 
 
-def download(client, approved_inbox_root, transfer_id):
+def hash_file(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as reader:
+        for block in iter(lambda: reader.read(CHUNK_BYTES), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def download(client, approved_inbox_root, transfer_id, max_bytes=MAX_BYTES):
     if not approved_inbox_root or not Path(approved_inbox_root).is_absolute():
         raise TransferError("APPROVED_INBOX_INVALID")
     try:
@@ -354,12 +373,12 @@ def download(client, approved_inbox_root, transfer_id):
         raise TransferError("APPROVED_INBOX_INVALID") from None
     if not root.is_dir():
         raise TransferError("APPROVED_INBOX_INVALID")
-    manifest = fetch_manifest(client, transfer_id)
+    manifest = fetch_manifest(client, transfer_id, max_bytes)
     if manifest["state"] != "READY":
         raise TransferError("TRANSFER_NOT_READY")
     final = authorized_path(root, manifest["name"], must_exist=False)
     if final.exists() or final.is_symlink():
-        if final.is_file() and not final.is_symlink() and sha256(final.read_bytes()) == manifest["sha256"]:
+        if final.is_file() and not final.is_symlink() and final.stat().st_size == manifest["sizeBytes"] and hash_file(final) == manifest["sha256"]:
             acknowledged = client.request("POST", f"/v2/transfers/{transfer_id}/ack", {"receivedSha256": manifest["sha256"]})
             return {"state": acknowledged.get("state"), "alreadyPresent": True}
         raise TransferError("DESTINATION_EXISTS_DIFFERENT_CONTENT")
@@ -392,7 +411,7 @@ def download(client, approved_inbox_root, transfer_id):
             file.truncate(manifest["sizeBytes"])
             file.flush()
             os.fsync(file.fileno())
-        if sha256(partial.read_bytes()) != manifest["sha256"]:
+        if hash_file(partial) != manifest["sha256"]:
             raise TransferError("FULL_FILE_HASH_MISMATCH")
         # Hard link commits the verified data without overwriting an existing name.
         # Source and destination are both in one approved inbox filesystem.
@@ -440,13 +459,14 @@ def main(argv=None):
                 raise TransferError("INVALID_AGENT_OPTIONS")
             root = cfg["root"] if cfg else os.environ.get("RIAN_ARTIFACT_SOURCE_ROOT" if role == "source" else "RIAN_ARTIFACT_INBOX_ROOT", "")
             state_dir = cfg["state_dir"] if cfg else os.environ.get("RIAN_ARTIFACT_STATE_DIR", "")
+            max_bytes = cfg["max_file_bytes"] if cfg else MAX_BYTES
             with single_agent_lock(state_dir, role):
                 if opts.action == "once":
-                    result = run_once(client, role, root)
+                    result = run_once(client, role, root, max_bytes)
                 else:
                     while True:
                         try:
-                            run_once(client, role, root)
+                            run_once(client, role, root, max_bytes)
                         except TransferError as err:
                             print(json.dumps({"error": str(err)}), file=sys.stderr)
                         time.sleep(poll_seconds)
