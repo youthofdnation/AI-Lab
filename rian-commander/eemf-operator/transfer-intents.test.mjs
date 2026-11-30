@@ -154,3 +154,25 @@ test('registered devices may both send and receive only on explicit directed rou
   assert.equal(intents.next(f.actors.source,'destination').kind,'download');
   assert.deepEqual(intents.next(f.actors.source,'source'),{kind:'idle'});
 });
+
+test('batch preparation is atomic and idempotent; no upload or grant before inspected manifests',t=>{
+  const f=fixture(t,{multi:true}),{store,intents}=f.open();
+  const args={actor:f.actors.owner,sourceDeviceId:'DESKTOP-1QGT8D6',targetDeviceId:'DESKTOP-EEMFO3L',
+    sourcePaths:['docs/one.txt','docs/two.bin'],clientRef:'a'.repeat(32),requestKey:'batch-preparation-test-001'};
+  const a=intents.requestBatch(args);
+  assert.equal(a.requests.length,2);
+  assert(a.requests.every(r=>r.state==='INSPECTING'));
+  assert.deepEqual(intents.requestBatch(args).requests.map(r=>r.request_id),a.requests.map(r=>r.request_id));
+  assert.throws(()=>intents.requestBatch({...args,sourcePaths:['docs/one.txt','docs/three.bin']}),/IDEMPOTENCY_CONFLICT/);
+  assert.throws(()=>intents.requestBatch({...args,sourcePaths:['docs/one.txt','docs/three.bin'],clientRef:'b'.repeat(32)}),/IDEMPOTENCY_CONFLICT/);
+  assert.throws(()=>intents.requestBatch({...args,sourcePaths:['valid.txt','../invalid.txt'],requestKey:'batch-invalid-path-001'}),/INVALID_SOURCE_PATH/);
+  assert.throws(()=>intents.requestBatch({...args,sourcePaths:['a/same.txt','b/SAME.txt'],requestKey:'batch-duplicate-name-01'}),/DUPLICATE_DESTINATION_NAME/);
+  assert.throws(()=>intents.approve(f.actors.owner,a.requests[0].request_id),/TRANSFER_APPROVAL_EXPIRED/);
+  assert.equal(store.db.prepare('SELECT COUNT(*) n FROM transfer_intents').get().n,2);
+  assert.equal(store.db.prepare('SELECT COUNT(*) n FROM transfers').get().n,0);
+  const routes=intents.routes(f.actors.owner,args.clientRef);
+  assert.equal(routes.routes.length,3);
+  assert.deepEqual(intents.routes(f.actors.other,args.clientRef).routes,[]);
+  assert.throws(()=>intents.routes(f.actors.source,args.clientRef),/ACCESS_DENIED/);
+  assert.throws(()=>intents.routes(f.actors.owner,null),/INVALID_TRANSFER_REQUEST/);
+});
