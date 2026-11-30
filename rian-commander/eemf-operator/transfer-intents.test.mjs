@@ -12,13 +12,14 @@ import {createTransferHandler} from './transfer-http.mjs';
 import {createStagingArtifactHandler} from './tenant-artifact-http.mjs';
 
 const sha=x=>createHash('sha256').update(x).digest('hex');
-function fixture(t){
+function fixture(t,{multi=false}={}){
   const dir=mkdtempSync(join(tmpdir(),'rian-transfer-')),file=join(dir,'state.db');
-  const secret=randomBytes(32).toString('hex'),tokens=Object.fromEntries(['owner','source','target','other'].map(x=>[x,randomBytes(40).toString('base64url')]));
-  const directory=new TenantDirectory({devices:[{id:'DESKTOP-1QGT8D6',tenantId:'A'},{id:'DESKTOP-EEMFO3L',tenantId:'A'},{id:'OTHER',tenantId:'B'}],
+  const secret=randomBytes(32).toString('hex'),tokens=Object.fromEntries(['owner','source','target','third','other'].map(x=>[x,randomBytes(40).toString('base64url')]));
+  const directory=new TenantDirectory({devices:[{id:'DESKTOP-1QGT8D6',tenantId:'A'},{id:'DESKTOP-EEMFO3L',tenantId:'A'},{id:'DESKTOP-S0UV4D1',tenantId:'A'},{id:'OTHER',tenantId:'B'}],
     principals:[{id:'owner',tenantId:'A',kind:'owner',tokenSha256:sha(tokens.owner)},
       {id:'source',tenantId:'A',kind:'agent',deviceId:'DESKTOP-1QGT8D6',tokenSha256:sha(tokens.source)},
       {id:'target',tenantId:'A',kind:'agent',deviceId:'DESKTOP-EEMFO3L',tokenSha256:sha(tokens.target)},
+      {id:'third',tenantId:'A',kind:'agent',deviceId:'DESKTOP-S0UV4D1',tokenSha256:sha(tokens.third)},
       {id:'other',tenantId:'B',kind:'owner',tokenSha256:sha(tokens.other)}]});
   const actors=Object.fromEntries(Object.keys(tokens).map(k=>[k,directory.authenticate('Bearer '+tokens[k])]));
   const approval=new OwnerTransferApproval(randomBytes(64).toString('hex'));
@@ -27,7 +28,9 @@ function fixture(t){
     store=new StagingSqlite({filename:file,encryptionKeyHex:secret});
     const broker=new DurableTenantArtifactBroker({directory,approval,store,clock:()=>millis});
     return {store,broker,intents:new TransferIntents({store,directory,approval,broker,
-      allowedPairs:[{sourceDeviceId:'DESKTOP-1QGT8D6',targetDeviceId:'DESKTOP-EEMFO3L'}],clock:()=>millis})};
+      allowedPairs:[{sourceDeviceId:'DESKTOP-1QGT8D6',targetDeviceId:'DESKTOP-EEMFO3L'},
+        ...(multi?[{sourceDeviceId:'DESKTOP-EEMFO3L',targetDeviceId:'DESKTOP-1QGT8D6'},
+          {sourceDeviceId:'DESKTOP-S0UV4D1',targetDeviceId:'DESKTOP-EEMFO3L'}]:[])],clock:()=>millis})};
   };
   t.after(()=>{store?.close();rmSync(dir,{recursive:true,force:true});});
   return {open,close:()=>{store?.close();store=null;},actors,tokens,directory,advance:n=>{millis+=n*1000;},file};
@@ -122,4 +125,32 @@ test('unapproved request expiry blocks passkey approval and device polling',t=>{
   assert.equal(intents.status({actor:f.actors.owner,id:request.request_id,clientRef:'a'.repeat(32)}).state,'EXPIRED');
   assert.throws(()=>intents.approve(f.actors.owner,request.request_id),/TRANSFER_APPROVAL_EXPIRED/);
   assert.deepEqual(intents.next(f.actors.source),{kind:'idle'});
+});
+
+test('registered devices may both send and receive only on explicit directed routes',t=>{
+  const f=fixture(t,{multi:true}),{intents,broker}=f.open();
+  const a='DESKTOP-1QGT8D6',b='DESKTOP-EEMFO3L',c='DESKTOP-S0UV4D1';
+  const input={actor:f.actors.owner,sourceDeviceId:b,targetDeviceId:a,sourcePath:'reverse.bin',clientRef:'a'.repeat(32),requestKey:'reverse-route-test-001'};
+  const reverse=intents.request(input);
+  const third=intents.request({...input,sourceDeviceId:c,targetDeviceId:b,sourcePath:'third.bin',requestKey:'third-device-test-001'});
+  assert.throws(()=>intents.request({...input,sourceDeviceId:a,targetDeviceId:c,requestKey:'denied-route-test-001'}),/TRANSFER_PAIR_NOT_ALLOWED/);
+  assert.throws(()=>intents.request({...input,sourceDeviceId:b,targetDeviceId:b,requestKey:'same-device-test-001'}),/TRANSFER_PAIR_NOT_ALLOWED/);
+  assert.throws(()=>intents.request({...input,targetDeviceId:'OTHER',requestKey:'cross-tenant-test-001'}),/ACCESS_DENIED/);
+  assert.throws(()=>intents.next(f.actors.target),/TRANSFER_ROLE_REQUIRED/);
+  assert.deepEqual(intents.next(f.actors.target,'destination'),{kind:'idle'});
+  // Receiving heartbeat must not mark this same host's sender worker online.
+  assert.equal(intents.status({actor:f.actors.owner,id:reverse.request_id,clientRef:input.clientRef}).source_agent_online,false);
+  assert.equal(intents.status({actor:f.actors.owner,id:third.request_id,clientRef:input.clientRef}).target_agent_online,true);
+  assert.equal(intents.next(f.actors.target,'source').request_id,reverse.request_id);
+  assert.equal(intents.next(f.actors.third,'source').request_id,third.request_id);
+  assert.throws(()=>intents.next(f.actors.third,'destination'),/ACCESS_DENIED/);
+  const bytes=Buffer.from('reverse direction synthetic');
+  intents.manifest({actor:f.actors.target,id:reverse.request_id,name:'reverse.bin',sizeBytes:bytes.length,sha256:sha(bytes)});
+  const approved=intents.approve(f.actors.owner,reverse.request_id);
+  assert.equal(intents.next(f.actors.target,'source').kind,'upload');
+  assert.deepEqual(intents.next(f.actors.target,'destination'),{kind:'idle'});
+  assert.equal(broker.upload({actor:f.actors.target,transferId:approved.transfer_id,index:0,base64:bytes.toString('base64'),chunkSha256:sha(bytes)}).state,'STORED');
+  assert.equal(broker.finalize(f.actors.target,approved.transfer_id).state,'READY');
+  assert.equal(intents.next(f.actors.source,'destination').kind,'download');
+  assert.deepEqual(intents.next(f.actors.source,'source'),{kind:'idle'});
 });
