@@ -71,3 +71,43 @@ To remove a route during an active transfer, cancel affected intents and revoke
 the relevant device token before removing the route configuration.
 The 8 MiB limit, exact-file passkey approval, encrypted chunks, and
 non-destructive copy semantics remain.
+
+
+## Follow-up: large files and exact selected batches (2026-12-01)
+
+Default file limit is still 8 MiB. The isolated transfer service can be
+explicitly configured with RIAN_STAGE_TRANSFER_LARGE_FILES=1 for a 64 MiB
+maximum. Both source and destination profiles must separately opt in to
+64 MiB (Windows installer MaxFileMiB=64). Without that local setting the
+agent refuses larger files. The broker reserves at most 64 MiB across
+the entire opt-in service and finalizes integrity one encrypted chunk
+at a time. Source snapshots remain bounded in memory; destination full
+hashing reads fixed-size blocks. This is not yet a streaming multi-GB
+transport and a 64 MiB maximum is not a measured live throughput guarantee.
+Monitor SQLite/WAL growth and use a separate appropriately sized volume
+before enabling the larger cap. Existing legacy services retain 8 MiB.
+
+New MCP tools:
+- rian_v2_transfer_routes lists enrolled directed routes visible within the
+  authenticated tenant and role-specific agent presence. No permissions
+  are created.
+- rian_v2_request_transfer_batch prepares 2–10 exact relative paths on one
+  permitted route. It validates the whole list, rejects destination basename
+  collisions, atomically creates inspection requests, and deduplicates the
+  same batch key and exact specification. It does not upload or approve.
+- The permission center supports manually selecting 2–10 inspected files
+  on the same route and OAuth client for one user-verified WebAuthn assertion.
+  The challenge binds each exact path, size and hash. A changed or canceled
+  file invalidates the group assertion before any admission. Independent
+  transfer admission may be PARTIAL or BLOCKED due to quota or other errors;
+  report those explicitly. Individual requests keep independent status and
+  cancellation. No blanket approval or folder permission is created.
+
+New tests cover larger-than-8-MiB encrypted chunk round trips, reservation
+limits, local opt-in denial, source preservation, route discovery, batch
+deduplication, selected-manifest approval and replay/changed-scope rejection.
+These are source and synthetic CI checks, not actual PC enrollment or a live
+passkey ceremony. Folder recursion, preserved directory layout, cross-platform
+installer rollout, long-lived transfer policies, and multi-GB object-storage
+streaming require further work. Do not transfer actual files until enrollment,
+source roots and inboxes, and the owner scope are verified.
