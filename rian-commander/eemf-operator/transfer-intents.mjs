@@ -1,5 +1,5 @@
 /** One-passkey, exact-path transfer requests over the existing encrypted broker. */
-import {randomBytes,randomUUID} from 'node:crypto';
+import {randomBytes,randomUUID,createHash} from 'node:crypto';
 import {TenantDirectory,OwnerTransferApproval,ARTIFACT_MAX_BYTES,validateArtifactLimit} from './tenant-artifact-core.mjs';
 import {DurableTenantArtifactBroker} from './durable-tenant-artifacts.mjs';
 import {StagingSqlite} from './staging-sqlite.mjs';
@@ -75,6 +75,9 @@ export class TransferIntents {
       approval_required:state==='AWAITING_APPROVAL'};
   }
   request({actor,sourceDeviceId,targetDeviceId,sourcePath,clientRef,requestKey}){
+    return this.#store.transaction(()=>this.#requestLocked({actor,sourceDeviceId,targetDeviceId,sourcePath,clientRef,requestKey}));
+  }
+  #requestLocked({actor,sourceDeviceId,targetDeviceId,sourcePath,clientRef,requestKey}){
     this.#directory.assertOwner(actor);
     this.#directory.assertDevice(actor.tenantId,sourceDeviceId);
     this.#directory.assertDevice(actor.tenantId,targetDeviceId);
@@ -82,7 +85,7 @@ export class TransferIntents {
     if(typeof clientRef!=='string'||!REF.test(clientRef)||typeof requestKey!=='string'||!KEY.test(requestKey))
       throw Error('INVALID_TRANSFER_REQUEST');
     const safe=safeTransferPath(sourcePath),id=randomUUID(),now=this.#now();
-    return this.#store.transaction(()=>{
+    {
       const old=this.#store.db.prepare('SELECT * FROM transfer_intents WHERE tenant=? AND owner=? AND request_key=?')
         .get(actor.tenantId,actor.id,requestKey);
       if(old){
@@ -90,13 +93,47 @@ export class TransferIntents {
           throw Error('IDEMPOTENCY_CONFLICT');
         return this.#summary(old);
       }
+      const pending=this.#store.db.prepare("SELECT COUNT(*) AS n FROM transfer_intents WHERE tenant=? AND owner=? AND expires>? AND state IN ('INSPECTING','AWAITING_APPROVAL')").get(actor.tenantId,actor.id,now).n;
+      if(pending>=50)throw Error('TRANSFER_REQUEST_QUOTA_EXCEEDED');
       const enc=this.#store.encrypt(Buffer.from(safe.path,'utf8'),'transfer-path|'+actor.tenantId+'|'+id);
       this.#store.db.prepare('INSERT INTO transfer_intents(id,tenant,owner,client_ref,src,dst,source_path_cipher,source_path_iv,source_path_tag,name,request_key,state,created,expires) VALUES(?,?,?,?,?,?,?,?,?,?,?,\'INSPECTING\',?,?)')
         .run(id,actor.tenantId,actor.id,clientRef,sourceDeviceId,targetDeviceId,enc.cipher,enc.iv,enc.tag,
           safe.name,requestKey,now,now+86400);
       this.#store.audit(actor.tenantId,actor.id,id,'TRANSFER_INSPECTION_REQUESTED',now);
       return this.#summary(this.#store.db.prepare('SELECT * FROM transfer_intents WHERE id=?').get(id));
+    }
+  }
+  requestBatch({actor,sourceDeviceId,targetDeviceId,sourcePaths,clientRef,requestKey}){
+    this.#directory.assertOwner(actor);
+    if(typeof clientRef!=='string'||!REF.test(clientRef)||typeof requestKey!=='string'||!KEY.test(requestKey)||
+      !Array.isArray(sourcePaths)||sourcePaths.length<2||sourcePaths.length>10)throw Error('INVALID_TRANSFER_BATCH');
+    const files=sourcePaths.map(safeTransferPath);
+    if(new Set(files.map(f=>f.name.toLowerCase())).size!==files.length)
+      throw Error('DUPLICATE_DESTINATION_NAME');
+    const spec=createHash('sha256').update(JSON.stringify([sourceDeviceId,targetDeviceId,clientRef,files.map(f=>f.path)])).digest('hex');
+    return this.#store.transaction(()=>{
+      const old=this.#store.db.prepare('SELECT * FROM transfer_batches WHERE tenant=? AND owner=? AND request_key=?')
+        .get(actor.tenantId,actor.id,requestKey);
+      if(old){
+        if(old.spec_sha!==spec)throw Error('IDEMPOTENCY_CONFLICT');
+        return {requests:JSON.parse(old.request_ids).map(id=>this.status({actor,id,clientRef})),approval_required:true,max_file_bytes:this.#maxBytes};
+      }
+      const requests=files.map((f,i)=>this.#requestLocked({actor,sourceDeviceId,targetDeviceId,sourcePath:f.path,clientRef,
+        requestKey:'batch_'+createHash('sha256').update(JSON.stringify([requestKey,i])).digest('hex')}));
+      this.#store.db.prepare('INSERT INTO transfer_batches(tenant,owner,request_key,spec_sha,request_ids,created) VALUES(?,?,?,?,?,?)')
+        .run(actor.tenantId,actor.id,requestKey,spec,JSON.stringify(requests.map(r=>r.request_id)),this.#now());
+      return {requests,approval_required:true,max_file_bytes:this.#maxBytes};
     });
+  }
+  routes(actor,clientRef){
+    this.#directory.assertOwner(actor);
+    if(typeof clientRef!=='string'||!REF.test(clientRef))throw Error('INVALID_TRANSFER_REQUEST');
+    const own=new Set(this.#directory.listOwnDevices(actor).map(d=>d.id));
+    const seen=this.#store.db.prepare('SELECT device,role,seen FROM transfer_role_seen WHERE tenant=?').all(actor.tenantId);
+    const online=(device,role)=>seen.some(s=>s.device===device&&s.role===role&&s.seen>this.#now()-30);
+    return {max_file_bytes:this.#maxBytes,routes:[...this.#pairs].map(p=>JSON.parse(p)).filter(([src,dst])=>own.has(src)&&own.has(dst)).map(([src,dst])=>({
+      source_device:src,target_device:dst,source_agent_online:online(src,'source'),target_agent_online:online(dst,'destination')
+    }))};
   }
   manifest({actor,id,sizeBytes,sha256,name}){
     const row=this.#row(actor,id);this.#directory.assertAgent(actor,row.tenant,row.src);
