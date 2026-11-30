@@ -34,9 +34,20 @@ export function stagingConfigFromEnv(env){
   if(artifactsEnabled)cfg.artifactApprovalSecret=env.RIAN_STAGE_APPROVAL_SECRET||'';
   if(transferEnabled){
     cfg.transferPairs=parseJson(env.RIAN_STAGE_TRANSFER_PAIRS_JSON,'TRANSFER_PAIRS');
-    if(!Array.isArray(cfg.transferPairs)||cfg.transferPairs.length!==1||
-      cfg.transferPairs[0]?.sourceDeviceId!=='DESKTOP-1QGT8D6'||
-      cfg.transferPairs[0]?.targetDeviceId!=='DESKTOP-EEMFO3L')throw Error('INVALID_TRANSFER_PAIR_CONFIG');
+    // Explicit directed pairs only. Registration alone grants no transfer access.
+    const registered=new Map(cfg.devices.map(d=>[d.id,d.tenantId]));
+    const enrolled=new Set(cfg.principals.filter(p=>p.kind==='agent'&&registered.get(p.deviceId)===p.tenantId).map(p=>p.deviceId));
+    const unique=new Set();
+    if(!Array.isArray(cfg.transferPairs)||!cfg.transferPairs.length||cfg.transferPairs.length>256)throw Error('INVALID_TRANSFER_PAIR_CONFIG');
+    for(const p of cfg.transferPairs){
+      if(!p||typeof p!=='object'||Array.isArray(p)||Object.keys(p).length!==2||
+        typeof p.sourceDeviceId!=='string'||typeof p.targetDeviceId!=='string'||
+        p.sourceDeviceId===p.targetDeviceId||!enrolled.has(p.sourceDeviceId)||!enrolled.has(p.targetDeviceId)||
+        registered.get(p.sourceDeviceId)!==registered.get(p.targetDeviceId))throw Error('INVALID_TRANSFER_PAIR_CONFIG');
+      const key=JSON.stringify([p.sourceDeviceId,p.targetDeviceId]);
+      if(unique.has(key))throw Error('INVALID_TRANSFER_PAIR_CONFIG');
+      unique.add(key);
+    }
   }
   if(jobsEnabled){
     cfg.approvers=parseJson(env.RIAN_STAGE_APPROVERS_JSON,'APPROVER_CONFIGURATION');
