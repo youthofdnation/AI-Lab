@@ -84,6 +84,9 @@ def safe_name(raw):
     base = raw.split(".", 1)[0].upper()
     if base in {"CON", "PRN", "AUX", "NUL"} or re.fullmatch(r"(COM|LPT)[1-9]", base) or raw.endswith((".", " ")):
         raise TransferError("INVALID_FILENAME")
+    if raw.casefold() in {".ssh", ".aws", ".azure", ".kube", ".docker", ".git", "appdata", "credentials", "secrets",
+                          "rian-secure-backups", "ntuser.dat", "id_rsa", "id_ed25519"} or re.search(r"(^\.env(?:\.|$)|\.(pem|pfx|p12|key|kdbx|ost|pst|eml|msg)$)", raw, re.I):
+        raise TransferError("SENSITIVE_PATH_DENIED")
     return raw
 
 
@@ -104,6 +107,8 @@ def authorized_path(root, relative, *, must_exist):
     user_path = Path(relative)
     if user_path.is_absolute() or any(part in ("..", "", ".") for part in user_path.parts):
         raise TransferError("PATH_OUTSIDE_APPROVED_ROOT")
+    for part in user_path.parts:
+        safe_name(part)
     candidate = root / user_path
     # Disallow symlink components even when they point back inside the root.
     walk = root
@@ -289,7 +294,7 @@ def run_once(client, role, root):
     except TransferError as err:
         failure = str(err)
         allowed = {"SOURCE_FILE_INVALID", "SOURCE_HASH_MISMATCH", "PATH_OUTSIDE_APPROVED_ROOT",
-                   "SYMLINK_NOT_ALLOWED", "DESTINATION_EXISTS_DIFFERENT_CONTENT",
+                   "SYMLINK_NOT_ALLOWED", "SENSITIVE_PATH_DENIED", "DESTINATION_EXISTS_DIFFERENT_CONTENT",
                    "APPROVED_ROOT_NOT_DIRECTORY", "APPROVED_INBOX_INVALID",
                    "ATOMIC_COMMIT_UNAVAILABLE", "FULL_FILE_HASH_MISMATCH"}
         if failure in allowed:

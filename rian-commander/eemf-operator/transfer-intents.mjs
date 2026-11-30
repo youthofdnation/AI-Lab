@@ -9,15 +9,18 @@ const KEY=/^[A-Za-z0-9_-]{16,80}$/;
 const REF=/^[a-f0-9]{16,64}$/;
 const SHA=/^[a-f0-9]{64}$/;
 const FAILURE=new Set(['SOURCE_FILE_INVALID','SOURCE_HASH_MISMATCH','PATH_OUTSIDE_APPROVED_ROOT',
-  'SYMLINK_NOT_ALLOWED','DESTINATION_EXISTS_DIFFERENT_CONTENT','APPROVED_ROOT_NOT_DIRECTORY',
+  'SYMLINK_NOT_ALLOWED','SENSITIVE_PATH_DENIED','DESTINATION_EXISTS_DIFFERENT_CONTENT','APPROVED_ROOT_NOT_DIRECTORY',
   'APPROVED_INBOX_INVALID','ATOMIC_COMMIT_UNAVAILABLE','FULL_FILE_HASH_MISMATCH']);
+const SENSITIVE_SEGMENT=/^(?:\.ssh|\.aws|\.azure|\.kube|\.docker|\.git|appdata|credentials|secrets|rian-secure-backups|ntuser\.dat|id_rsa|id_ed25519)$/i;
+const SENSITIVE_FILE=/(?:^\.env(?:\.|$)|\.(?:pem|pfx|p12|key|kdbx|ost|pst|eml|msg)$)/i;
 
 export function safeTransferPath(value){
   if(typeof value!=='string'||value.length<1||value.length>240||value.startsWith('/')||
     /[\\\x00-\x1f\x7f<>:"|?*]/.test(value))throw Error('INVALID_SOURCE_PATH');
   const parts=value.split('/');
   if(parts.some(x=>!x||x==='.'||x==='..'||x.endsWith('.')||x.endsWith(' ')||
-    /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(x)))throw Error('INVALID_SOURCE_PATH');
+    /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(x)||
+    SENSITIVE_SEGMENT.test(x)||SENSITIVE_FILE.test(x)))throw Error('INVALID_SOURCE_PATH');
   const name=parts.at(-1).normalize('NFC');
   if(name.length>120)throw Error('INVALID_SOURCE_PATH');
   return {path:value.normalize('NFC'),name};
@@ -165,7 +168,7 @@ export class TransferIntents {
     if(!FAILURE.has(code)||!['INSPECTING','TRANSFERRING'].includes(this.#state(row))||
       actor.kind!=='agent'||![row.src,row.dst].includes(actor.deviceId))throw Error('INVALID_TRANSFER_FAILURE');
     if(row.state==='INSPECTING'&&actor.deviceId!==row.src)throw Error('ACCESS_DENIED');
-    if(row.state==='TRANSFERRING'&&actor.deviceId===row.src&&!['SOURCE_FILE_INVALID','SOURCE_HASH_MISMATCH','PATH_OUTSIDE_APPROVED_ROOT','SYMLINK_NOT_ALLOWED','APPROVED_ROOT_NOT_DIRECTORY'].includes(code))
+    if(row.state==='TRANSFERRING'&&actor.deviceId===row.src&&!['SOURCE_FILE_INVALID','SOURCE_HASH_MISMATCH','PATH_OUTSIDE_APPROVED_ROOT','SYMLINK_NOT_ALLOWED','SENSITIVE_PATH_DENIED','APPROVED_ROOT_NOT_DIRECTORY'].includes(code))
       throw Error('INVALID_TRANSFER_FAILURE');
     if(row.transfer_id){
       try{this.#broker.cancel(this.#directory.ownerFromVerifiedSession(row.tenant,row.owner),row.transfer_id);}

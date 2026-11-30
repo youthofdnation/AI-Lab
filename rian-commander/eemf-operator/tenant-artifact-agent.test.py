@@ -191,6 +191,12 @@ class AgentTests(unittest.TestCase):
         with self.assertRaisesRegex(agent.TransferError,'SYMLINK_NOT_ALLOWED'):
             agent.authorized_path(self.source,'alias',must_exist=True)
 
+    def test_rejects_sensitive_paths_even_with_a_compromised_relay(self):
+        for name in ('.env', 'key.pem', 'id_rsa'):
+            (self.source/name).write_text('synthetic secret')
+            with self.assertRaises(agent.TransferError):
+                agent.inspect_source(self.source,name)
+
     def test_failed_destination_checksum_must_not_ack(self):
         content=b'a'*100
         (self.source/'result.bin').write_bytes(content)

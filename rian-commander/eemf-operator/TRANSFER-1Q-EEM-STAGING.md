@@ -8,6 +8,7 @@ Status: source implementation and synthetic process E2E only. Real PC installati
 - The 1Q agent can read only a configured absolute source root. It cannot write there or run arbitrary commands.
 - The EEM agent can write only one configured absolute inbox. An existing different file is never overwritten.
 - One owner request names one relative source file (maximum 8 MiB). The source agent reports its size and SHA-256. The fixed permission center shows the path, source, destination, size and hash before a user-verified passkey approval. Approval signs only this manifest.
+- The server and agent independently reject traversal, symlinks/junctions, Windows reserved names, credential folders, `.env`, private-key formats and mail archive files. The agent rechecks the opened file identity and hash. Content sensitivity still requires the owner's judgment before approval; the staging server handles encrypted chunks.
 - `rian_v2_request_transfer`, `rian_v2_transfer_status`, and `rian_v2_cancel_transfer` are the only transfer MCP tools. Request/status are bound to the same owner, tenant, and OAuth client reference. No MCP approval tool exists.
 - This operation **copies** the file. The source remains intact; deletion needs a separate Level 2 authorization and is outside this feature.
 

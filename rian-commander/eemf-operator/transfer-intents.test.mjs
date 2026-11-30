@@ -94,7 +94,8 @@ test('MCP request and agent manifest are scoped to the OAuth connection; raw bro
 
 test('paths, direction, changed manifests and cancellation fail closed',t=>{
   const f=fixture(t),{intents}=f.open();
-  for(const path of ['../secret','a/../b','a\\b','C:/secret','/absolute','NUL.txt','x//y','x/.','x/'])
+  for(const path of ['../secret','a/../b','a\\b','C:/secret','/absolute','NUL.txt','x//y','x/.','x/',
+    '.ssh/id_rsa','AppData/Local/token.txt','project/.env','private.pfx'])
     assert.throws(()=>safeTransferPath(path),/INVALID_SOURCE_PATH/);
   const input={actor:f.actors.owner,sourceDeviceId:'DESKTOP-1QGT8D6',targetDeviceId:'DESKTOP-EEMFO3L',
     sourcePath:'safe.bin',clientRef:'a'.repeat(32),requestKey:'safe-request-key-001'};
