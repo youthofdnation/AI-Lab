@@ -206,8 +206,11 @@ export class TransferIntents {
       !['source','destination'].includes(role))throw Error('ACCESS_DENIED');
     this.#store.db.prepare('INSERT INTO transfer_role_seen(tenant,device,role,seen) VALUES(?,?,?,?) ON CONFLICT(tenant,device,role) DO UPDATE SET seen=excluded.seen')
       .run(actor.tenantId,actor.deviceId,role,this.#now());
-    const rows=this.#store.db.prepare("SELECT * FROM transfer_intents WHERE tenant=? AND (src=? OR dst=?) AND state IN ('INSPECTING','TRANSFERRING') AND expires>? ORDER BY created LIMIT 50")
-      .all(actor.tenantId,actor.deviceId,actor.deviceId,this.#now());
+    // Completed or cancelled broker rows must not crowd active work out of the poll window.
+    const now=this.#now();
+    const rows=role==='source'
+      ?this.#store.db.prepare("SELECT i.* FROM transfer_intents i LEFT JOIN transfers t ON t.id=i.transfer_id WHERE i.tenant=? AND i.src=? AND i.expires>? AND (i.state='INSPECTING' OR (i.state='TRANSFERRING' AND t.state='UPLOADING' AND t.expires>?)) ORDER BY i.created,i.id LIMIT 50").all(actor.tenantId,actor.deviceId,now,now)
+      :this.#store.db.prepare("SELECT i.* FROM transfer_intents i JOIN transfers t ON t.id=i.transfer_id WHERE i.tenant=? AND i.dst=? AND i.expires>? AND i.state='TRANSFERRING' AND t.state='READY' AND t.expires>? ORDER BY i.created,i.id LIMIT 50").all(actor.tenantId,actor.deviceId,now,now);
     for(const row of rows){
       if(!this.#pairs.has(JSON.stringify([row.src,row.dst])))continue;
       if(role==='source'&&row.src===actor.deviceId&&row.state==='INSPECTING')return {kind:'inspect',request_id:row.id,source_path:this.#path(row)};
