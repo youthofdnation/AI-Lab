@@ -224,7 +224,8 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       const c=auth.consumeChallenge({id:x.challenge_id,kind:x.kind,tenant:s.tenant,owner:s.owner,sessionSha:s.sha});
       await verifyAssertion(x.response,c.challenge,s.tenant,s.owner);
       if(c.kind==='approve_transfer_batch'){
-        const batch=transferBatchPreview(s,JSON.parse(c.scope_json));
+        let batch;
+        try{batch=transferBatchPreview(s,JSON.parse(c.scope_json));}catch{throw Error('TRANSFER_SCOPE_CHANGED');}
         if(batch.digest!==c.scope_hash)throw Error('TRANSFER_SCOPE_CHANGED');
         // Exact same route, OAuth client, file paths, sizes and hashes were
         // bound to the single assertion. Each file retains an independent
@@ -345,7 +346,7 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       try{return await api(request,path,s);}catch(e){
         const code=String(e?.message||'INVALID_REQUEST');
         const publicCode=/^[A-Z][A-Z0-9_]{2,60}$/.test(code)?code:'INVALID_REQUEST';
-        return fail(publicCode,['CHALLENGE_NOT_FOUND','PASSKEY_COUNTER_REPLAY','POLICY_SCOPE_CHANGED','JOB_SCOPE_CHANGED','APPROVAL_NOT_PENDING','READ_POLICY_ALREADY_ACTIVE'].includes(publicCode)?409:400);
+        return fail(publicCode,['CHALLENGE_NOT_FOUND','PASSKEY_COUNTER_REPLAY','POLICY_SCOPE_CHANGED','JOB_SCOPE_CHANGED','TRANSFER_SCOPE_CHANGED','APPROVAL_NOT_PENDING','READ_POLICY_ALREADY_ACTIVE'].includes(publicCode)?409:400);
       }
     }
     return fail('NOT_FOUND',404);
