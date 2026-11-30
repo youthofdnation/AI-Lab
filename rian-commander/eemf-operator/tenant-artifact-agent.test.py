@@ -151,6 +151,23 @@ class AgentTests(unittest.TestCase):
             with self.assertRaisesRegex(agent.TransferError,'AGENT_TOKEN_FILE_INVALID'):
                 agent.load_agent_config(str(config))
 
+    def test_large_file_cap_is_explicit_and_copy_integrity_preserved(self):
+        content = b'L' * (agent.MAX_BYTES + 17)
+        (self.source/'result.bin').write_bytes(content)
+        t = FakeTransfer(content)
+        with self.assertRaisesRegex(agent.TransferError,'SOURCE_FILE_INVALID'):
+            agent.inspect_source(self.source,'result.bin')
+        with self.assertRaisesRegex(agent.TransferError,'INVALID_ARTIFACT_LIMIT'):
+            agent.inspect_source(self.source,'result.bin',agent.LARGE_MAX_BYTES+1)
+        manifest=agent.inspect_source(self.source,'result.bin',agent.LARGE_MAX_BYTES)
+        self.assertEqual(manifest['sha256'],agent.sha256(content))
+        self.assertEqual(agent.upload(t.client('source'),self.source,'result.bin',t.id,agent.LARGE_MAX_BYTES)['state'],'READY')
+        with self.assertRaisesRegex(agent.TransferError,'UNSUPPORTED_MANIFEST'):
+            agent.download(t.client('target'),self.target,t.id)
+        self.assertEqual(agent.download(t.client('target'),self.target,t.id,agent.LARGE_MAX_BYTES)['state'],'DELIVERED')
+        self.assertEqual((self.target/'result.bin').read_bytes(),content)
+        self.assertEqual((self.source/'result.bin').read_bytes(),content)
+
     def test_upload_interruption_then_idempotent_retry(self):
         content=os.urandom(agent.CHUNK_BYTES+17)
         (self.source/'result.bin').write_bytes(content)
