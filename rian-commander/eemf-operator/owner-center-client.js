@@ -58,13 +58,13 @@ function render(state){
       state.passkeys.map(k=>'<p>패스키 …'+esc(k.id_suffix)+' · '+esc(when(k.created_at))+
         ' <button data-action="revoke-passkey" data-id="'+esc(k.id)+'">패스키 철회</button></p>').join(''):'')+
     '<button data-action="logout">로그아웃</button></section>'+
-    (state.transfers?.length?'<section><h2>등록 PC 간 파일 전송</h2><p>파일별 설정된 크기 한도 내에서 전송합니다. 원본 경로와 해시 확인 뒤에만 패스키로 승인합니다.</p>'+
+    (state.transfers?.length?'<section><h2>등록 PC 간 파일 전송</h2><p>파일별 설정된 크기 한도 내에서 전송합니다. 원본 경로와 해시 확인 뒤에만 패스키로 승인합니다. 같은 경로의 파일 최대 10개를 선택하면 한 번에 인증할 수 있습니다.</p><button data-action="approve-transfer-batch">선택한 파일 일괄 승인</button>'+
       state.transfers.map(t=>'<article><h3>'+esc(t.source_device)+' → '+esc(t.target_device)+'</h3><p>원본: <code>'+esc(t.source_path)+
         '</code> · 크기: '+esc(t.size_bytes??'확인 중')+' bytes · SHA-256: <code>'+esc(t.sha256??'확인 중')+
         '</code></p><p>상태: '+esc(t.state)+' · 송신 에이전트: '+(t.source_agent_online?'온라인':'오프라인')+
         ' · 수신 에이전트: '+(t.target_agent_online?'온라인':'오프라인')+' · 만료: '+esc(when(t.expires_at))+
         (t.error?' · 오류: '+esc(t.error):'')+'</p>'+
-        (t.state==='AWAITING_APPROVAL'?'<button data-action="approve-transfer" data-id="'+esc(t.request_id)+'">이 파일만 패스키로 승인</button>':'')+
+        (t.state==='AWAITING_APPROVAL'?'<label><input type="checkbox" name="transfer_selected" value="'+esc(t.request_id)+'"> 이 파일을 일괄 승인 목록에 포함</label><button data-action="approve-transfer" data-id="'+esc(t.request_id)+'">이 파일만 패스키로 승인</button>':'')+
         (['INSPECTING','AWAITING_APPROVAL','TRANSFERRING'].includes(t.state)?'<button data-action="cancel-transfer" data-id="'+esc(t.request_id)+'">전송 취소</button>':'')+
         '</article>').join('')+'</section>':'')+
     '<section><h2>승인 대기 <small>자동 갱신</small></h2>'+
@@ -102,7 +102,7 @@ async function refresh(force=false){
     if(!response.ok)throw Error('상태 조회 실패');
     const data=await response.json(),serialized=JSON.stringify(data);
     if(force||serialized!==last){
-      if(!force&&document.activeElement?.closest('#center article'))return;
+      if(!force&&(document.activeElement?.closest('#center article')||center.querySelector('input[name=transfer_selected]:checked')))return;
       last=serialized;render(data);
     }
   }catch(error){notify(error.message,true);}
@@ -144,6 +144,17 @@ async function approveTransfer(id){
   notify('파일 전송 승인 완료 · '+result.state+' · 요청 '+result.request_id);
   await refresh(true);
 }
+async function approveTransferBatch(){
+  if(!available())return;
+  const ids=[...center.querySelectorAll('input[name=transfer_selected]:checked')].map(x=>x.value);
+  if(ids.length<2||ids.length>10){notify('같은 송신·수신 경로의 확인된 파일 2~10개를 선택하세요.',true);return;}
+  if(!confirm('화면에서 직접 선택한 '+ids.length+'개 파일만 승인합니다. 다른 파일이나 폴더는 포함되지 않습니다. 계속하시겠습니까?'))return;
+  const options=await post('approve/options',{transfer_ids:ids});
+  const response=await webauthn.startAuthentication({optionsJSON:options.optionsJSON});
+  const result=await post('approve/verify',{challenge_id:options.challenge_id,response,kind:'approve_transfer_batch'});
+  notify('일괄 승인 결과 · '+result.state+' · 승인 '+result.admitted.length+'건 / 차단 '+result.blocked.length+'건',result.blocked.length>0);
+  await refresh(true);
+}
 center?.addEventListener('submit',async event=>{
   const form=event.target.closest('form[data-action]');if(!form)return;
   event.preventDefault();
@@ -165,6 +176,7 @@ center?.addEventListener('click',async event=>{
     if(button.dataset.action==='register')await enroll();
     else if(button.dataset.action==='approve-job')await approveJob(button.dataset.id);
     else if(button.dataset.action==='approve-transfer')await approveTransfer(button.dataset.id);
+    else if(button.dataset.action==='approve-transfer-batch')await approveTransferBatch();
     else if(button.dataset.action==='cancel-transfer'){
       if(confirm('이 파일 전송을 취소하시겠습니까?')){
         await post('transfer/cancel',{request_id:button.dataset.id});notify('파일 전송 취소 완료');await refresh(true);
