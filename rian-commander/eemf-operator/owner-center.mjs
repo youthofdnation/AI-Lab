@@ -100,6 +100,18 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
   const transferDigest=p=>sha(JSON.stringify({id:p.request_id,tenant:p.tenant,owner:p.owner,
     client_ref:p.client_ref,src:p.source_device,dst:p.target_device,path:p.source_path,
     name:p.name,size:p.size_bytes,sha:p.sha256,expires:p.expires_at,state:p.state}));
+  const transferBatchPreview=(s,ids)=>{
+    if(!transferIntents)throw Error('TRANSFER_NOT_CONFIGURED');
+    if(!Array.isArray(ids)||ids.length<2||ids.length>10||ids.some(id=>typeof id!=='string'||!UUID.test(id))||new Set(ids).size!==ids.length)
+      throw Error('INVALID_TRANSFER_BATCH');
+    const previews=[...ids].sort().map(id=>transferIntents.preview(actor(s),id));
+    const first=previews[0];
+    if(previews.some(p=>p.state!=='AWAITING_APPROVAL'||p.tenant!==s.tenant||p.owner!==s.owner||
+       p.source_device!==first.source_device||p.target_device!==first.target_device||p.client_ref!==first.client_ref))
+      throw Error('TRANSFER_BATCH_SCOPE_MISMATCH');
+    if(new Set(previews.map(p=>p.name.toLowerCase())).size!==previews.length)throw Error('DUPLICATE_DESTINATION_NAME');
+    return {previews,digest:sha(JSON.stringify(previews.map(transferDigest)))};
+  };
   const authenticationOptions=async credentials=>generateAuthenticationOptions({rpID,userVerification:'required',
     allowCredentials:credentials.map(k=>({id:k.id,transports:k.transports}))});
   const verifyAssertion=async(response,challenge,tenant=null,owner=null)=>{
@@ -176,12 +188,16 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       return json(transferIntents.cancel(actor(s),x.request_id));
     }
     if(path==='/v2/permissions/api/approve/options'){
-      exact(x,['request_id','job_id','transfer_id','scope']);
-      if([x.request_id,x.job_id,x.transfer_id].filter(Boolean).length!==1)throw Error('INVALID_APPROVAL_TARGET');
+      exact(x,['request_id','job_id','transfer_id','transfer_ids','scope']);
+      if([x.request_id,x.job_id,x.transfer_id,x.transfer_ids].filter(Boolean).length!==1)throw Error('INVALID_APPROVAL_TARGET');
       const keys=passkeys(s);
       if(!keys.length)throw Error('PASSKEY_NOT_REGISTERED');
       let kind,requestId,scopeHash,scopeJson=null;
-      if(x.transfer_id){
+      if(x.transfer_ids){
+        const batch=transferBatchPreview(s,x.transfer_ids);
+        kind='approve_transfer_batch';requestId=batch.previews[0].request_id;scopeHash=batch.digest;
+        scopeJson=JSON.stringify(batch.previews.map(p=>p.request_id));
+      }else if(x.transfer_id){
         if(!transferIntents)throw Error('TRANSFER_NOT_CONFIGURED');
         const p=transferIntents.preview(actor(s),x.transfer_id);
         if(p.state!=='AWAITING_APPROVAL')throw Error('APPROVAL_NOT_PENDING');
@@ -204,9 +220,24 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
     }
     if(path==='/v2/permissions/api/approve/verify'){
       exact(x,['challenge_id','response','kind'],['challenge_id','response','kind']);
-      if(!['approve_policy','approve_job','approve_transfer'].includes(x.kind))throw Error('INVALID_APPROVAL_TARGET');
+      if(!['approve_policy','approve_job','approve_transfer','approve_transfer_batch'].includes(x.kind))throw Error('INVALID_APPROVAL_TARGET');
       const c=auth.consumeChallenge({id:x.challenge_id,kind:x.kind,tenant:s.tenant,owner:s.owner,sessionSha:s.sha});
       await verifyAssertion(x.response,c.challenge,s.tenant,s.owner);
+      if(c.kind==='approve_transfer_batch'){
+        const batch=transferBatchPreview(s,JSON.parse(c.scope_json));
+        if(batch.digest!==c.scope_hash)throw Error('TRANSFER_SCOPE_CHANGED');
+        // Exact same route, OAuth client, file paths, sizes and hashes were
+        // bound to the single assertion. Each file retains an independent
+        // durable transfer and quota check; report partial admission honestly.
+        const admitted=[],blocked=[];
+        for(const p of batch.previews){
+          try{admitted.push(transferIntents.approve(actor(s),p.request_id));}
+          catch(e){
+            blocked.push({request_id:p.request_id,error:/^[A-Z][A-Z0-9_]{2,60}$/.test(e?.message||'')?e.message:'TRANSFER_APPROVAL_FAILED'});
+          }
+        }
+        return json({state:blocked.length?(admitted.length?'PARTIAL':'BLOCKED'):'TRANSFERRING',admitted,blocked});
+      }
       if(c.kind==='approve_transfer'){
         if(!transferIntents)throw Error('TRANSFER_NOT_CONFIGURED');
         const p=transferIntents.preview(actor(s),c.request_id);
