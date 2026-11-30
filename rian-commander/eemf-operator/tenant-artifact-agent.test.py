@@ -98,7 +98,7 @@ class AgentTests(unittest.TestCase):
             calls=[]
             def request(self,method,path,payload=None):
                 self.calls.append((method,path,payload))
-                if path=='/v2/transfer-requests/next':
+                if path=='/v2/transfer-requests/next/source':
                     return {'kind':'inspect','request_id':request_id,'source_path':'result.bin'}
                 return {'state':'AWAITING_APPROVAL'}
         client=InspectClient()
@@ -132,11 +132,18 @@ class AgentTests(unittest.TestCase):
         profile={'device_id':'DESKTOP-1QGT8D6','role':'source','relay_url':'https://transfer.example.test',
                  'root':str(self.source),'state_dir':str(self.root),'token_file':str(token_file),'poll_seconds':10}
         config.write_text(json.dumps(profile))
-        with patch.dict(os.environ,{'COMPUTERNAME':'DESKTOP-1QGT8D6'}):
+        with patch.dict(os.environ,{'COMPUTERNAME':'DESKTOP-1QGT8D6'}), patch.object(agent.socket,'gethostname',return_value='DESKTOP-1QGT8D6'):
             loaded,token=agent.load_agent_config(str(config))
             self.assertEqual(loaded['root'],str(self.source))
             self.assertEqual(token,'A'*48)
-            config.write_text(json.dumps({**profile,'role':'destination'}))
+            config.write_text(json.dumps({**profile,'role':'destination','root':str(self.target)}))
+            destination,_=agent.load_agent_config(str(config))
+            self.assertEqual(destination['role'],'destination')
+            self.assertEqual(destination['root'],str(self.target))
+            config.write_text(json.dumps({**profile,'device_id':'DESKTOP-OTHER'}))
+            with self.assertRaisesRegex(agent.TransferError,'AGENT_DEVICE_ROLE_MISMATCH'):
+                agent.load_agent_config(str(config))
+            config.write_text(json.dumps({**profile,'role':'shell'}))
             with self.assertRaisesRegex(agent.TransferError,'AGENT_DEVICE_ROLE_MISMATCH'):
                 agent.load_agent_config(str(config))
             (self.source/'outside.token').write_text('B'*48)
