@@ -12,6 +12,7 @@ param(
   [string]$RelayUrl,
   [string]$SourceRoot,
   [string]$InboxRoot,
+  [ValidateSet(8,64)][int]$MaxFileMiB=8,
   [string]$TokenFile
 )
 $ErrorActionPreference='Stop'
@@ -78,7 +79,7 @@ $tokenTarget=Join-Path $profile 'device.token'
 Set-Content -LiteralPath $tokenTarget -Value $token -NoNewline -Encoding ascii
 $config=Join-Path $profile 'agent.json'
 @{device_id=$device;role=$Role;relay_url=$RelayUrl.TrimEnd('/');root=$root;state_dir=$state;
-  token_file=$tokenTarget;poll_seconds=10} | ConvertTo-Json -Compress | Set-Content -LiteralPath $config -Encoding utf8
+  token_file=$tokenTarget;poll_seconds=10;max_file_bytes=($MaxFileMiB*1MB)} | ConvertTo-Json -Compress | Set-Content -LiteralPath $config -Encoding utf8
 Remove-Variable token
 & icacls.exe $profile /inheritance:r /grant:r "${who}:(OI)(CI)F" /T | Out-Null
 if($LASTEXITCODE -ne 0){ throw 'Could not restrict profile ACL' }
