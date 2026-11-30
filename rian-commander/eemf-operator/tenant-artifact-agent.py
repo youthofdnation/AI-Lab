@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import ssl
+import socket
 import stat
 import sys
 import time
@@ -273,7 +274,9 @@ def single_agent_lock(state_dir, role):
 
 
 def run_once(client, role, root):
-    task = client.request("GET", "/v2/transfer-requests/next")
+    if role not in ("source", "destination"):
+        raise TransferError("AGENT_DEVICE_ROLE_MISMATCH")
+    task = client.request("GET", "/v2/transfer-requests/next/" + role)
     if task.get("kind") == "idle":
         return {"state": "IDLE"}
     kind = task.get("kind")
@@ -316,10 +319,13 @@ def load_agent_config(filename):
     required = {"device_id", "role", "relay_url", "root", "state_dir", "token_file", "poll_seconds"}
     if not isinstance(cfg, dict) or set(cfg) != required:
         raise TransferError("AGENT_CONFIG_INVALID")
-    expected = {"source": "DESKTOP-1QGT8D6", "destination": "DESKTOP-EEMFO3L"}
-    if not isinstance(cfg["role"], str) or cfg["role"] not in expected or cfg["device_id"] != expected[cfg["role"]]:
-        raise TransferError("AGENT_DEVICE_ROLE_MISMATCH")
-    if os.name == "nt" and os.environ.get("COMPUTERNAME", "").upper() != cfg["device_id"]:
+    # Role and root are explicitly provisioned by the owner on each host.
+    # The broker independently enforces the device token and directed pair.
+    local_device = os.environ.get("COMPUTERNAME", "") if os.name == "nt" else socket.gethostname()
+    if (cfg["role"] not in ("source", "destination") or
+            not isinstance(cfg["device_id"], str) or
+            not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", cfg["device_id"]) or
+            not local_device or local_device.casefold() != cfg["device_id"].casefold()):
         raise TransferError("AGENT_DEVICE_ROLE_MISMATCH")
     if type(cfg["poll_seconds"]) is not int or not 3 <= cfg["poll_seconds"] <= 60 or not isinstance(cfg["relay_url"], str):
         raise TransferError("AGENT_CONFIG_INVALID")
