@@ -193,6 +193,19 @@ class ReadSearchTests(Fixture):
         self.assertIsNone(row["attachment_count"])
         self.assertEqual(row["attachment_metadata_state"], "NOT_INDEXED")
 
+    def test_old_missing_bodies_do_not_make_a_complete_recent_range_partial(self):
+        key = next(k for k, v in self.index["messages"].items() if mail.parse_iso(v["date"]) < NOW - dt.timedelta(days=10))
+        mail.MailStore(self.data).put_body(key, "")
+        result = mail.search(self.data, "no-match", since="2026-11-20", until=mail.iso(NOW))
+        self.assertEqual(result["body_search_missing_count"], 0)
+        self.assertTrue(result["search_scope_complete"])
+        self.assertEqual(result["search_status"], "NO_MATCHES")
+        recent_key = next(k for k, v in self.index["messages"].items() if mail.parse_iso(v["date"]) == NOW)
+        mail.MailStore(self.data).put_body(recent_key, "x" * mail.MAX_BODY_STORE_BYTES)
+        result = mail.search(self.data, "no-match", since="2026-11-20", until=mail.iso(NOW))
+        self.assertEqual(result["body_search_truncated_count"], 1)
+        self.assertFalse(result["search_scope_complete"])
+
     def test_sync_repairs_attachments_and_preserves_duplicate_folder_membership(self):
         from email.message import EmailMessage
         msg = EmailMessage()

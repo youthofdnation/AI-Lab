@@ -655,6 +655,7 @@ def search(data_dir, query, limit=20, offset=0, since=None, until=None, sender=N
     store = MailStore(data_dir)
     start, end = _date_bound(since), _date_bound(until, end=True)
     hits = []
+    missing = truncated = 0
     for key, meta in index["messages"].items():
         date = parse_iso(meta.get("date"))
         if start is not None and (date is None or date < start):
@@ -665,13 +666,18 @@ def search(data_dir, query, limit=20, offset=0, since=None, until=None, sender=N
             continue
         if recipient is not None and _normalized(recipient) not in _normalized(meta.get("to")):
             continue
-        if not _matches_folder(meta, folder) or not _matches_text(store, key, meta, query):
+        if not _matches_folder(meta, folder):
+            continue
+        if not store.has_body(key):
+            missing += 1
+        elif store.body_path(key).stat().st_size >= MAX_BODY_STORE_BYTES:
+            truncated += 1
+        if not _matches_text(store, key, meta, query):
             continue
         hits.append((key, meta))
     hits.sort(key=lambda kv: (kv[1].get("date", ""), kv[0]), reverse=True)
     quality = _index_quality(index, since=start, until=end, folder=folder)
-    missing = sum(not store.has_body(k) for k in index["messages"])
-    if query.strip() and missing:
+    if query.strip() and (missing or truncated):
         quality["search_scope_complete"] = False
     return {"ok": True, "query": query, "count": len(hits), "offset": offset,
             "next_offset": offset + limit if offset + limit < len(hits) and offset + limit <= 500 else None,
@@ -679,7 +685,8 @@ def search(data_dir, query, limit=20, offset=0, since=None, until=None, sender=N
                          "subject": v.get("subject"), "folder": v.get("folder"), "folders": _folders(v),
                          **_attachments(v)} for k, v in hits[offset:offset + limit]],
             "updated_at": index.get("updated_at"), "synced_at": index.get("updated_at"),
-            **quality, "body_search_missing_count": missing, "searched_fields": ["subject", "from", "to", "cached_body"],
+            **quality, "body_search_missing_count": missing, "body_search_truncated_count": truncated,
+            "searched_fields": ["subject", "from", "to", "cached_body"],
             "body_search_max_bytes": MAX_BODY_STORE_BYTES,
             "search_status": "MATCHES" if hits else "NO_MATCHES" if quality["search_scope_complete"] else "NO_MATCHES_IN_PARTIAL_INDEX",
             "date_only_timezone": "UTC", "bodies_included": False, "mailbox_modified": False}
