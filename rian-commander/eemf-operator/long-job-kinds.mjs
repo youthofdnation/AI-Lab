@@ -6,9 +6,9 @@
  * own local allowlist and builds the fixed local operation itself, so a
  * compromised relay cannot turn a mail sync into an arbitrary command.
  *
- * Mail bounds are NOT re-invented here: they come from the reviewed
- * `planOutlookOperation` scope (1-14 day sync, <=1000 messages, one hex message
- * ID per read, metadata-only search). No kind can send, delete or move mail.
+ * Sync/read bounds reuse `planOutlookOperation` (1-14 days, <=1000 messages,
+ * one hex ID). Dedicated search validates data separately from legacy CLI
+ * arguments; it returns metadata only. No kind can send, delete or move mail.
  */
 import {createHash} from 'node:crypto';
 import {planOutlookOperation} from './outlook-ops-scope.mjs';
@@ -20,6 +20,19 @@ function exactKeys(params,allowed,required=allowed){
 }
 function plan(request){
   try{return planOutlookOperation(request);}catch(e){throw Error('MAIL_SCOPE_DENIED:'+String(e.message).slice(0,40));}
+}
+function searchText(value,{empty=false}={}){
+  return typeof value==='string'&&value.length<=120&&(empty||value.trim().length>0)&&!/[\x00-\x1f\x7f]/.test(value);
+}
+// Dedicated jobs pass data to Python, never argv. Keep the legacy CLI planner
+// unchanged; an empty query here means a bounded, filtered metadata listing.
+function dateBound(value,end=false){
+  if(typeof value!=='string'||!/^\d{4}-\d\d-\d\d(?:T\d\d:\d\d:\d\d(?:Z|[+-]\d\d:\d\d))?$/.test(value))throw Error('MAIL_DATE_INVALID');
+  const day=Date.parse(value.slice(0,10)+'T00:00:00Z');
+  if(!Number.isFinite(day)||new Date(day).toISOString().slice(0,10)!==value.slice(0,10))throw Error('MAIL_DATE_INVALID');
+  const n=value.length===10?day+(end?86399999:0):Date.parse(value);
+  if(!Number.isFinite(n)||(value.length>10&&(Number(value.slice(11,13))>23||Number(value.slice(14,16))>59||Number(value.slice(17,19))>59)))throw Error('MAIL_DATE_INVALID');
+  return n;
 }
 
 const MAIL_KINDS={
@@ -36,15 +49,22 @@ const MAIL_KINDS={
       '기존 색인은 쓰기 전에 자동 백업, 계정이 다르면 아무것도 바꾸지 않고 중단','메일 발송·삭제·이동·읽음 표시 변경 없음']
   },
   'mail.search':{
-    label:'업무메일 메타데이터 검색 (제목·보낸사람·날짜만)',
+    label:'업무메일 검색 (제목·본문 검색, 메타데이터만 반환)',
     lockGroup:null,maxRuntimeSeconds:120,leaseSeconds:60,grantable:true,
     validate(p){
-      exactKeys(p,['query','limit'],['query']);
+      exactKeys(p,['query','limit','offset','since','until','sender','recipient','folder'],['query']);
       const limit=p.limit===undefined?20:p.limit;
-      plan({kind:'search',query:p.query,limit});
-      return {query:p.query,limit};
+      if(!searchText(p.query,{empty:true})||p.query.trimStart().startsWith('-'))throw Error('MAIL_QUERY_INVALID');
+      if(!Number.isInteger(limit)||limit<1||limit>20)throw Error('MAIL_LIMIT_INVALID');
+      const offset=p.offset===undefined?0:p.offset;
+      if(!Number.isInteger(offset)||offset<0||offset>500)throw Error('MAIL_OFFSET_INVALID');
+      for(const key of ['sender','recipient','folder'])if(p[key]!==undefined&&
+        !searchText(p[key]))throw Error('MAIL_FILTER_INVALID');
+      const since=p.since===undefined?null:dateBound(p.since),until=p.until===undefined?null:dateBound(p.until,true);
+      if(since!==null&&until!==null&&since>until)throw Error('MAIL_DATE_RANGE_INVALID');
+      return {query:p.query,limit,offset,...Object.fromEntries(['since','until','sender','recipient','folder'].filter(k=>p[k]!==undefined).map(k=>[k,p[k]]))};
     },
-    describe:p=>['검색어와 일치하는 메일의 제목·보낸사람·날짜·메시지 ID만 최대 '+p.limit+'건','본문은 반환하지 않음']
+    describe:p=>['로컬 제목·본문 검색 후 메타데이터와 첨부파일 정보만 최대 '+p.limit+'건','빈 검색어는 필터 목록 조회, 날짜만 지정하면 UTC 해당 날짜 전체','본문과 첨부파일 내용은 반환하지 않음']
   },
   'mail.read':{
     label:'선택한 메일 1건 본문 읽기',
@@ -60,8 +80,14 @@ const MAIL_KINDS={
 
 /** Opt-in metadata-only jobs; no caller-supplied mailbox path/account or executable. */
 const bounded=(v,min,max)=>Number.isInteger(v)&&v>=min&&v<=max;
-const filterText=v=>typeof v==='string'&&v.length>=1&&v.length<=120&&!/[\x00-\x1f\x7f]/.test(v);
 const RECENT_KINDS={
+  'mail.review_pending':{
+    label:'회신 대조 후보 조회',lockGroup:null,maxRuntimeSeconds:120,leaseSeconds:60,grantable:true,
+    validate(p){exactKeys(p,['days','limit','offset'],['days']);const {days,limit=20,offset=0}=p;
+      if(!bounded(days,1,14)||!bounded(limit,1,20)||!bounded(offset,0,1000))throw Error('INVALID_PARAMS');
+      return {days,limit,offset};},
+    describe:p=>['최근 '+p.days+'일 받은메일과 로컬 발신 색인의 제목 대조 후보','발신 폴더가 없으면 미확인으로 표시','본문·첨부파일 없음']
+  },
   'mail.status':{
     label:'업무메일 로컬 색인 상태 (본문 없음)',lockGroup:null,maxRuntimeSeconds:120,leaseSeconds:60,grantable:true,
     validate(p){exactKeys(p,[]);return {};},
@@ -73,7 +99,8 @@ const RECENT_KINDS={
       exactKeys(p,['days','limit','offset','folder','sender','recipient','query'],['days']);
       const {days,limit=20,offset=0,folder='all'}=p;
       if(!bounded(days,1,14)||!bounded(limit,1,20)||!bounded(offset,0,1000)||!['all','inbox','sent'].includes(folder))throw Error('INVALID_PARAMS');
-      for(const k of ['sender','recipient','query'])if(p[k]!==undefined&&!filterText(p[k]))throw Error('INVALID_PARAMS');
+      for(const k of ['sender','recipient','query'])if(p[k]!==undefined&&!searchText(p[k],{empty:k==='query'}))throw Error(k==='query'?'MAIL_QUERY_INVALID':'MAIL_FILTER_INVALID');
+      if(p.query?.trimStart().startsWith('-'))throw Error('MAIL_QUERY_INVALID');
       return {days,limit,offset,folder,...Object.fromEntries(['sender','recipient','query'].filter(k=>p[k]!==undefined).map(k=>[k,p[k]]))};
     },
     describe:p=>['최근 '+p.days+'일, 최대 '+p.limit+'건씩 메타데이터 조회 (본문 및 첨부파일 없음)','폴더 분류와 발신·수신 정보가 없는 메일은 미확인으로 처리']

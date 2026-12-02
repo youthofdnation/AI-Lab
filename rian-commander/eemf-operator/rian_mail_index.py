@@ -23,12 +23,14 @@ import email
 import email.policy
 import hashlib
 import html
+import importlib.util
 import json
 import os
 import re
 import secrets
 import sys
 import tempfile
+import unicodedata
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
@@ -169,7 +171,11 @@ class MailStore:
         return self.bodies / (message_id + ".txt")
 
     def has_body(self, message_id):
-        return self.body_path(message_id).is_file()
+        path = self.body_path(message_id)
+        if not path.is_file():
+            return False
+        with path.open("rb") as body:
+            return bool(body.read(MAX_BODY_STORE_BYTES).strip())
 
     def put_body(self, message_id, text):
         data = (text or "").encode("utf-8")[:MAX_BODY_STORE_BYTES]
@@ -215,6 +221,10 @@ class FixtureSource:
                             "size": len(m.get("body", "").encode("utf-8")), "attachments": int(m.get("attachments", 0)),
                             "body": m.get("body", "")})
         out.sort(key=lambda x: x["date"], reverse=True)
+        self.coverage = {"complete": len(out) <= limit, "folders": [
+            {"folder": f, "matched": sum(m["folder"] == f for m in out),
+             "fetched": sum(m["folder"] == f for m in out[:limit])}
+            for f in sorted({m["folder"] for m in out})]}
         return out[:limit]
 
 
@@ -268,17 +278,41 @@ class ReadOnlyImap:
 
 
 def _text_body(msg):
-    part = msg.get_body(preferencelist=("plain", "html"))
-    if part is None:
-        return ""
-    try:
-        content = part.get_content()
-    except (LookupError, ValueError):
+    # Empty text/plain must not hide a populated HTML alternative. get_body
+    # excludes attachments and follows multipart/related's designated root.
+    for subtype in ("plain", "html"):
+        part = msg.get_body(preferencelist=(subtype,))
+        if part is None:
+            continue
         payload = part.get_payload(decode=True) or b""
-        content = payload.decode("utf-8", "replace")
-    if part.get_content_type() == "text/html":
-        content = html.unescape(re.sub(r"(?s)<(script|style).*?</\1>|<[^>]+>", " ", content))
-    return content
+        content = None
+        for charset in (part.get_content_charset(), "utf-8", "cp949"):
+            if not charset:
+                continue
+            try:
+                content = payload.decode(charset)
+                break
+            except (LookupError, UnicodeError):
+                continue
+        if content is None:
+            content = payload.decode("utf-8", "replace")
+        if subtype == "html":
+            content = html.unescape(re.sub(r"(?is)<(script|style)\b[^>]*>.*?</\1\s*>|<[^>]+>", " ", content))
+        if content.strip():
+            return content
+    return ""
+
+
+def _attachment_metadata(msg):
+    items = []
+    for part in msg.walk():
+        if part.is_multipart() or not (part.get_content_disposition() == "attachment" or part.get_filename()):
+            continue
+        # Metadata only. Never save, open or return attachment payloads.
+        items.append({"name": _clip(part.get_filename() or "(unnamed)", 200),
+                      "size": len(part.get_payload(decode=True) or b"")})
+    return {"attachments": len(items), "attachment_metadata": items[:50],
+            "attachment_metadata_complete": len(items) <= 50}
 
 
 def parse_rfc822(raw, folder):
@@ -290,7 +324,38 @@ def parse_rfc822(raw, folder):
         when = None
     return {"message_id": str(msg["message-id"] or ""), "date": when or utcnow(), "from": str(msg["from"] or ""),
             "subject": str(msg["subject"] or ""), "to": str(msg["to"] or ""), "folder": folder, "size": len(raw),
-            "attachments": sum(1 for _ in msg.iter_attachments()), "body": _text_body(msg)}
+            **_attachment_metadata(msg), "body": _text_body(msg)}
+
+
+def _fetch_folders(box, folders, since, limit, *, bridge=None):
+    # Enumerate every already-authorized folder before spending the shared cap.
+    # Round-robin latest UIDs prevents a busy inbox starving the sent folder.
+    queues, coverage, out = [], [], []
+    if not folders:
+        raise MailError("IMAP_FOLDERS_UNAVAILABLE")
+    for folder in dict.fromkeys(folders):
+        box.examine(folder)
+        uids = box.uid_search_since(since)
+        queues.append((folder, list(uids)))
+        coverage.append({"folder": folder, "matched": len(uids), "fetched": 0})
+    while len(out) < limit and any(uids for _, uids in queues):
+        for i, (folder, uids) in enumerate(queues):
+            if not uids or len(out) >= limit:
+                continue
+            box.examine(folder)
+            raw = box.uid_fetch_peek(uids.pop())
+            row = parse_rfc822(raw, folder)
+            if bridge is not None:
+                # Preserve legacy Bridge identity: it used folder/UID hashes,
+                # hence V2's metadata fallback, not the RFC Message-ID.
+                msg = email.message_from_bytes(raw, policy=email.policy.default)
+                row.update(message_id=None, date=parse_iso(bridge.parse_date(msg.get("Date"))) or row["date"],
+                           **{"from": bridge.decode_mime(msg.get("From"))[:300],
+                              "to": bridge.decode_mime(msg.get("To"))[:300],
+                              "subject": bridge.decode_mime(msg.get("Subject"))[:400]})
+            out.append(row)
+            coverage[i]["fetched"] += 1
+    return out, {"complete": all(x["matched"] == x["fetched"] for x in coverage), "folders": coverage}
 
 
 class ImapSource:
@@ -315,23 +380,60 @@ class ImapSource:
         out = []
         try:
             box.login(self._user, self._password)
-            for folder in self._folders:
-                box.examine(folder)
-                uids = box.uid_search_since(since)
-                for uid in reversed(uids):
-                    if len(out) >= limit:
-                        break
-                    out.append(parse_rfc822(box.uid_fetch_peek(uid), folder))
+            out, self.coverage = _fetch_folders(box, self._folders, since, limit)
         finally:
             box.logout()
         out.sort(key=lambda x: x["date"], reverse=True)
         return out[:limit]
 
 
+class OutlookBridgeSource:
+    """Reuse an owner-installed local Bridge and its Windows vault entry; no secret crosses the relay."""
+
+    def __init__(self, root):
+        path = Path(root)
+        if not path.is_absolute() or not path.is_dir() or path.is_symlink():
+            raise MailError("OUTLOOK_BRIDGE_PATH_INVALID")
+        script = path / "outlook_bridge.py"
+        if not script.is_file() or script.is_symlink():
+            raise MailError("OUTLOOK_BRIDGE_PATH_INVALID")
+        spec = importlib.util.spec_from_file_location("rian_owner_outlook_bridge", script)
+        if spec is None or spec.loader is None:
+            raise MailError("OUTLOOK_BRIDGE_PATH_INVALID")
+        bridge = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(bridge)
+            config = bridge.validate_config(bridge.load_json(bridge.CONFIG, {}))
+        except Exception:
+            raise MailError("OUTLOOK_BRIDGE_CONFIG_INVALID") from None
+        if not bridge.secret_present():
+            raise MailError("MAIL_CREDENTIALS_MISSING")
+        # Reuse local configuration/vault and folder discovery. The V2 read-only
+        # wrapper handles MIME parsing without modifying the installed Bridge.
+        self.account = config["username"]
+        self._bridge = bridge
+        self._host, self._port = config["host"], config["port"]
+
+    def fetch_since(self, since, limit):
+        try:
+            with self._bridge.imaplib.IMAP4_SSL(self._host, self._port, timeout=25) as imap:
+                box = ReadOnlyImap(imap)
+                box.login(self.account, self._bridge.get_secret())
+                rows, self.coverage = _fetch_folders(box, self._bridge.list_mailboxes(imap), since, limit, bridge=self._bridge)
+                imap.logout()
+        except Exception:
+            raise MailError("OUTLOOK_BRIDGE_FETCH_FAILED") from None
+        return [row for row in rows if row["date"] >= since][:limit]
+
+
 def source_from_config(cfg):
     kind = (cfg or {}).get("type")
     if kind == "fixture":
         return FixtureSource(cfg["path"], cfg.get("account"))
+    if kind == "outlook_bridge_v1":
+        if set(cfg) != {"type", "root"}:
+            raise MailError("OUTLOOK_BRIDGE_CONFIG_INVALID")
+        return OutlookBridgeSource(cfg["root"])
     if kind == "imap":
         password = None
         if cfg.get("password_env"):
@@ -357,14 +459,14 @@ def _legacy_entries(data):
     return data
 
 
-def seed_from_legacy(path, account_fp, expected_account_field=None):
+def seed_from_legacy(path, account_fp, expected_account_field=None, bodies=None):
     """Read-only import of an older JSON index. Returns {id: metadata}. Never writes the legacy file."""
     try:
         data = json.loads(Path(path).read_text("utf-8"))
     except (OSError, UnicodeError, ValueError):
         raise MailError("LEGACY_INDEX_UNREADABLE") from None
-    if expected_account_field and isinstance(data, dict) and data.get("account"):
-        if account_fingerprint(str(data["account"])) != account_fp:
+    if expected_account_field:
+        if not isinstance(data, dict) or not data.get("account") or account_fingerprint(str(data["account"])) != account_fp:
             raise MailError("ACCOUNT_MISMATCH")
     out = {}
     for entry in _legacy_entries(data):
@@ -381,7 +483,10 @@ def seed_from_legacy(path, account_fp, expected_account_field=None):
             continue
         key = message_key(account_fp, pick["id"], when, pick["from"], pick["subject"])
         out[key] = {"date": iso(when), "from": _clip(pick["from"], 200), "subject": _clip(pick["subject"], 300),
-                    "folder": _clip(entry.get("folder", "INBOX"), 100), "size": 0, "attachments": 0, "legacy": True}
+                    "folder": _clip(entry.get("folder", "INBOX"), 100), "to": _clip(entry.get("to"), 300),
+                    "size": 0, "attachments": 0, "legacy": True}
+        if bodies is not None and isinstance(entry.get("body"), str) and entry["body"]:
+            bodies[key] = entry["body"]
     return out
 
 
@@ -407,11 +512,20 @@ def sync(data_dir, source, days, max_messages, *, now=None, legacy_index=None, p
         seeded = 0
         if index is not None and index["account"] != account_fp:
             raise MailError("ACCOUNT_MISMATCH")
+        legacy_bodies = {}
+        legacy_meta = seed_from_legacy(legacy_index, account_fp, expected_account_field=True,
+                                       bodies=legacy_bodies) if legacy_index else {}
         if index is None:
             index = {"version": INDEX_VERSION, "account": account_fp, "created_at": iso(now), "messages": {}}
-            if legacy_index:
-                index["messages"] = seed_from_legacy(legacy_index, account_fp, expected_account_field=True)
-                seeded = len(index["messages"])
+            index["messages"] = legacy_meta
+            seeded = len(legacy_meta)
+        else:
+            # Older V2 imports omitted recipients. Restore only missing metadata
+            # from the same-account local legacy index, including older messages
+            # outside this sync window.
+            for key, old in legacy_meta.items():
+                if key in index["messages"] and not index["messages"][key].get("to") and old.get("to"):
+                    index["messages"][key]["to"] = old["to"]
         before = len(index["messages"])
         progress(stage="fetching", percent=5)
         fetched = source.fetch_since(now - dt.timedelta(days=days), max_messages)
@@ -420,23 +534,35 @@ def sync(data_dir, source, days, max_messages, *, now=None, legacy_index=None, p
             if should_cancel():
                 raise MailCancelled("CANCELLED")
             key = message_key(account_fp, m.get("message_id"), m["date"], m.get("from"), m.get("subject"))
+            body = m.get("body") or legacy_bodies.get(key, "")
             if key in index["messages"]:
                 unchanged += 1
-                if not store.has_body(key):
-                    store.put_body(key, m.get("body", ""))
+                if not index["messages"][key].get("to"):
+                    recipient = _clip(m.get("to"), 300)
+                    if recipient:
+                        index["messages"][key]["to"] = recipient
+                body_path = store.body_path(key)
+                if not body_path.is_file() or (body and not body_path.read_text("utf-8").strip()):
+                    store.put_body(key, body)
                     backfilled += 1
             else:
-                store.put_body(key, m.get("body", ""))
+                store.put_body(key, body)
                 index["messages"][key] = {"date": iso(m["date"]), "from": _clip(m.get("from"), 200), "subject": _clip(m.get("subject"), 300),
                                           "folder": _clip(m.get("folder", "INBOX"), 100), "to": _clip(m.get("to"), 300), "size": int(m.get("size", 0)),
                                           "attachments": int(m.get("attachments", 0))}
                 added += 1
+            meta = index["messages"][key]
+            meta["folders"] = sorted(set(meta.get("folders", [meta.get("folder", "INBOX")]) + [m.get("folder", "INBOX")]))
+            if "attachment_metadata" in m:
+                meta.update({k: m[k] for k in ("attachments", "attachment_metadata", "attachment_metadata_complete")})
             progress(stage="merging", percent=5 + int(85 * i / max(1, len(fetched))), done=i, total=len(fetched))
         if should_cancel():
             raise MailCancelled("CANCELLED")
         progress(stage="backing_up", percent=92)
         backup = store.backup(now)
         index["updated_at"] = iso(now)
+        index["sync_coverage"] = {"since": iso(now - dt.timedelta(days=days)), "until": iso(now),
+                                  **getattr(source, "coverage", {"complete": False, "folders": []})}
         progress(stage="writing_index", percent=96)
         store.save(index)
         dates = sorted(v["date"] for v in index["messages"].values())
@@ -444,33 +570,135 @@ def sync(data_dir, source, days, max_messages, *, now=None, legacy_index=None, p
                 "added": added, "unchanged": unchanged, "bodies_backfilled": backfilled, "legacy_seeded": seeded,
                 "before": before, "total": len(index["messages"]), "removed": 0, "backup": backup,
                 "oldest": dates[0] if dates else None, "newest": dates[-1] if dates else None,
-                "mailbox_modified": False}
+                "sync_coverage": index["sync_coverage"], "mailbox_modified": False}
     finally:
         store.release()
 
 
-def search(data_dir, query, limit=20):
-    if not isinstance(query, str) or not query.strip() or len(query) > 120 or query.startswith("-") or re.search(r"[\x00-\x1f\x7f]", query):
-        raise MailError("INVALID_SEARCH")
-    limit = _bounded_int(limit, 1, 20, "INVALID_LIMIT")
-    index = MailStore(data_dir).load()
+def validate_search_params(query, limit=20, offset=0, since=None, until=None, sender=None, recipient=None, folder=None):
+    if not isinstance(query, str) or len(query) > 120 or query.lstrip().startswith("-") or re.search(r"[\x00-\x1f\x7f]", query):
+        raise MailError("MAIL_QUERY_INVALID")
+    _bounded_int(limit, 1, 20, "MAIL_LIMIT_INVALID")
+    _bounded_int(offset, 0, 500, "MAIL_OFFSET_INVALID")
+    for value in (sender, recipient, folder):
+        if value is not None and (not isinstance(value, str) or not value.strip() or len(value) > 120 or re.search(r"[\x00-\x1f\x7f]", value)):
+            raise MailError("MAIL_FILTER_INVALID")
+    start, end = _date_bound(since), _date_bound(until, end=True)
+    if start is not None and end is not None and start > end:
+        raise MailError("MAIL_DATE_RANGE_INVALID")
+
+
+def _date_bound(value, end=False):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d\d-\d\d(?:T\d\d:\d\d:\d\d(?:Z|[+-]\d\d:\d\d))?", value):
+        raise MailError("MAIL_DATE_INVALID")
+    try:
+        if len(value) == 10:
+            result = dt.datetime.fromisoformat(value).replace(tzinfo=dt.timezone.utc)
+            return result + dt.timedelta(days=1, microseconds=-1) if end else result
+        if not value.endswith("Z") and (int(value[-5:-3]) > 23 or int(value[-2:]) > 59):
+            raise ValueError("invalid offset")
+        return dt.datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(dt.timezone.utc)
+    except (ValueError, OverflowError):
+        raise MailError("MAIL_DATE_INVALID") from None
+
+
+def _normalized(value):
+    return " ".join(unicodedata.normalize("NFC", str(value or "")).casefold().split())
+
+
+def _matches_text(store, key, meta, query):
+    needle = _normalized(query)
+    if not needle or needle in _normalized(" ".join(str(meta.get(k, "")) for k in ("subject", "from", "to"))):
+        return True
+    path = store.body_path(key)
+    if not path.is_file():
+        return False
+    with path.open("rb") as body:
+        return needle in _normalized(body.read(MAX_BODY_STORE_BYTES).decode("utf-8", "replace"))
+
+
+def _folders(meta):
+    return meta.get("folders") or [meta.get("folder", "INBOX")]
+
+
+def _matches_folder(meta, requested):
+    return requested is None or _normalized(requested) == "all" or any(
+        _normalized(requested) == _normalized(f) or _normalized(requested) == _mail_direction(f) for f in _folders(meta))
+
+
+def _attachments(meta, limit=2):
+    known = "attachment_metadata" in meta
+    items = meta.get("attachment_metadata", [])
+    return {"attachment_count": meta.get("attachments") if known else None,
+            "has_attachments": bool(meta.get("attachments")), "attachments": items[:limit],
+            "attachment_metadata_state": "COMPLETE" if known and meta.get("attachment_metadata_complete") and len(items) <= limit else "PARTIAL" if known else "NOT_INDEXED"}
+
+
+def _index_quality(index, *, since=None, until=None, folder=None):
+    coverage = index.get("sync_coverage")
+    complete = bool(coverage and coverage.get("complete") and coverage.get("folders"))
+    # A completed sync covers a bounded window, never the entire mailbox history.
+    covered = bool(complete and since is not None and since >= parse_iso(coverage["since"]) and
+                   until is not None and until <= parse_iso(coverage["until"]) and
+                   (folder is None or _normalized(folder) == "all" or any(_matches_folder({"folder": f["folder"]}, folder) for f in coverage["folders"])))
+    return {"index_state": "READY" if complete else "PARTIAL" if coverage else "COVERAGE_UNKNOWN",
+            "sync_coverage": coverage, "search_scope_complete": covered}
+
+
+def search(data_dir, query, limit=20, offset=0, since=None, until=None, sender=None, recipient=None, folder=None, *, expected_account_fingerprint=None):
+    validate_search_params(query, limit, offset, since, until, sender, recipient, folder)
+    index = verify_mail_account(data_dir, expected_account_fingerprint) if expected_account_fingerprint is not None else MailStore(data_dir).load()
     if index is None:
         raise MailError("INDEX_NOT_FOUND")
-    needle = query.strip().lower()
-    hits = [(k, v) for k, v in index["messages"].items() if needle in (v.get("subject", "") + " " + v.get("from", "")).lower()]
-    hits.sort(key=lambda kv: kv[1].get("date", ""), reverse=True)
-    return {"ok": True, "query": query, "count": len(hits), "results": [
-        {"message_id": k, "date": v.get("date"), "from": v.get("from"), "subject": v.get("subject"), "folder": v.get("folder")}
-        for k, v in hits[:limit]], "bodies_included": False}
+    store = MailStore(data_dir)
+    start, end = _date_bound(since), _date_bound(until, end=True)
+    hits = []
+    missing = truncated = 0
+    for key, meta in index["messages"].items():
+        date = parse_iso(meta.get("date"))
+        if start is not None and (date is None or date < start):
+            continue
+        if end is not None and (date is None or date > end):
+            continue
+        if sender is not None and _normalized(sender) not in _normalized(meta.get("from")):
+            continue
+        if recipient is not None and _normalized(recipient) not in _normalized(meta.get("to")):
+            continue
+        if not _matches_folder(meta, folder):
+            continue
+        if not store.has_body(key):
+            missing += 1
+        elif store.body_path(key).stat().st_size >= MAX_BODY_STORE_BYTES:
+            truncated += 1
+        if not _matches_text(store, key, meta, query):
+            continue
+        hits.append((key, meta))
+    hits.sort(key=lambda kv: (kv[1].get("date", ""), kv[0]), reverse=True)
+    quality = _index_quality(index, since=start, until=end, folder=folder)
+    if query.strip() and (missing or truncated):
+        quality["search_scope_complete"] = False
+    return {"ok": True, "query": query, "count": len(hits), "offset": offset,
+            "next_offset": offset + limit if offset + limit < len(hits) and offset + limit <= 500 else None,
+            "results": [{"message_id": k, "date": v.get("date"), "from": v.get("from"), "to": v.get("to"),
+                         "subject": v.get("subject"), "folder": v.get("folder"), "folders": _folders(v),
+                         **_attachments(v)} for k, v in hits[offset:offset + limit]],
+            "updated_at": index.get("updated_at"), "synced_at": index.get("updated_at"),
+            **quality, "body_search_missing_count": missing, "body_search_truncated_count": truncated,
+            "searched_fields": ["subject", "from", "to", "cached_body"],
+            "body_search_max_bytes": MAX_BODY_STORE_BYTES,
+            "search_status": "MATCHES" if hits else "NO_MATCHES" if quality["search_scope_complete"] else "NO_MATCHES_IN_PARTIAL_INDEX",
+            "date_only_timezone": "UTC", "bodies_included": False, "mailbox_modified": False}
 
 
 def _mail_direction(folder):
     # Folder names are deliberately conservative; unknown/localized folders need explicit configuration.
     name = str(folder or "").strip().lower().replace("\\\\", "/")
     tail = name.rsplit("/", 1)[-1]
-    if name == "inbox":
+    if name in ("inbox", "받은 편지함", "받은편지함", "받은메일함"):
         return "inbox"
-    if tail in ("sent", "sent items", "sent mail", "보낸 편지함", "보낸메일함", "보낸 메일함"):
+    if tail in ("sent", "sent items", "sent mail", "보낸 편지함", "보낸편지함", "보낸메일함", "보낸 메일함"):
         return "sent"
     return "unknown"
 
@@ -481,9 +709,11 @@ def validate_recent_params(days, limit=20, offset=0, folder="all", sender=None, 
     _bounded_int(offset, 0, 1000, "INVALID_OFFSET")
     if folder not in ("all", "inbox", "sent"):
         raise MailError("INVALID_FOLDER")
-    for value in (sender, recipient, query):
+    for value in (sender, recipient):
         if value is not None and (not isinstance(value, str) or not value.strip() or len(value) > 120 or re.search(r"[\x00-\x1f\x7f]", value)):
             raise MailError("INVALID_FILTER")
+    if query is not None:
+        validate_search_params(query)
 
 
 def verify_mail_account(data_dir, expected_account_fingerprint):
@@ -500,10 +730,15 @@ def status(data_dir, *, expected_account_fingerprint):
     messages = index["messages"] if index is not None else {}
     counts = {"inbox": 0, "sent": 0, "unknown": 0}
     for meta in messages.values():
-        counts[_mail_direction(meta.get("folder"))] += 1
+        for direction in {_mail_direction(f) for f in _folders(meta)}:
+            counts[direction] += 1
     return {"ok": True, "index_exists": index is not None, "messages": len(messages),
             "updated_at": index.get("updated_at") if index is not None else None,
+            "synced_at": index.get("updated_at") if index is not None else None,
             "folder_counts": counts, "recipient_metadata_available": sum(bool(v.get("to")) for v in messages.values()),
+            **(_index_quality(index) if index else {"index_state": "NOT_READY", "sync_coverage": None}),
+            "body_missing_count": sum(not MailStore(data_dir).has_body(k) for k in messages),
+            "attachment_metadata_missing_count": sum("attachment_metadata" not in v for v in messages.values()),
             "mailbox_modified": False, "bodies_included": False}
 
 
@@ -523,27 +758,62 @@ def recent(data_dir, days, limit=20, offset=0, folder="all", sender=None, recipi
         direction = _mail_direction(meta.get("folder"))
         if direction == "unknown":
             unknown_folder += 1
-        if folder != "all" and direction != folder:
+        if not _matches_folder(meta, folder):
             continue
-        if sender is not None and sender.casefold() not in str(meta.get("from", "")).casefold():
+        if sender is not None and _normalized(sender) not in _normalized(meta.get("from")):
             continue
-        if query is not None and query.casefold() not in (str(meta.get("subject", "")) + " " + str(meta.get("from", ""))).casefold():
+        if query is not None and not _matches_text(MailStore(data_dir), key, meta, query):
             continue
         if not meta.get("to"):
             unknown_recipient += 1
-        if recipient is not None and recipient.casefold() not in str(meta.get("to", "")).casefold():
+        if recipient is not None and _normalized(recipient) not in _normalized(meta.get("to")):
             continue
         matches.append((date, key, {"message_id": key, "date": meta.get("date"), "from": meta.get("from"),
                         "to": meta.get("to"), "subject": meta.get("subject"), "folder": meta.get("folder"),
-                        "direction": direction, "body_cached": MailStore(data_dir).has_body(key)}))
+                        "direction": folder if folder != "all" else direction, "folders": _folders(meta),
+                        **_attachments(meta), "body_cached": MailStore(data_dir).has_body(key)}))
     matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
     page = matches[offset:offset + limit]
     return {"ok": True, "days": days, "count": len(matches), "offset": offset,
             "next_offset": offset + limit if offset + limit < len(matches) and offset + limit <= 1000 else None,
             "results": [item[2] for item in page], "updated_at": index.get("updated_at"),
+            "synced_at": index.get("updated_at"),
+            **_index_quality(index, since=earliest, until=now, folder=folder),
             "unknown_recipient_count": unknown_recipient, "unknown_folder_count": unknown_folder,
             "pagination_limit": 1000, "bodies_included": False, "mailbox_modified": False,
             "pending_status": "NOT_DETERMINED_METADATA_ONLY"}
+
+
+def review_pending(data_dir, days, limit=20, offset=0, *, expected_account_fingerprint, now=None):
+    validate_recent_params(days, limit, offset)
+    index = verify_mail_account(data_dir, expected_account_fingerprint)
+    if index is None:
+        raise MailError("INDEX_NOT_FOUND")
+    sent = []
+    for meta in index["messages"].values():
+        if _matches_folder(meta, "sent"):
+            sent.append((parse_iso(meta.get("date")), str(meta.get("subject", "")).casefold()))
+    def subject(value):
+        return re.sub(r"^(?:(?:re|fw|fwd)\s*:\s*)+", "", str(value or "").strip(), flags=re.I).casefold()
+    # This is only a candidate list: matching subjects do not prove a reply.
+    matches = []
+    for key, meta in index["messages"].items():
+        if not _matches_folder(meta, "inbox"):
+            continue
+        received = parse_iso(meta.get("date"))
+        current = now or utcnow()
+        if received is None or not current - dt.timedelta(days=days) <= received <= current + dt.timedelta(minutes=5):
+            continue
+        matched = bool(sent) and any(d is not None and d >= received and subject(s) == subject(meta.get("subject")) for d, s in sent)
+        matches.append((received, key, {"message_id": key, "date": meta.get("date"), "from": meta.get("from"),
+                                       "to": meta.get("to"), "subject": meta.get("subject"),
+                                       "reply_check": "POSSIBLE_REPLY_FOUND" if matched else "REVIEW_CANDIDATE" if sent else "SENT_NOT_INDEXED"}))
+    matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return {"ok": True, "count": len(matches), "offset": offset,
+            "next_offset": offset + limit if offset + limit < len(matches) and offset + limit <= 1000 else None,
+            "results": [item[2] for item in matches[offset:offset + limit]], "sent_folder_indexed": bool(sent),
+            "updated_at": index.get("updated_at"), "bodies_included": False, "mailbox_modified": False,
+            "heuristic_only": True, "pending_status": "CANDIDATES_ONLY" if sent else "SENT_NOT_INDEXED"}
 
 
 def read_message(data_dir, message_id, max_bytes=MAX_BODY_RETURN_BYTES):
@@ -560,9 +830,12 @@ def read_message(data_dir, message_id, max_bytes=MAX_BODY_RETURN_BYTES):
     if not path.is_file():
         raise MailError("BODY_NOT_CACHED")
     raw = path.read_bytes()
+    if not raw.strip():
+        raise MailError("BODY_NOT_CACHED")
     body = raw[:max_bytes].decode("utf-8", "ignore")
     return {"ok": True, "message_id": message_id, "date": meta.get("date"), "from": meta.get("from"), "subject": meta.get("subject"),
-            "body": body, "truncated": len(raw) > max_bytes, "messages_returned": 1}
+            "body": body, "body_state": "AVAILABLE", "to": meta.get("to"), "folders": _folders(meta),
+            **_attachments(meta, 50), "truncated": len(raw) > max_bytes, "messages_returned": 1}
 
 
 def doctor(data_dir):

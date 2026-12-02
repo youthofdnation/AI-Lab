@@ -79,6 +79,35 @@ class SyncTests(Fixture):
             with self.assertRaises(mail.MailError):
                 mail.sync(self.data, self.source([]), *bad, now=NOW)
 
+    def test_legacy_recipient_and_body_repair_without_changing_legacy_index(self):
+        entry = {"id": "<legacy-1@example.test>", "date": mail.iso(NOW), "from": "sender@example.test",
+                 "to": ACCOUNT, "subject": "합성 점검 요청", "folder": "INBOX", "body": "LEGACY SYNTHETIC BODY"}
+        legacy_path = self.root / "legacy-index.json"
+        legacy_path.write_text(json.dumps({"account": ACCOUNT, "messages": [entry]}), "utf-8")
+        legacy_before = legacy_path.read_bytes()
+        fetched = [{"message_id": None, "date": entry["date"], "from": entry["from"],
+                    "to": "", "subject": entry["subject"], "folder": "INBOX", "body": ""}]
+        source = self.source(fetched)
+        mail.sync(self.data, source, 14, 10, now=NOW, legacy_index=legacy_path)
+        store = mail.MailStore(self.data)
+        key = next(iter(store.load()["messages"]))
+        self.assertEqual(store.load()["messages"][key]["to"], ACCOUNT)
+        self.assertEqual(mail.read_message(self.data, key)["body"], entry["body"])
+        # Simulate the already-deployed V2 index that lost both fields.
+        index = store.load()
+        index["messages"][key].pop("to")
+        store.save(index)
+        store.put_body(key, "")
+        self.assertFalse(store.has_body(key))
+        with self.assertRaisesRegex(mail.MailError, "BODY_NOT_CACHED"):
+            mail.read_message(self.data, key)
+        repaired = mail.sync(self.data, source, 14, 10, now=NOW + dt.timedelta(hours=1), legacy_index=legacy_path)
+        self.assertEqual(repaired["bodies_backfilled"], 1)
+        self.assertEqual(store.load()["messages"][key]["to"], ACCOUNT)
+        self.assertEqual(mail.read_message(self.data, key)["body"], entry["body"])
+        self.assertEqual(len(mail.search(self.data, "점검", recipient=ACCOUNT)["results"]), 1)
+        self.assertEqual(legacy_path.read_bytes(), legacy_before)
+
     def test_account_mismatch_stops_before_any_write(self):
         mail.sync(self.data, self.source(synthetic_mailbox(5, 1)), 14, 100, now=NOW)
         before = (self.data / "index.json").read_bytes()
@@ -92,9 +121,10 @@ class SyncTests(Fixture):
 
     def test_legacy_index_for_other_account_is_refused(self):
         legacy = self.root / "legacy.json"
-        legacy.write_text(json.dumps({"account": "other@example.test", "messages": []}), "utf-8")
-        with self.assertRaisesRegex(mail.MailError, "ACCOUNT_MISMATCH"):
-            mail.sync(self.data, self.source([]), 14, 10, now=NOW, legacy_index=legacy)
+        for data in ({"account": "other@example.test", "messages": []}, {"messages": []}):
+            legacy.write_text(json.dumps(data), "utf-8")
+            with self.assertRaisesRegex(mail.MailError, "ACCOUNT_MISMATCH"):
+                mail.sync(self.data, self.source([]), 14, 10, now=NOW, legacy_index=legacy)
         self.assertFalse((self.data / "index.json").exists())
 
     def test_cancel_leaves_previous_index_intact(self):
@@ -131,14 +161,103 @@ class ReadSearchTests(Fixture):
         mail.sync(self.data, self.source(synthetic_mailbox(14, 3)), 14, 1000, now=NOW)
         self.index = mail.MailStore(self.data).load()
 
+    def test_empty_query_filters_calendar_dates_and_error_codes(self):
+        result = mail.search(self.data, "", sender="sender1", since="2026-11-19", until="2026-11-20", folder="inbox")
+        self.assertEqual(result["count"], 2)
+        self.assertEqual(mail.search(self.data, " ", limit=2)["count"], 42)
+        for params, code in [({"since":"2026-02-30"}, "MAIL_DATE_INVALID"),
+                             ({"since":"2026-11-22", "until":"2026-11-21"}, "MAIL_DATE_RANGE_INVALID"),
+                             ({"sender":"\n"}, "MAIL_FILTER_INVALID"), ({"limit":21}, "MAIL_LIMIT_INVALID")]:
+            with self.assertRaisesRegex(mail.MailError, code):
+                mail.search(self.data, "", **params)
+
+    def test_korean_body_search_is_local_normalized_and_metadata_only(self):
+        import unicodedata
+        key = next(iter(self.index["messages"]))
+        mail.MailStore(self.data).put_body(key, unicodedata.normalize("NFD", "본문에만 있는 납기조정"))
+        result = mail.search(self.data, "납기조정")
+        self.assertEqual([r["message_id"] for r in result["results"]], [key])
+        self.assertNotIn("본문에만", json.dumps(result, ensure_ascii=False))
+        recent = mail.recent(self.data, 14, query="납기조정", expected_account_fingerprint=mail.account_fingerprint(ACCOUNT), now=NOW)
+        self.assertEqual(recent["count"], 1)
+        zero = mail.search(self.data, "no-match", since="2026-11-20", until=mail.iso(NOW))
+        self.assertEqual(zero["search_status"], "NO_MATCHES")
+        self.assertEqual(mail.search(self.data, "no-match")["search_status"], "NO_MATCHES_IN_PARTIAL_INDEX")
+
+    def test_missing_body_and_unknown_attachment_metadata_are_explicit(self):
+        key = next(iter(self.index["messages"]))
+        mail.MailStore(self.data).put_body(key, " \r\n")
+        with self.assertRaisesRegex(mail.MailError, "BODY_NOT_CACHED"):
+            mail.read_message(self.data, key)
+        row = mail.search(self.data, "", limit=1)["results"][0]
+        self.assertIsNone(row["attachment_count"])
+        self.assertEqual(row["attachment_metadata_state"], "NOT_INDEXED")
+
+    def test_old_missing_bodies_do_not_make_a_complete_recent_range_partial(self):
+        key = next(k for k, v in self.index["messages"].items() if mail.parse_iso(v["date"]) < NOW - dt.timedelta(days=10))
+        mail.MailStore(self.data).put_body(key, "")
+        result = mail.search(self.data, "no-match", since="2026-11-20", until=mail.iso(NOW))
+        self.assertEqual(result["body_search_missing_count"], 0)
+        self.assertTrue(result["search_scope_complete"])
+        self.assertEqual(result["search_status"], "NO_MATCHES")
+        recent_key = next(k for k, v in self.index["messages"].items() if mail.parse_iso(v["date"]) == NOW)
+        mail.MailStore(self.data).put_body(recent_key, "x" * mail.MAX_BODY_STORE_BYTES)
+        result = mail.search(self.data, "no-match", since="2026-11-20", until=mail.iso(NOW))
+        self.assertEqual(result["body_search_truncated_count"], 1)
+        self.assertFalse(result["search_scope_complete"])
+
+    def test_sync_repairs_attachments_and_preserves_duplicate_folder_membership(self):
+        from email.message import EmailMessage
+        msg = EmailMessage()
+        msg["Message-ID"] = "<same@example.test>"
+        msg["Date"] = NOW.strftime("%a, %d %b %Y %H:%M:%S +0000")
+        msg.set_content("body")
+        msg.add_attachment(b"1234", maintype="application", subtype="pdf", filename="첨부.pdf")
+        class Source:
+            account = ACCOUNT
+            def fetch_since(self, since, limit):
+                return [mail.parse_rfc822(msg.as_bytes(), f) for f in ("INBOX", "Sent")]
+        mail.sync(self.data, Source(), 14, 10, now=NOW)
+        sent = mail.search(self.data, "", folder="sent")
+        self.assertEqual(sent["count"], 1)
+        row = sent["results"][0]
+        self.assertEqual(row["folders"], ["INBOX", "Sent"])
+        self.assertEqual(row["attachment_count"], 1)
+        self.assertEqual(mail.read_message(self.data, row["message_id"])["attachments"], [{"name":"첨부.pdf", "size":4}])
+
+    def test_empty_plain_html_alternative_and_korean_charset(self):
+        from email.message import EmailMessage
+        msg = EmailMessage()
+        msg.set_content("")
+        msg.add_alternative("<p>한글 본문</p><STYLE>hidden</STYLE>", subtype="html")
+        self.assertIn("한글 본문", mail._text_body(msg))
+        self.assertNotIn("hidden", mail._text_body(msg))
+        raw = b"Content-Type: text/plain; charset=unknown\r\n\r\n" + "한글 본문".encode("cp949")
+        self.assertEqual(mail.parse_rfc822(raw, "INBOX")["body"], "한글 본문")
+
     def test_search_returns_metadata_only(self):
         r = mail.search(self.data, "견적 3-", 5)
         self.assertEqual(len(r["results"]), 3)
         self.assertFalse(r["bodies_included"])
         self.assertNotIn("SYNTHETIC BODY", json.dumps(r, ensure_ascii=False))
-        for bad in ["", "--all", "x\ny", "a" * 121]:
+        for bad in ["--all", "x\ny", "a" * 121]:
             with self.assertRaises(mail.MailError):
                 mail.search(self.data, bad)
+
+    def test_search_pagination_date_and_sender_filters(self):
+        first = mail.search(self.data, "견적", 5, sender="sender1@example.test", since=mail.iso(NOW - dt.timedelta(days=3)))
+        self.assertEqual(first["count"], 3)
+        self.assertEqual(len(first["results"]), 3)
+        self.assertIsNone(first["next_offset"])
+        self.assertEqual(first["synced_at"], mail.iso(NOW))
+        page = mail.search(self.data, "견적", 2, offset=2)
+        self.assertEqual(page["next_offset"], 4)
+        self.assertNotEqual(page["results"][0]["message_id"], mail.search(self.data, "견적", 2)["results"][0]["message_id"])
+        for params in ({"offset": -1}, {"offset": 501}, {"since": "invalid"},
+                       {"since": mail.iso(NOW), "until": mail.iso(NOW - dt.timedelta(days=1))},
+                       {"sender": "a\nb"}):
+            with self.assertRaises(mail.MailError):
+                mail.search(self.data, "견적", **params)
 
     def test_read_exactly_one_selected_message(self):
         target = mail.search(self.data, "견적 2-1", 1)["results"][0]["message_id"]
@@ -159,10 +278,89 @@ class ReadSearchTests(Fixture):
         self.assertTrue(r["truncated"])
         self.assertLessEqual(len(r["body"].encode("utf-8")), 1000)
 
+    def test_recent_and_pending_report_uncertainty_when_sent_is_not_indexed(self):
+        pin = mail.account_fingerprint(ACCOUNT)
+        recent = mail.recent(self.data, 3, 2, expected_account_fingerprint=pin, now=NOW)
+        self.assertEqual(len(recent["results"]), 2)
+        self.assertIsNotNone(recent["next_offset"])
+        review = mail.review_pending(self.data, 3, 2, expected_account_fingerprint=pin, now=NOW)
+        self.assertTrue(review["heuristic_only"])
+        self.assertFalse(review["sent_folder_indexed"])
+        self.assertEqual(review["results"][0]["reply_check"], "SENT_NOT_INDEXED")
+
+    def test_recipient_filter_and_sent_subject_reply_hint(self):
+        messages = [
+            {"message_id": "<in-1@example.test>", "date": mail.iso(NOW - dt.timedelta(hours=2)),
+             "from": "partner@example.test", "to": "owner@example.test", "subject": "견적 검토", "folder": "INBOX", "body": "request"},
+            {"message_id": "<out-1@example.test>", "date": mail.iso(NOW - dt.timedelta(hours=1)),
+             "from": "owner@example.test", "to": "partner@example.test", "subject": "Re: 견적 검토", "folder": "Sent", "body": "reply"},
+        ]
+        mail.sync(self.data, self.source(messages), 14, 100, now=NOW)
+        by_recipient = mail.search(self.data, "견적", recipient="owner@example.test")
+        self.assertEqual(len(by_recipient["results"]), 1)
+        self.assertEqual(by_recipient["results"][0]["folder"], "INBOX")
+        review = mail.review_pending(self.data, 2, expected_account_fingerprint=mail.account_fingerprint(ACCOUNT), now=NOW)
+        self.assertTrue(review["sent_folder_indexed"])
+        match = next(row for row in review["results"] if row["subject"] == "견적 검토")
+        self.assertEqual(match["reply_check"], "POSSIBLE_REPLY_FOUND")
+
+
+class BridgeAdapterTests(Fixture):
+    def test_bridge_preserves_ids_reads_both_folders_and_collects_metadata(self):
+        from email.message import EmailMessage
+        from types import SimpleNamespace
+        bridge_dir = self.root / "bridge"
+        bridge_dir.mkdir()
+        (bridge_dir / "outlook_bridge.py").write_text('''from pathlib import Path
+import datetime as dt
+from email.utils import parsedate_to_datetime
+CONFIG = Path(__file__).with_name("config.json")
+def load_json(path, default): return {"username":"synthetic.user@example.test", "host":"mail.example.test", "port":993}
+def validate_config(cfg): return cfg
+def secret_present(): return True
+def get_secret(): return "synthetic-password"
+def list_mailboxes(imap): return ["INBOX", "Sent"]
+def decode_mime(value): return str(value or "")
+def parse_date(value): return parsedate_to_datetime(value).isoformat()
+''', "utf-8")
+        msg = EmailMessage()
+        msg["Date"] = NOW.strftime("%a, %d %b %Y %H:%M:%S +0000")
+        msg["From"] = "sender@example.test"
+        msg["To"] = ACCOUNT
+        msg["Subject"] = "합성 견적"
+        msg["Message-ID"] = "<different-rfc-id@example.test>"
+        msg.set_content(" ")
+        msg.add_alternative("<P>확인 요청</P><SCRIPT>secret()</SCRIPT>", subtype="html")
+        msg.add_attachment(b"abcd", maintype="application", subtype="pdf", filename="견적서.pdf")
+        msg.add_attachment(b"abc", maintype="application", subtype="octet-stream", filename="test.bin")
+        fake = FakeImap([msg.as_bytes()] * 3)
+        source = mail.source_from_config({"type":"outlook_bridge_v1", "root":str(bridge_dir)})
+        source._bridge.imaplib = SimpleNamespace(IMAP4_SSL=lambda *a, **k: fake)
+        result = source.fetch_since(NOW - dt.timedelta(days=2), 2)
+        self.assertEqual([m["folder"] for m in result], ["INBOX", "Sent"])
+        self.assertFalse(source.coverage["complete"])
+        self.assertEqual([f["fetched"] for f in source.coverage["folders"]], [1, 1])
+        self.assertIn("확인 요청", result[0]["body"])
+        self.assertNotIn("secret()", result[0]["body"])
+        self.assertEqual(result[0]["attachments"], 2)
+        self.assertEqual(result[0]["attachment_metadata"], [{"name":"견적서.pdf", "size":4}, {"name":"test.bin", "size":3}])
+        fp = mail.account_fingerprint(ACCOUNT)
+        self.assertEqual(mail.message_key(fp, result[0]["message_id"], result[0]["date"], result[0]["from"], result[0]["subject"]),
+                         mail.message_key(fp, "legacy-opaque-id", NOW, "sender@example.test", "합성 견적"))
+        self.assertNotIn("synthetic-password", json.dumps(result, default=str))
+        self.assertTrue(all("BODY.PEEK[]" in c for c in fake.calls if c.startswith("UID FETCH")))
+        self.assertNotIn("SELECT", fake.calls)
+        with self.assertRaisesRegex(mail.MailError, "OUTLOOK_BRIDGE_CONFIG_INVALID"):
+            mail.source_from_config({"type":"outlook_bridge_v1", "root":str(bridge_dir), "password":"bad"})
+
 
 class FakeImap:
     def __init__(self, raw_messages):
         self.raw, self.calls = raw_messages, []
+
+    def __enter__(self): return self
+
+    def __exit__(self, *args): return False
 
     def login(self, user, password):
         self.calls.append("LOGIN")
