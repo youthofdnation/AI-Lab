@@ -52,6 +52,23 @@ function fixture(t,clock=()=>Date.now()){
  return {tkn,rpc,tool,agentCall,approvePage,submit,pwA,pwB,queue,directory,handler};
 }
 
+test('filtered empty searches reuse the same active read policy and return distinct query errors',async t=>{
+ const f=fixture(t),headers={'x-rian-client-ref':'c'.repeat(32)};
+ const request=await f.tool('oa','rian_v2_request_read_policy',{device:'pcA',account:'owner@example.test',account_type:'outlook',
+   features:['mail.search','mail.recent'],duration:'month'},headers);
+ f.queue.approveReadPolicy({id:request.request_id,tenant:'A',owner:'oa'});
+ for(const args of [{query:'',sender:'partner@example.test',recipient:'owner@example.test',since:'2026-11-01',until:'2026-11-30'},
+                   {query:'',folder:'sent'}, {query:'납기'}]){
+   const result=await f.tool('oa','mail_search',{device:'pcA',limit:2,...args},headers);
+   assert.equal(result.approval_required,false);assert.equal(result.via_read_policy,true);assert.equal(result.approval_url,undefined);
+ }
+ assert.equal((await f.tool('oa','mail_recent',{device:'pcA',days:14,query:''},headers)).approval_required,false);
+ for(const [args,code] of [[{since:'2026-02-30'},'MAIL_DATE_INVALID'],[{since:'2026-11-02',until:'2026-11-01'},'MAIL_DATE_RANGE_INVALID'],
+                          [{sender:'\n'},'MAIL_FILTER_INVALID'],[{limit:21},'MAIL_LIMIT_INVALID']])
+   assert.equal((await f.tool('oa','mail_search',{device:'pcA',query:'',...args},headers)).error,code);
+ assert.equal((await f.tool('oa','rian_v2_list_grants',{},headers)).grants[0].state,'ACTIVE');
+});
+
 test('MCP: tools list has no approve tool; start returns job_id + approval_url immediately',async t=>{
  const f=fixture(t);
  const list=await f.rpc('oa','tools/list');

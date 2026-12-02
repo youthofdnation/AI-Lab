@@ -43,7 +43,7 @@ test('read policy persists across restart, survives sync failure, and expires se
  assert.equal(q.listGrants(f.actors.oa).find(g=>g.grant_id===policy.grant_id).state,'ACTIVE');
  f.close();q=f.open(opts);
  assert.equal(q.listGrants(f.actors.oa).find(g=>g.grant_id===policy.grant_id).state,'ACTIVE');
- const search=q.request({actor:f.actors.oa,deviceId:'pcA',clientRef:ref,kind:'mail.search',params:{query:'meeting',limit:2}});
+ const search=q.request({actor:f.actors.oa,deviceId:'pcA',clientRef:ref,kind:'mail.search',params:{query:'',limit:2,sender:'partner@example.test',since:'2025-11-01',until:'2025-11-30'}});
  assert.equal(search.approval_required,false);
  claimed=q.claim({actor:f.actors.aa,deviceId:'pcA',accountFp:fp,accountType:'outlook'}).job;
  const id='a'.repeat(40),date=new Date(f.now()).toISOString();
@@ -289,14 +289,24 @@ test('mail scope reuses reviewed Outlook bounds and blocks send/delete/oversized
  const f=fixture(t),q=f.open();
  for(const [kind,params] of [['mail.sync',{days:180,maxMessages:3000}],['mail.sync',{days:14,maxMessages:1001}],['mail.read',{messageId:'../secrets'}],
    ['mail.search',{query:'--all'}],['mail.send',{to:'x'}],['mail.delete',{messageId:'a'.repeat(40)}],['shell',{argv:['powershell']}],['mail.sync',{days:1,maxMessages:1,argv:['x']}]])
-  assert.throws(()=>start(q,f.actors.oa,'pcA',kind,params),/MAIL_SCOPE_DENIED|UNKNOWN_JOB_KIND|INVALID_PARAMS/);
+  assert.throws(()=>start(q,f.actors.oa,'pcA',kind,params),/MAIL_SCOPE_DENIED|MAIL_QUERY_INVALID|UNKNOWN_JOB_KIND|INVALID_PARAMS/);
  const prod=new LongJobKinds();
  assert.deepEqual(prod.names().sort(),['mail.read','mail.search','mail.sync'],'new metadata tools and diagnostics are opt-in only');
  const page=prod.canonical('pcA','mail.search',{query:'견적',limit:5,offset:10,sender:'supplier@example.test'});
  assert.equal(page.params.offset,10);
  for(const params of [{query:'견적',offset:-1},{query:'견적',sender:'x\ny'},
    {query:'견적',since:'2026-11-26T00:00:00Z',until:'2026-11-25T00:00:00Z'}])
-   assert.throws(()=>prod.canonical('pcA','mail.search',params),/MAIL_SCOPE_DENIED/);
+   assert.throws(()=>prod.canonical('pcA','mail.search',params),/MAIL_(OFFSET|FILTER|DATE_RANGE)_INVALID/);
+});
+
+test('dedicated mail query validation accepts bounded filtered browsing without relaxing CLI scope',()=>{
+ const kinds=new LongJobKinds({allowMailReviewTools:true});
+ const request={query:'',limit:2,sender:'partner@example.test',recipient:'owner@example.test',since:'2026-11-01',until:'2026-11-30',folder:'sent'};
+ assert.equal(kinds.canonical('pcA','mail.search',request).params.query,'');
+ assert.equal(kinds.canonical('pcA','mail.recent',{days:14,query:''}).params.query,'');
+ for(const value of ['2026-02-30','2026-13-01','2026-11-01T24:00:00Z','2026-11-01T10:00:00'])
+   assert.throws(()=>kinds.canonical('pcA','mail.search',{query:'',since:value}),/MAIL_DATE_INVALID/);
+ assert.throws(()=>kinds.canonical('pcA','mail.search',{query:'',since:'2026-11-02',until:'2026-11-01'}),/MAIL_DATE_RANGE_INVALID/);
 });
 
 test('encrypted params/results at rest and audit rows without content',t=>{
