@@ -68,6 +68,15 @@ test('read policy persists across restart, survives sync failure, and expires se
  assert.equal(q.request({actor:f.actors.oa,deviceId:'pcA',clientRef:ref,kind:'mail.status',params:{}}).approval_required,true);
 });
 
+test('archive and history policy features map to existing PC job kinds',t=>{
+ const f=fixture(t),q=f.open({kinds:new LongJobKinds({allowMailReviewTools:true}),
+   deviceKinds:{pcA:['mail.sync','mail.read','mail.search']}}),ref='d'.repeat(32);
+ const requested=q.prepareReadPolicy({actor:f.actors.oa,deviceId:'pcA',clientRef:ref,
+   scope:{account:'owner@example.test',accountType:'outlook',duration:'month',
+     features:['mail.sync','mail.sync.full','mail.search','mail.read','mail.read.history']}});
+ assert.equal(requested.state,'PENDING');
+});
+
 test('read policy duration and account isolation fail closed',t=>{
  const f=fixture(t),q=f.open({kinds:new LongJobKinds({allowDiagnostics:true,allowMailReviewTools:true}),
    deviceKinds:{pcA:['mail.status']}}),ref='b'.repeat(32);
