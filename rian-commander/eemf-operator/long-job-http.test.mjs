@@ -73,7 +73,7 @@ test('MCP: tools list has no approve tool; start returns job_id + approval_url i
  const f=fixture(t);
  const list=await f.rpc('oa','tools/list');
  const names=list.body.result.tools.map(x=>x.name);
- assert.deepEqual(names,['mail_status','mail_sync','mail_search','mail_read','mail_recent','mail_review_pending',
+ assert.deepEqual(names,['mail_status','mail_sync','mail_archive_sync','mail_search','mail_read','mail_attachment_open','mail_recent','mail_review_pending',
    'rian_v2_devices','rian_v2_start_job','rian_v2_job_status','rian_v2_list_jobs','rian_v2_cancel_job','rian_v2_request_read_policy','rian_v2_policy_status','rian_v2_list_grants','rian_v2_revoke_grant']);
  assert.ok(!names.some(n=>/approve/.test(n)));
  const t0=Date.now();

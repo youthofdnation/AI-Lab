@@ -129,17 +129,22 @@ export class ReadPolicyStore {
   link(jobId,policy,kind,params){
     this.#db().prepare('INSERT INTO read_policy_job_links(job_id,policy_id) VALUES(?,?)').run(jobId,policy.id);
     this.#db().prepare('UPDATE read_policies SET calls_used=calls_used+1 WHERE id=?').run(policy.id);
-    if(kind==='mail.read')this.#db().prepare('DELETE FROM read_policy_message_hashes WHERE policy_id=? AND msg_sha=?')
-      .run(policy.id,reviewMessageHash(params.messageId));
+    // The policy authorizes repeat reads of an already searched ID until its
+    // bounded proof expires. Revocation still deletes every proof.
     this.#store.audit(policy.tenant,policy.owner,policy.id,'READ_POLICY_JOB_USED',this.#now());
   }
   forJob(jobId){return this.#db().prepare('SELECT p.* FROM read_policy_job_links l JOIN read_policies p ON p.id=l.policy_id WHERE l.job_id=?').get(jobId);}
   recordSearch(policy,output){
-    const allowed=new Set(recentMessageHashes(output,{nowSeconds:this.#now(),maxDays:policy.max_days}));
+    const history=JSON.parse(policy.features).includes('mail.read.history');
+    const allowed=history
+      ?new Set((Array.isArray(output?.results)?output.results.slice(0,20):[])
+        .filter(row=>output?.ok===true&&/^[a-f0-9]{20,64}$/.test(row?.message_id||''))
+        .map(row=>reviewMessageHash(row.message_id)))
+      :new Set(recentMessageHashes(output,{nowSeconds:this.#now(),maxDays:policy.max_days}));
     for(const row of (Array.isArray(output?.results)?output.results.slice(0,20):[])){
       const hash=reviewMessageHash(row?.message_id);
       if(!allowed.has(hash))continue;
-      const expires=Math.floor(Date.parse(row.date)/1000)+policy.max_days*86400;
+      const expires=history?policy.expires:Math.floor(Date.parse(row.date)/1000)+policy.max_days*86400;
       this.#db().prepare('INSERT INTO read_policy_message_hashes(policy_id,msg_sha,expires) VALUES(?,?,?) ON CONFLICT(policy_id,msg_sha) DO UPDATE SET expires=MAX(expires,excluded.expires)')
         .run(policy.id,hash,expires);
     }

@@ -53,6 +53,9 @@ test('read policy persists across restart, survives sync failure, and expires se
  assert.equal(read.approval_required,false);
  claimed=q.claim({actor:f.actors.aa,deviceId:'pcA',accountFp:fp,accountType:'outlook'}).job;
  q.complete({actor:f.actors.aa,jobId:claimed.jobId,leaseToken:claimed.leaseToken,outcome:'SUCCEEDED',exitCode:0,output:'{"ok":true}'});
+ assert.equal(q.request({actor:f.actors.oa,deviceId:'pcA',clientRef:ref,kind:'mail.read',params:{messageId:id}}).approval_required,false);
+ claimed=q.claim({actor:f.actors.aa,deviceId:'pcA',accountFp:fp,accountType:'outlook'}).job;
+ q.complete({actor:f.actors.aa,jobId:claimed.jobId,leaseToken:claimed.leaseToken,outcome:'SUCCEEDED',exitCode:0,output:'{"ok":true}'});
  q.request({actor:f.actors.oa,deviceId:'pcA',clientRef:ref,kind:'mail.search',params:{query:'meeting again',limit:2}});
  claimed=q.claim({actor:f.actors.aa,deviceId:'pcA',accountFp:fp,accountType:'outlook'}).job;
  q.complete({actor:f.actors.aa,jobId:claimed.jobId,leaseToken:claimed.leaseToken,outcome:'SUCCEEDED',exitCode:0,
@@ -63,6 +66,17 @@ test('read policy persists across restart, survives sync failure, and expires se
  assert.equal(q.revokeGrant({actor:f.actors.oa,grantId:policy.grant_id}).state,'REVOKED');
  assert.equal(q.get({actor:f.actors.oa,jobId:queued.job_id}).state,'CANCELLED');
  assert.equal(q.request({actor:f.actors.oa,deviceId:'pcA',clientRef:ref,kind:'mail.status',params:{}}).approval_required,true);
+});
+
+test('archive and history policy features map to existing PC job kinds',t=>{
+ const f=fixture(t),q=f.open({kinds:new LongJobKinds({allowMailReviewTools:true}),
+   deviceKinds:{pcA:['mail.sync','mail.read','mail.search']}}),ref='d'.repeat(32);
+ const requested=q.prepareReadPolicy({actor:f.actors.oa,deviceId:'pcA',clientRef:ref,
+   scope:{account:'owner@example.test',accountType:'outlook',duration:'month',
+     features:['mail.sync','mail.sync.full','mail.search','mail.read','mail.read.history','mail.attachment.open']}});
+ assert.equal(requested.state,'PENDING');
+ assert.equal(q.request({actor:f.actors.oa,deviceId:'pcA',clientRef:ref,
+   kind:'mail.read',params:{messageId:'a'.repeat(40),attachmentIndex:0}}).approval_required,true);
 });
 
 test('read policy duration and account isolation fail closed',t=>{

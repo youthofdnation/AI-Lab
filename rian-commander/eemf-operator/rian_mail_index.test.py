@@ -1,5 +1,6 @@
 """Synthetic-data tests for the V2 local mail index. No real mailbox, no network."""
 import datetime as dt
+from email.message import EmailMessage
 import hashlib
 import json
 import os
@@ -43,6 +44,73 @@ class Fixture(unittest.TestCase):
 
 
 class SyncTests(Fixture):
+    def test_full_archive_resumes_by_uid_and_preserves_existing_index(self):
+        rows = synthetic_mailbox(36, 3)
+        for i, row in enumerate(rows):
+            row["folder"] = "INBOX" if i % 2 else "Sent"
+        source = self.source(rows)
+        initial = mail.sync(self.data, source, 14, 15, now=NOW)
+        self.assertEqual(initial["total"], 15)
+        totals = []
+        for _ in range(30):
+            result = mail.sync_full(self.data, source, 11, now=NOW)
+            totals.append(result["total"])
+            if result["archive_complete"]:
+                break
+        self.assertTrue(result["archive_complete"])
+        self.assertEqual(result["total"], len(rows))
+        self.assertEqual(totals, sorted(totals))
+        self.assertEqual(mail.sync_full(self.data, source, 11, now=NOW)["fetched"], 0)
+        quality = mail.search(self.data, "", since="2026-10-16", until="2026-11-21")
+        self.assertTrue(quality["search_scope_complete"])
+        state = mail.status(self.data, expected_account_fingerprint=mail.account_fingerprint(ACCOUNT))
+        self.assertEqual(state["body_missing_count"], 0)
+        self.assertEqual(state["attachment_metadata_missing_count"], 0)
+        self.assertTrue(state["archive_complete"])
+        self.assertTrue(all(w["complete"] for w in state["archive_window_coverage"]))
+        with self.assertRaisesRegex(mail.MailError, "ACCOUNT_MISMATCH"):
+            mail.sync_full(self.data, self.source(rows, "other@example.test"), 11, now=NOW)
+
+    def test_selected_attachment_is_identity_checked_and_bounded(self):
+        message = EmailMessage()
+        message["Message-ID"] = "<attachment-1@example.test>"
+        message["Date"] = "Sat, 21 Nov 2026 03:00:00 +0000"
+        message["From"] = "sender@example.test"
+        message["To"] = ACCOUNT
+        message["Subject"] = "Synthetic attachment"
+        message.set_content("Synthetic body")
+        message.add_attachment(b"a,b\n1,2\n", maintype="text", subtype="csv", filename="test.csv")
+        raw = message.as_bytes()
+        fp = mail.account_fingerprint(ACCOUNT)
+        key = mail.message_key(fp, message["Message-ID"], NOW, message["From"], message["Subject"])
+        store = mail.MailStore(self.data)
+        store.save({"version": mail.INDEX_VERSION, "account": fp, "messages": {
+            key: {"date": mail.iso(NOW), "from": message["From"], "subject": message["Subject"],
+                  "folder": "INBOX", "source_refs": {"INBOX": "123"}}}})
+        class Source:
+            account = ACCOUNT
+            def fetch_selected_raw(self, folder, uid):
+                assert (folder, uid) == ("INBOX", "123")
+                return raw
+        result = mail.read_attachment(self.data, Source(), key, 0, expected_account_fingerprint=fp)
+        self.assertEqual(result["name"], "test.csv")
+        self.assertEqual(result["content_base64"], "YSxiCjEsMgo=")
+        with self.assertRaisesRegex(mail.MailError, "ATTACHMENT_MESSAGE_MISMATCH"):
+            mail.read_attachment(self.data, type("Wrong", (), {"account": ACCOUNT,
+                "fetch_selected_raw": lambda self, folder, uid: raw.replace(b"attachment-1", b"attachment-2")})(),
+                key, 0, expected_account_fingerprint=fp)
+
+    def test_html_body_table_rows_are_structured(self):
+        message = EmailMessage()
+        message["Message-ID"] = "<table-1@example.test>"
+        message["Date"] = "Sat, 21 Nov 2026 03:00:00 +0000"
+        message["From"] = "sender@example.test"
+        message["Subject"] = "Synthetic table"
+        message.set_content("Fallback")
+        message.add_alternative("<table><tr><th>품목</th><th>금액</th></tr><tr><td>A</td><td>100</td></tr></table>", subtype="html")
+        parsed = mail.parse_rfc822(message.as_bytes(), "INBOX")
+        self.assertEqual(parsed["tables"], [[['품목', '금액'], ['A', '100']]])
+
     def test_120_day_index_is_kept_and_14_day_sync_merges_without_duplicates(self):
         legacy = synthetic_mailbox(120, 2)                   # 240 messages over 120 days
         legacy_path = self.root / "legacy-index.json"
@@ -393,6 +461,20 @@ def rfc822(i, when):
 
 
 class ImapReadOnlyTests(Fixture):
+    def test_archive_uid_cursor_reads_each_message_once(self):
+        fake = FakeImap([rfc822(i, NOW - dt.timedelta(days=i)) for i in range(3)])
+        src = mail.ImapSource("imap.example.test", ACCOUNT, "synthetic-password", connect=lambda h, p: fake)
+        lower, upper = NOW - dt.timedelta(days=14), NOW + dt.timedelta(days=1)
+        first, cursor, counts, complete, _ = src.fetch_archive_window(lower, upper, 2)
+        self.assertEqual([x["source_ref"]["uid"] for x in first], ["3", "2"])
+        self.assertFalse(complete)
+        self.assertEqual(counts[0]["matched"], 3)
+        second, _, _, complete, _ = src.fetch_archive_window(lower, upper, 2, cursor)
+        self.assertTrue(complete)
+        self.assertEqual([x["source_ref"]["uid"] for x in second], ["1"])
+        self.assertTrue(any("BEFORE 22-Nov-2026" in call for call in fake.calls))
+        self.assertNotIn("SELECT", fake.calls)
+
     def test_imap_uses_examine_and_body_peek_only(self):
         fake = FakeImap([rfc822(i, NOW - dt.timedelta(days=i)) for i in range(3)])
         src = mail.ImapSource("imap.example.test", ACCOUNT, "synthetic-password", connect=lambda h, p: fake)

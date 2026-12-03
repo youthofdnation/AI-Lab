@@ -187,7 +187,11 @@ export class LongJobQueue {
     // The currently shipped agent uses the Outlook Bridge only. Proton needs its
     // own verified adapter before any policy for that provider can become active.
     if(scope?.accountType!=='outlook')throw Error('ACCOUNT_TYPE_NOT_SUPPORTED');
-    if(!scope||!Array.isArray(scope.features)||scope.features.some(kind=>!this.#kindAllowed(deviceId,kind)))
+    // These are policy features, not new device job kinds. Attachment bytes
+    // additionally require a local PC flag and an explicit attachmentIndex.
+    if(!scope||!Array.isArray(scope.features)||scope.features.some(kind=>
+        !this.#kindAllowed(deviceId,kind==='mail.sync.full'?'mail.sync':
+          kind==='mail.read.history'||kind==='mail.attachment.open'?'mail.read':kind)))
       throw Error('KIND_NOT_ALLOWED_FOR_DEVICE');
     return this.#policies.prepare({actor,device:deviceId,clientRef,scope});
   }
@@ -196,7 +200,9 @@ export class LongJobQueue {
     if(!scope||!Array.isArray(scope.features))throw Error('INVALID_POLICY_SCOPE');
     const old=this.#policies.list(actor).find(x=>x.grant_id===grantId);
     if(!old)throw Error('GRANT_NOT_FOUND');
-    if(scope.features.some(kind=>!this.#kindAllowed(old.device,kind)))throw Error('KIND_NOT_ALLOWED_FOR_DEVICE');
+    if(scope.features.some(kind=>!this.#kindAllowed(old.device,kind==='mail.sync.full'?'mail.sync':
+        kind==='mail.read.history'||kind==='mail.attachment.open'?'mail.read':kind)))
+      throw Error('KIND_NOT_ALLOWED_FOR_DEVICE');
     return this.#policies.prepareChange({actor,grantId,scope});
   }
   listReadPolicyRequests(actor,limit=50){this.#directory.assertOwner(actor);return this.#policies.listRequests(actor,limit);}
@@ -243,12 +249,12 @@ export class LongJobQueue {
         const candidate=db.prepare("SELECT * FROM mail_review_sessions WHERE tenant=? AND owner=? AND device=? AND client_ref=? AND state='ACTIVE' AND expires>? AND runs_left>0 ORDER BY created DESC LIMIT 1")
           .get(actor.tenantId,actor.id,deviceId,clientRef,now);
         if(candidate){
-          if(kind==='mail.read'){
+          if(kind==='mail.read'&&safe.attachmentIndex===undefined){
             readHash=reviewMessageHash(safe.messageId);
             const found=db.prepare('SELECT 1 AS hit FROM mail_review_message_hashes WHERE session_id=? AND msg_sha=?')
               .get(candidate.id,readHash);
             if(reviewAllows(candidate,kind,safe,!!found))review=candidate;
-          }else if(reviewAllows(candidate,kind,safe))review=candidate;
+          }else if(kind!=='mail.read'&&reviewAllows(candidate,kind,safe))review=candidate;
         }
       }
       const policy=!grant&&!review&&clientRef!==null?this.#policies.find({actor,device:deviceId,clientRef,kind,params:safe}):null;
