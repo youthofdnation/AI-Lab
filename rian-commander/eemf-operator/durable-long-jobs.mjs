@@ -130,7 +130,7 @@ export class LongJobQueue {
       progress:j.progress_pct===null&&j.progress_stage===null?null:{percent:j.progress_pct,stage:j.progress_stage,done:j.progress_done,total:j.progress_total},
       outcome:j.outcome,exit_code:j.exit_code,
       result:withResult&&terminal?this.#result(j):null,
-      result_purged:terminal&&j.kind==='mail.read'&&j.result_cipher===null&&j.outcome==='SUCCEEDED',
+      result_purged:terminal&&['mail.read','mail.attachment.open'].includes(j.kind)&&j.result_cipher===null&&j.outcome==='SUCCEEDED',
       retry_automatically:false,guidance:longJobGuidance(j.state)};
   }
   #reapLocked(now,where='',args=[]){
@@ -159,7 +159,7 @@ export class LongJobQueue {
       this.#store.audit(session.tenant,session.owner,session.id,'MAIL_REVIEW_EXPIRED',now);
     }
     // A selected mail body is kept (encrypted) only long enough for the owner to read it.
-    db.prepare("UPDATE long_jobs SET result_cipher=NULL,result_iv=NULL,result_tag=NULL WHERE kind='mail.read' AND result_cipher IS NOT NULL AND finished<=?").run(now-this.#limits.mailBodyRetentionSeconds);
+    db.prepare("UPDATE long_jobs SET result_cipher=NULL,result_iv=NULL,result_tag=NULL WHERE kind IN ('mail.read','mail.attachment.open') AND result_cipher IS NOT NULL AND finished<=?").run(now-this.#limits.mailBodyRetentionSeconds);
     return changed.length;
   }
   reap(){const now=this.#now();return this.#store.transaction(()=>this.#reapLocked(now));}

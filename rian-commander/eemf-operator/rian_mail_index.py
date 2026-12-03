@@ -18,11 +18,13 @@ RIAN Commander V2 local work-mail index (runs ON the owner's PC only).
 * A legacy JSON index can seed the V2 index once; the legacy file is only read.
 """
 import argparse
+import base64
 import datetime as dt
 import email
 import email.policy
 import hashlib
 import html
+from html.parser import HTMLParser
 import importlib.util
 import json
 import os
@@ -40,6 +42,7 @@ MAX_SYNC_DAYS = 14
 MAX_SYNC_MESSAGES = 1000
 MAX_BODY_STORE_BYTES = 256 * 1024
 MAX_BODY_RETURN_BYTES = 64 * 1024
+MAX_ATTACHMENT_RETURN_BYTES = 48 * 1024
 KEEP_BACKUPS = 10
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
@@ -227,6 +230,37 @@ class FixtureSource:
             for f in sorted({m["folder"] for m in out})]}
         return out[:limit]
 
+    def fetch_archive_window(self, since, before, limit, cursor=None):
+        folders = sorted({m.get("folder", "INBOX") for m in self.messages})
+        if cursor and cursor.get("folders") != folders:
+            raise MailError("ARCHIVE_FOLDERS_CHANGED")
+        folder_index = cursor.get("folder_index", 0) if cursor else 0
+        uid_before = cursor.get("uid_before") if cursor else None
+        rows, counts = [], []
+        while folder_index < len(folders) and len(rows) < limit:
+            folder = folders[folder_index]
+            all_rows = [(i + 1, m) for i, m in enumerate(self.messages)
+                        if m.get("folder", "INBOX") == folder and since <= parse_iso(m["date"]) < before]
+            all_rows.sort(reverse=True)
+            eligible = [(uid, m) for uid, m in all_rows if uid_before is None or uid < uid_before]
+            take = eligible[:limit - len(rows)]
+            counts.append({"folder": folder, "matched": len(all_rows), "fetched": len(take)})
+            for _, m in take:
+                rows.append({"message_id": m.get("message_id"), "date": parse_iso(m["date"]),
+                             "from": m.get("from", ""), "to": m.get("to", ""), "subject": m.get("subject", ""),
+                             "folder": folder, "size": len(m.get("body", "").encode("utf-8")),
+                             "attachments": int(m.get("attachments", 0)), "body": m.get("body", ""),
+                             "attachment_metadata": m.get("attachment_metadata", []),
+                             "attachment_metadata_complete": True})
+            if len(take) < len(eligible):
+                uid_before = take[-1][0]
+                break
+            folder_index += 1
+            uid_before = None
+        complete = folder_index == len(folders)
+        older = complete and any(parse_iso(m["date"]) < since for m in self.messages)
+        return rows, {"folders": folders, "folder_index": folder_index, "uid_before": uid_before}, counts, complete, older
+
 
 class ReadOnlyImap:
     """Whitelist wrapper: only LOGIN, EXAMINE, UID SEARCH, UID FETCH (PEEK), LOGOUT exist."""
@@ -252,6 +286,21 @@ class ReadOnlyImap:
         if typ != "OK":
             raise MailError("IMAP_SEARCH_FAILED")
         return [x for x in (data[0] or b"").split() if x.isdigit()]
+
+    def uid_search_window(self, since, before):
+        start = "%02d-%s-%04d" % (since.day, _MONTHS[since.month - 1], since.year)
+        end = "%02d-%s-%04d" % (before.day, _MONTHS[before.month - 1], before.year)
+        typ, data = self._conn.uid("SEARCH", None, "SINCE", start, "BEFORE", end)
+        if typ != "OK":
+            raise MailError("IMAP_SEARCH_FAILED")
+        return [x for x in (data[0] or b"").split() if x.isdigit()]
+
+    def uid_search_before(self, before):
+        stamp = "%02d-%s-%04d" % (before.day, _MONTHS[before.month - 1], before.year)
+        typ, data = self._conn.uid("SEARCH", None, "BEFORE", stamp)
+        if typ != "OK":
+            raise MailError("IMAP_SEARCH_FAILED")
+        return bool((data[0] or b"").split())
 
     def uid_fetch_peek(self, uid):
         if not isinstance(uid, (bytes, str)) or not str(uid if isinstance(uid, str) else uid.decode()).isdigit():
@@ -303,6 +352,70 @@ def _text_body(msg):
     return ""
 
 
+class _TableParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.tables, self.rows, self.cells, self.cell = [], None, None, None
+        self.depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "table":
+            if self.depth == 0:
+                self.rows = []
+            self.depth += 1
+        elif self.depth == 1 and tag == "tr":
+            self.cells = []
+        elif self.depth == 1 and tag in ("td", "th") and self.cells is not None:
+            self.cell = []
+
+    def handle_data(self, data):
+        if self.cell is not None:
+            self.cell.append(data)
+
+    def handle_endtag(self, tag):
+        if tag in ("td", "th") and self.depth == 1 and self.cell is not None:
+            if len(self.cells) < 20:
+                self.cells.append(_clip(" ".join(" ".join(self.cell).split()), 500))
+            self.cell = None
+        elif tag == "tr" and self.depth == 1 and self.cells is not None:
+            if self.cells and len(self.rows) < 50:
+                self.rows.append(self.cells)
+            self.cells = None
+        elif tag == "table" and self.depth:
+            self.depth -= 1
+            if self.depth == 0:
+                if self.rows and len(self.tables) < 10:
+                    self.tables.append(self.rows)
+                self.rows = None
+
+
+def _html_tables(msg):
+    parser = _TableParser()
+    for part in msg.walk():
+        if part.is_multipart() or part.get_content_type() != "text/html" or part.get_content_disposition() == "attachment":
+            continue
+        raw = part.get_payload(decode=True) or b""
+        try:
+            markup = raw.decode(part.get_content_charset() or "utf-8", "replace")
+        except LookupError:
+            markup = raw.decode("utf-8", "replace")
+        parser.feed(markup[:512 * 1024])
+    bounded, used = [], 0
+    for table in parser.tables:
+        selected = []
+        for row in table:
+            size = len(json.dumps(row, ensure_ascii=True))
+            if used + size > 20000:
+                break
+            selected.append(row)
+            used += size
+        if selected:
+            bounded.append(selected)
+        if used >= 20000:
+            break
+    return bounded
+
+
 def _attachment_metadata(msg):
     items = []
     for part in msg.walk():
@@ -324,10 +437,10 @@ def parse_rfc822(raw, folder):
         when = None
     return {"message_id": str(msg["message-id"] or ""), "date": when or utcnow(), "from": str(msg["from"] or ""),
             "subject": str(msg["subject"] or ""), "to": str(msg["to"] or ""), "folder": folder, "size": len(raw),
-            **_attachment_metadata(msg), "body": _text_body(msg)}
+            **_attachment_metadata(msg), "body": _text_body(msg), "tables": _html_tables(msg)}
 
 
-def _fetch_folders(box, folders, since, limit, *, bridge=None):
+def _fetch_folders(box, folders, since, limit, *, bridge=None, known_refs=None):
     # Enumerate every already-authorized folder before spending the shared cap.
     # Round-robin latest UIDs prevents a busy inbox starving the sent folder.
     queues, coverage, out = [], [], []
@@ -336,15 +449,20 @@ def _fetch_folders(box, folders, since, limit, *, bridge=None):
     for folder in dict.fromkeys(folders):
         box.examine(folder)
         uids = box.uid_search_since(since)
-        queues.append((folder, list(uids)))
-        coverage.append({"folder": folder, "matched": len(uids), "fetched": 0})
+        known = (known_refs or {}).get(folder, set())
+        remaining = [uid for uid in uids if (uid.decode() if isinstance(uid, bytes) else str(uid)) not in known]
+        queues.append((folder, remaining))
+        coverage.append({"folder": folder, "matched": len(uids), "fetched": len(uids) - len(remaining),
+                         "unchanged_skipped": len(uids) - len(remaining)})
     while len(out) < limit and any(uids for _, uids in queues):
         for i, (folder, uids) in enumerate(queues):
             if not uids or len(out) >= limit:
                 continue
             box.examine(folder)
-            raw = box.uid_fetch_peek(uids.pop())
+            uid = uids.pop()
+            raw = box.uid_fetch_peek(uid)
             row = parse_rfc822(raw, folder)
+            row["source_ref"] = {"folder": folder, "uid": uid.decode() if isinstance(uid, bytes) else str(uid)}
             if bridge is not None:
                 # Preserve legacy Bridge identity: it used folder/UID hashes,
                 # hence V2's metadata fallback, not the RFC Message-ID.
@@ -358,6 +476,50 @@ def _fetch_folders(box, folders, since, limit, *, bridge=None):
     return out, {"complete": all(x["matched"] == x["fetched"] for x in coverage), "folders": coverage}
 
 
+def _fetch_archive_window(box, folders, since, before, limit, cursor=None, *, bridge=None):
+    """Read one bounded UID page; cursor advances only after those rows are committed."""
+    folders = list(dict.fromkeys(folders))
+    if not folders:
+        raise MailError("IMAP_FOLDERS_UNAVAILABLE")
+    if cursor and cursor.get("folders") != folders:
+        raise MailError("ARCHIVE_FOLDERS_CHANGED")
+    folder_index = cursor.get("folder_index", 0) if cursor else 0
+    uid_before = cursor.get("uid_before") if cursor else None
+    rows, counts = [], []
+    while folder_index < len(folders) and len(rows) < limit:
+        folder = folders[folder_index]
+        box.examine(folder)
+        all_uids = sorted((int(x) for x in box.uid_search_window(since, before)), reverse=True)
+        eligible = [x for x in all_uids if uid_before is None or x < uid_before]
+        take = eligible[:limit - len(rows)]
+        counts.append({"folder": folder, "matched": len(all_uids), "fetched": len(take)})
+        for uid in take:
+            raw = box.uid_fetch_peek(str(uid))
+            row = parse_rfc822(raw, folder)
+            row["source_ref"] = {"folder": folder, "uid": str(uid)}
+            if bridge is not None:
+                msg = email.message_from_bytes(raw, policy=email.policy.default)
+                row.update(message_id=None, date=parse_iso(bridge.parse_date(msg.get("Date"))) or row["date"],
+                           **{"from": bridge.decode_mime(msg.get("From"))[:300],
+                              "to": bridge.decode_mime(msg.get("To"))[:300],
+                              "subject": bridge.decode_mime(msg.get("Subject"))[:400]})
+            rows.append(row)
+        if len(take) < len(eligible):
+            uid_before = take[-1]
+            break
+        folder_index += 1
+        uid_before = None
+    complete = folder_index == len(folders)
+    older = False
+    if complete:
+        for folder in folders:
+            box.examine(folder)
+            if box.uid_search_before(since):
+                older = True
+                break
+    return rows, {"folders": folders, "folder_index": folder_index, "uid_before": uid_before}, counts, complete, older
+
+
 class ImapSource:
     """Read-only IMAP over TLS. Credentials come from local config only, never from the relay."""
 
@@ -369,7 +531,7 @@ class ImapSource:
         self._user, self._password, self._folders = user, password, list(folders)
         self._connect = connect
 
-    def fetch_since(self, since, limit):
+    def fetch_since(self, since, limit, known_refs=None):
         if self._connect is not None:
             conn = self._connect(*self._args)
         else:
@@ -380,11 +542,42 @@ class ImapSource:
         out = []
         try:
             box.login(self._user, self._password)
-            out, self.coverage = _fetch_folders(box, self._folders, since, limit)
+            out, self.coverage = _fetch_folders(box, self._folders, since, limit, known_refs=known_refs)
         finally:
             box.logout()
         out.sort(key=lambda x: x["date"], reverse=True)
         return out[:limit]
+
+    def fetch_archive_window(self, since, before, limit, cursor=None):
+        if self._connect is not None:
+            conn = self._connect(*self._args)
+        else:
+            import imaplib
+            import ssl
+            conn = imaplib.IMAP4_SSL(self._args[0], self._args[1], ssl_context=ssl.create_default_context(), timeout=60)
+        box = ReadOnlyImap(conn)
+        try:
+            box.login(self._user, self._password)
+            return _fetch_archive_window(box, self._folders, since, before, limit, cursor)
+        finally:
+            box.logout()
+
+    def fetch_selected_raw(self, folder, uid):
+        if folder not in self._folders:
+            raise MailError("MAIL_FOLDER_NOT_ALLOWED")
+        if self._connect is not None:
+            conn = self._connect(*self._args)
+        else:
+            import imaplib
+            import ssl
+            conn = imaplib.IMAP4_SSL(self._args[0], self._args[1], ssl_context=ssl.create_default_context(), timeout=60)
+        box = ReadOnlyImap(conn)
+        try:
+            box.login(self._user, self._password)
+            box.examine(folder)
+            return box.uid_fetch_peek(uid)
+        finally:
+            box.logout()
 
 
 class OutlookBridgeSource:
@@ -414,16 +607,46 @@ class OutlookBridgeSource:
         self._bridge = bridge
         self._host, self._port = config["host"], config["port"]
 
-    def fetch_since(self, since, limit):
+    def fetch_since(self, since, limit, known_refs=None):
         try:
             with self._bridge.imaplib.IMAP4_SSL(self._host, self._port, timeout=25) as imap:
                 box = ReadOnlyImap(imap)
                 box.login(self.account, self._bridge.get_secret())
-                rows, self.coverage = _fetch_folders(box, self._bridge.list_mailboxes(imap), since, limit, bridge=self._bridge)
+                rows, self.coverage = _fetch_folders(box, self._bridge.list_mailboxes(imap), since, limit,
+                                                     bridge=self._bridge, known_refs=known_refs)
                 imap.logout()
         except Exception:
             raise MailError("OUTLOOK_BRIDGE_FETCH_FAILED") from None
         return [row for row in rows if row["date"] >= since][:limit]
+
+    def fetch_archive_window(self, since, before, limit, cursor=None):
+        try:
+            with self._bridge.imaplib.IMAP4_SSL(self._host, self._port, timeout=25) as imap:
+                box = ReadOnlyImap(imap)
+                box.login(self.account, self._bridge.get_secret())
+                result = _fetch_archive_window(box, self._bridge.list_mailboxes(imap), since, before, limit, cursor, bridge=self._bridge)
+                imap.logout()
+                return result
+        except MailError:
+            raise
+        except Exception:
+            raise MailError("OUTLOOK_BRIDGE_FETCH_FAILED") from None
+
+    def fetch_selected_raw(self, folder, uid):
+        try:
+            with self._bridge.imaplib.IMAP4_SSL(self._host, self._port, timeout=25) as imap:
+                box = ReadOnlyImap(imap)
+                box.login(self.account, self._bridge.get_secret())
+                if folder not in self._bridge.list_mailboxes(imap):
+                    raise MailError("MAIL_FOLDER_NOT_ALLOWED")
+                box.examine(folder)
+                raw = box.uid_fetch_peek(uid)
+                imap.logout()
+                return raw
+        except MailError:
+            raise
+        except Exception:
+            raise MailError("OUTLOOK_BRIDGE_FETCH_FAILED") from None
 
 
 def source_from_config(cfg):
@@ -528,8 +751,16 @@ def sync(data_dir, source, days, max_messages, *, now=None, legacy_index=None, p
                     index["messages"][key]["to"] = old["to"]
         before = len(index["messages"])
         progress(stage="fetching", percent=5)
-        fetched = source.fetch_since(now - dt.timedelta(days=days), max_messages)
+        known_refs = {}
+        if index.get("archive", {}).get("complete"):
+            for key, meta in index["messages"].items():
+                if "attachment_metadata" in meta and store.has_body(key):
+                    for folder, uid in (meta.get("source_refs") or {}).items():
+                        known_refs.setdefault(folder, set()).add(uid)
+        fetched = source.fetch_since(now - dt.timedelta(days=days), max_messages, known_refs=known_refs) if known_refs \
+            else source.fetch_since(now - dt.timedelta(days=days), max_messages)
         added = unchanged = backfilled = 0
+        progress(stage="merging", percent=5, done=0, total=len(fetched))
         for i, m in enumerate(fetched, 1):
             if should_cancel():
                 raise MailCancelled("CANCELLED")
@@ -555,6 +786,11 @@ def sync(data_dir, source, days, max_messages, *, now=None, legacy_index=None, p
             meta["folders"] = sorted(set(meta.get("folders", [meta.get("folder", "INBOX")]) + [m.get("folder", "INBOX")]))
             if "attachment_metadata" in m:
                 meta.update({k: m[k] for k in ("attachments", "attachment_metadata", "attachment_metadata_complete")})
+            if "tables" in m:
+                meta["tables"] = m["tables"]
+            if "source_ref" in m:
+                ref = m["source_ref"]
+                meta.setdefault("source_refs", {})[ref["folder"]] = ref["uid"]
             progress(stage="merging", percent=5 + int(85 * i / max(1, len(fetched))), done=i, total=len(fetched))
         if should_cancel():
             raise MailCancelled("CANCELLED")
@@ -571,6 +807,110 @@ def sync(data_dir, source, days, max_messages, *, now=None, legacy_index=None, p
                 "before": before, "total": len(index["messages"]), "removed": 0, "backup": backup,
                 "oldest": dates[0] if dates else None, "newest": dates[-1] if dates else None,
                 "sync_coverage": index["sync_coverage"], "mailbox_modified": False}
+    finally:
+        store.release()
+
+
+def sync_full(data_dir, source, max_messages, *, now=None, progress=None, should_cancel=None):
+    """Resume owner-approved, read-only 14-day windows from the last committed UID."""
+    max_messages = _bounded_int(max_messages, 1, MAX_SYNC_MESSAGES, "SYNC_SCOPE_EXCEEDED")
+    if not callable(getattr(source, "fetch_archive_window", None)):
+        raise MailError("ARCHIVE_SOURCE_UNSUPPORTED")
+    now = now or utcnow()
+    progress = progress or (lambda **_: None)
+    should_cancel = should_cancel or (lambda: False)
+    store = MailStore(data_dir)
+    account_fp = account_fingerprint(source.account)
+    store.acquire()
+    try:
+        progress(stage="checking_index", percent=1)
+        index = store.load()
+        if index and index["account"] != account_fp:
+            raise MailError("ACCOUNT_MISMATCH")
+        if index is None:
+            index = {"version": INDEX_VERSION, "account": account_fp, "created_at": iso(now), "messages": {}}
+        before = len(index["messages"])
+        archive = index.get("archive")
+        if archive is None:
+            upper = (now + dt.timedelta(days=1)).date()
+            archive = {"complete": False, "upper": upper.isoformat(), "cursor": None,
+                       "window_folders": {}, "windows": []}
+        if archive.get("complete"):
+            return {"ok": True, "archive_complete": True, "fetched": 0, "added": 0,
+                    "before": before, "total": before, "archive_window_count": len(archive["windows"]),
+                    "archive_oldest_boundary": archive["windows"][-1]["since"] if archive["windows"] else None,
+                    "mailbox_modified": False}
+        fetched = added = backfilled = windows_this_run = 0
+        coverage_inconsistent = False
+        while fetched < max_messages and windows_this_run < 32:
+            if should_cancel():
+                raise MailCancelled("CANCELLED")
+            upper = dt.datetime.fromisoformat(archive["upper"]).replace(tzinfo=dt.timezone.utc)
+            lower = upper - dt.timedelta(days=14)
+            progress(stage="fetching", percent=min(90, 5 + int(85 * fetched / max_messages)), done=fetched, total=max_messages)
+            rows, cursor, counts, window_complete, older = source.fetch_archive_window(
+                lower, upper, min(50, max_messages - fetched), archive.get("cursor"))
+            progress(stage="merging", percent=min(90, 5 + int(85 * fetched / max_messages)), done=fetched, total=max_messages)
+            for row in rows:
+                if should_cancel():
+                    raise MailCancelled("CANCELLED")
+                key = message_key(account_fp, row.get("message_id"), row["date"], row.get("from"), row.get("subject"))
+                body = row.get("body", "")
+                meta = index["messages"].get(key)
+                if meta is None:
+                    store.put_body(key, body)
+                    meta = {"date": iso(row["date"]), "from": _clip(row.get("from"), 200),
+                            "subject": _clip(row.get("subject"), 300), "folder": _clip(row.get("folder"), 100),
+                            "to": _clip(row.get("to"), 300), "size": int(row.get("size", 0)),
+                            "attachments": int(row.get("attachments", 0))}
+                    index["messages"][key] = meta
+                    added += 1
+                elif body and not store.has_body(key):
+                    store.put_body(key, body)
+                    backfilled += 1
+                meta["folders"] = sorted(set(meta.get("folders", [meta.get("folder", "INBOX")]) + [row.get("folder", "INBOX")]))
+                if row.get("to") and not meta.get("to"):
+                    meta["to"] = _clip(row["to"], 300)
+                if "attachment_metadata" in row:
+                    meta.update({k: row[k] for k in ("attachments", "attachment_metadata", "attachment_metadata_complete")})
+                if "tables" in row:
+                    meta["tables"] = row["tables"]
+                if "source_ref" in row:
+                    ref = row["source_ref"]
+                    meta.setdefault("source_refs", {})[ref["folder"]] = ref["uid"]
+            fetched += len(rows)
+            folder_counts = archive["window_folders"]
+            for count in counts:
+                entry = folder_counts.setdefault(count["folder"], {"matched": count["matched"], "fetched": 0})
+                entry["matched"] = count["matched"]
+                entry["fetched"] += count["fetched"]
+            archive["cursor"] = cursor
+            if window_complete:
+                window_ok = all(x["fetched"] == x["matched"] for x in folder_counts.values())
+                if window_ok:
+                    archive["windows"].append({"since": iso(lower), "until": iso(upper),
+                                               "folders": [{"folder": name, **values} for name, values in folder_counts.items()],
+                                               "complete": True})
+                    archive["upper"] = lower.date().isoformat()
+                    archive["complete"] = not older
+                else:
+                    coverage_inconsistent = True
+                archive["window_folders"] = {}
+                archive["cursor"] = None
+                windows_this_run += 1
+            progress(stage="writing_index", percent=min(95, 5 + int(85 * fetched / max_messages)), done=fetched, total=max_messages)
+            store.backup(now)
+            index["updated_at"] = iso(now)
+            index["archive"] = archive
+            store.save(index)
+            if archive["complete"] or coverage_inconsistent:
+                break
+        return {"ok": True, "archive_complete": archive["complete"], "fetched": fetched,
+                "added": added, "bodies_backfilled": backfilled, "before": before,
+                "total": len(index["messages"]), "archive_window_count": len(archive["windows"]),
+                "archive_oldest_boundary": archive["windows"][-1]["since"] if archive["windows"] else None,
+                "coverage_inconsistent": coverage_inconsistent,
+                "mailbox_modified": False}
     finally:
         store.release()
 
@@ -643,8 +983,21 @@ def _index_quality(index, *, since=None, until=None, folder=None):
     covered = bool(complete and since is not None and since >= parse_iso(coverage["since"]) and
                    until is not None and until <= parse_iso(coverage["until"]) and
                    (folder is None or _normalized(folder) == "all" or any(_matches_folder({"folder": f["folder"]}, folder) for f in coverage["folders"])))
-    return {"index_state": "READY" if complete else "PARTIAL" if coverage else "COVERAGE_UNKNOWN",
-            "sync_coverage": coverage, "search_scope_complete": covered}
+    archive = index.get("archive") or {}
+    windows = archive.get("windows") or []
+    archive_complete = bool(archive.get("complete") and windows and all(w.get("complete") for w in windows))
+    if archive_complete:
+        archive_since = parse_iso(windows[-1]["since"])
+        archive_until = parse_iso(windows[0]["until"])
+        folders = {f["folder"] for w in windows for f in w.get("folders", [])}
+        archive_covers = (since is None or since >= archive_since) and (until is None or until <= archive_until) and (
+            folder is None or _normalized(folder) == "all" or any(_matches_folder({"folder": f}, folder) for f in folders))
+        covered = covered or archive_covers
+    return {"index_state": "READY" if complete or archive_complete else "PARTIAL" if coverage or windows else "COVERAGE_UNKNOWN",
+            "sync_coverage": coverage, "archive_complete": archive_complete,
+            "archive_window_count": len(windows), "archive_oldest_boundary": windows[-1]["since"] if windows else None,
+            "archive_latest_boundary": windows[0]["until"] if windows else None,
+            "search_scope_complete": covered}
 
 
 def search(data_dir, query, limit=20, offset=0, since=None, until=None, sender=None, recipient=None, folder=None, *, expected_account_fingerprint=None):
@@ -725,17 +1078,39 @@ def verify_mail_account(data_dir, expected_account_fingerprint):
     return index
 
 
-def status(data_dir, *, expected_account_fingerprint):
+def status(data_dir, coverage_offset=0, coverage_limit=20, *, expected_account_fingerprint):
+    _bounded_int(coverage_offset, 0, 10000, "INVALID_OFFSET")
+    _bounded_int(coverage_limit, 1, 20, "INVALID_LIMIT")
     index = verify_mail_account(data_dir, expected_account_fingerprint)
     messages = index["messages"] if index is not None else {}
     counts = {"inbox": 0, "sent": 0, "unknown": 0}
     for meta in messages.values():
         for direction in {_mail_direction(f) for f in _folders(meta)}:
             counts[direction] += 1
+    archive = (index or {}).get("archive") or {}
+    windows = archive.get("windows") or []
+    coverage_by_window = []
+    for window in windows[coverage_offset:coverage_offset + coverage_limit]:
+        start, end = parse_iso(window["since"]), parse_iso(window["until"])
+        per_folder = []
+        for folder_row in window.get("folders", []):
+            name = folder_row["folder"]
+            local = [(key, meta) for key, meta in messages.items()
+                     if (stamp := parse_iso(meta.get("date"))) is not None and start <= stamp < end
+                     and name in _folders(meta)]
+            per_folder.append({**folder_row, "indexed_by_message_date": len(local),
+                               "body_missing_count": sum(not MailStore(data_dir).has_body(key) for key, _ in local),
+                               "attachment_metadata_missing_count": sum("attachment_metadata" not in meta for _, meta in local),
+                               "unfetched_count": max(0, folder_row["matched"] - folder_row["fetched"])})
+        coverage_by_window.append({"since": window["since"], "until": window["until"],
+                                   "complete": window["complete"], "folders": per_folder})
     return {"ok": True, "index_exists": index is not None, "messages": len(messages),
             "updated_at": index.get("updated_at") if index is not None else None,
             "synced_at": index.get("updated_at") if index is not None else None,
             "folder_counts": counts, "recipient_metadata_available": sum(bool(v.get("to")) for v in messages.values()),
+            "archive_window_coverage": coverage_by_window,
+            "archive_window_total": len(windows), "archive_coverage_offset": coverage_offset,
+            "archive_next_offset": coverage_offset + coverage_limit if coverage_offset + coverage_limit < len(windows) else None,
             **(_index_quality(index) if index else {"index_state": "NOT_READY", "sync_coverage": None}),
             "body_missing_count": sum(not MailStore(data_dir).has_body(k) for k in messages),
             "attachment_metadata_missing_count": sum("attachment_metadata" not in v for v in messages.values()),
@@ -835,7 +1210,49 @@ def read_message(data_dir, message_id, max_bytes=MAX_BODY_RETURN_BYTES):
     body = raw[:max_bytes].decode("utf-8", "ignore")
     return {"ok": True, "message_id": message_id, "date": meta.get("date"), "from": meta.get("from"), "subject": meta.get("subject"),
             "body": body, "body_state": "AVAILABLE", "to": meta.get("to"), "folders": _folders(meta),
-            **_attachments(meta, 50), "truncated": len(raw) > max_bytes, "messages_returned": 1}
+            **_attachments(meta, 50), "tables": meta.get("tables", []),
+            "truncated": len(raw) > max_bytes, "messages_returned": 1}
+
+
+def read_attachment(data_dir, source, message_id, attachment_index, *, expected_account_fingerprint):
+    """Fetch one selected attachment by pinned folder/UID without mailbox writes."""
+    if not MESSAGE_ID.fullmatch(str(message_id)):
+        raise MailError("INVALID_MESSAGE_ID")
+    _bounded_int(attachment_index, 0, 49, "INVALID_ATTACHMENT_INDEX")
+    index = verify_mail_account(data_dir, expected_account_fingerprint)
+    if index is None or message_id not in index["messages"]:
+        raise MailError("MESSAGE_NOT_INDEXED")
+    if account_fingerprint(source.account) != expected_account_fingerprint:
+        raise MailError("ACCOUNT_MISMATCH")
+    refs = index["messages"][message_id].get("source_refs") or {}
+    if not refs or not callable(getattr(source, "fetch_selected_raw", None)):
+        raise MailError("ATTACHMENT_SOURCE_NOT_INDEXED")
+    folder, uid = next(iter(refs.items()))
+    if not isinstance(folder, str) or not isinstance(uid, str) or not uid.isdigit():
+        raise MailError("ATTACHMENT_SOURCE_INVALID")
+    raw = source.fetch_selected_raw(folder, uid)
+    row = parse_rfc822(raw, folder)
+    if isinstance(source, OutlookBridgeSource):
+        msg = email.message_from_bytes(raw, policy=email.policy.default)
+        row.update(message_id=None, date=parse_iso(source._bridge.parse_date(msg.get("Date"))) or row["date"],
+                   **{"from": source._bridge.decode_mime(msg.get("From"))[:300],
+                      "subject": source._bridge.decode_mime(msg.get("Subject"))[:400]})
+    if message_key(expected_account_fingerprint, row.get("message_id"), row["date"], row.get("from"), row.get("subject")) != message_id:
+        raise MailError("ATTACHMENT_MESSAGE_MISMATCH")
+    msg = email.message_from_bytes(raw, policy=email.policy.default)
+    parts = [part for part in msg.walk() if not part.is_multipart() and
+             (part.get_content_disposition() == "attachment" or part.get_filename())]
+    if attachment_index >= len(parts):
+        raise MailError("ATTACHMENT_NOT_FOUND")
+    part = parts[attachment_index]
+    payload = part.get_payload(decode=True) or b""
+    if len(payload) > MAX_ATTACHMENT_RETURN_BYTES:
+        raise MailError("ATTACHMENT_TOO_LARGE")
+    return {"ok": True, "message_id": message_id, "attachment_index": attachment_index,
+            "name": _clip(part.get_filename() or "(unnamed)", 200),
+            "content_type": _clip(part.get_content_type(), 100), "size": len(payload),
+            "content_base64": base64.b64encode(payload).decode("ascii"),
+            "mailbox_modified": False}
 
 
 def doctor(data_dir):

@@ -53,6 +53,9 @@ test('read policy persists across restart, survives sync failure, and expires se
  assert.equal(read.approval_required,false);
  claimed=q.claim({actor:f.actors.aa,deviceId:'pcA',accountFp:fp,accountType:'outlook'}).job;
  q.complete({actor:f.actors.aa,jobId:claimed.jobId,leaseToken:claimed.leaseToken,outcome:'SUCCEEDED',exitCode:0,output:'{"ok":true}'});
+ assert.equal(q.request({actor:f.actors.oa,deviceId:'pcA',clientRef:ref,kind:'mail.read',params:{messageId:id}}).approval_required,false);
+ claimed=q.claim({actor:f.actors.aa,deviceId:'pcA',accountFp:fp,accountType:'outlook'}).job;
+ q.complete({actor:f.actors.aa,jobId:claimed.jobId,leaseToken:claimed.leaseToken,outcome:'SUCCEEDED',exitCode:0,output:'{"ok":true}'});
  q.request({actor:f.actors.oa,deviceId:'pcA',clientRef:ref,kind:'mail.search',params:{query:'meeting again',limit:2}});
  claimed=q.claim({actor:f.actors.aa,deviceId:'pcA',accountFp:fp,accountType:'outlook'}).job;
  q.complete({actor:f.actors.aa,jobId:claimed.jobId,leaseToken:claimed.leaseToken,outcome:'SUCCEEDED',exitCode:0,
@@ -291,7 +294,7 @@ test('mail scope reuses reviewed Outlook bounds and blocks send/delete/oversized
    ['mail.search',{query:'--all'}],['mail.send',{to:'x'}],['mail.delete',{messageId:'a'.repeat(40)}],['shell',{argv:['powershell']}],['mail.sync',{days:1,maxMessages:1,argv:['x']}]])
   assert.throws(()=>start(q,f.actors.oa,'pcA',kind,params),/MAIL_SCOPE_DENIED|MAIL_QUERY_INVALID|UNKNOWN_JOB_KIND|INVALID_PARAMS/);
  const prod=new LongJobKinds();
- assert.deepEqual(prod.names().sort(),['mail.read','mail.search','mail.sync'],'new metadata tools and diagnostics are opt-in only');
+ assert.deepEqual(prod.names().sort(),['mail.attachment.open','mail.read','mail.search','mail.sync'],'new metadata tools and diagnostics are opt-in only');
  const page=prod.canonical('pcA','mail.search',{query:'견적',limit:5,offset:10,sender:'supplier@example.test'});
  assert.equal(page.params.offset,10);
  for(const params of [{query:'견적',offset:-1},{query:'견적',sender:'x\ny'},

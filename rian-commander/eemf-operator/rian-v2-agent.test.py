@@ -52,6 +52,27 @@ class Base(unittest.TestCase):
 
 
 class AllowlistTests(Base):
+    def test_archive_needs_pc_flag_and_attachment_needs_kind_allowlist(self):
+        self.cfg["allowed_kinds"] = ["mail.sync", "mail.attachment.open"]
+        with self.assertRaisesRegex(agent.mail.MailError, "FULL_ARCHIVE_NOT_ALLOWED_ON_THIS_PC"):
+            agent.validate_local("mail.sync", {"mode": "full", "maxMessages": 100}, self.cfg)
+        self.cfg["mail"]["allow_full_archive"] = True
+        agent.validate_local("mail.sync", {"mode": "full", "maxMessages": 100}, self.cfg)
+        with self.assertRaises(agent.mail.MailError):
+            agent.validate_local("mail.sync", {"mode": "full", "maxMessages": 1001}, self.cfg)
+        agent.validate_local("mail.attachment.open", {"messageId": "a" * 40, "attachmentIndex": 0}, self.cfg)
+        with self.assertRaises(agent.mail.MailError):
+            agent.validate_local("mail.attachment.open", {"messageId": "a" * 40, "attachmentIndex": 50}, self.cfg)
+
+    def test_permission_diagnostic_omits_local_path_and_mail_id(self):
+        job_dir = self.root / "state" / "jobs" / JOB
+        filename = self.root / "rian-mail-v2" / "bodies" / ("a" * 40 + ".txt")
+        err = PermissionError(13, "denied", str(filename))
+        result = agent.permission_failure(err, self.cfg, job_dir, "merging")
+        self.assertEqual((result["error"], result["stage"], result["target"]),
+                         ("RUNNER_PERMISSIONERROR", "merging", "mail_bodies"))
+        self.assertNotIn(str(filename), json.dumps(result))
+
     def test_outlook_bridge_requires_local_account_pin_for_every_mail_kind(self):
         self.cfg["mail"]["source"] = {"type": "outlook_bridge_v1", "root": str(self.root)}
         with self.assertRaisesRegex(agent.mail.MailError, "MAIL_ACCOUNT_PIN_REQUIRED"):

@@ -41,7 +41,7 @@ _spec.loader.exec_module(_artifact)
 Client, TransferError = _artifact.Client, _artifact.TransferError
 
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-KNOWN_KINDS = {"mail.sync", "mail.search", "mail.read", "mail.status", "mail.recent", "mail.review_pending", "diag.wait"}
+KNOWN_KINDS = {"mail.sync", "mail.search", "mail.read", "mail.attachment.open", "mail.status", "mail.recent", "mail.review_pending", "diag.wait"}
 MAX_OUTPUT = 96 * 1024
 # The result travels as an ASCII-escaped JSON string (Korean = 6 bytes/char) inside a
 # request the relay caps at 110,000 bytes, so bound the *wire* size, not the UTF-8 size.
@@ -53,6 +53,37 @@ ALREADY_RUNNING_EXIT = 75  # EX_TEMPFAIL: another supervisor already owns this s
 def log(event, **fields):
     # Ids, kinds and states only. Never params, mail data, tokens or paths.
     print(json.dumps({"event": event, "at": int(time.time()), **fields}), flush=True)
+
+
+def permission_failure(err, cfg, job_dir, stage):
+    """Return only a path category and OS code, never a mail ID or local path."""
+    mail_dir = Path((cfg.get("mail") or {}).get("data_dir") or "").resolve()
+    state_dir = Path(cfg.get("state_dir") or "").resolve()
+    targets = (
+        ("mail_bodies", mail_dir / "bodies", True),
+        ("mail_backups", mail_dir / "backups", True),
+        ("mail_index", mail_dir / "index.json", False),
+        ("mail_lock", mail_dir / ".sync.lock", False),
+        ("job_progress", Path(job_dir) / "progress.json", False),
+        ("job_journal", Path(job_dir), True),
+        ("agent_state", state_dir, True),
+    )
+    category = "other"
+    for raw in (getattr(err, "filename2", None), getattr(err, "filename", None)):
+        if not raw:
+            continue
+        path = Path(raw).resolve()
+        for name, root, directory in targets:
+            if path == root or (directory and path.is_relative_to(root)) or (
+                    not directory and path.parent == root.parent and path.name.startswith("." + root.name + ".")):
+                category = name
+                break
+        if category != "other":
+            break
+    code = getattr(err, "winerror", None)
+    return {"ok": False, "error": "RUNNER_PERMISSIONERROR",
+            "stage": stage, "target": category,
+            "os_code": code if isinstance(code, int) else None}
 
 
 def write_json(path, value):
@@ -99,17 +130,23 @@ def validate_local(kind, params, cfg):
         if keys != {"seconds"} or not isinstance(params["seconds"], int) or not 1 <= params["seconds"] <= 900:
             raise mail.MailError("INVALID_PARAMS")
     elif kind == "mail.sync":
-        if keys != {"days", "maxMessages"}:
+        if keys == {"mode", "maxMessages"} and params["mode"] == "full":
+            if not mcfg.get("allow_full_archive", False):
+                raise mail.MailError("FULL_ARCHIVE_NOT_ALLOWED_ON_THIS_PC")
+        elif keys == {"days", "maxMessages"}:
+            mail._bounded_int(params["days"], 1, mail.MAX_SYNC_DAYS, "SYNC_SCOPE_EXCEEDED")
+        else:
             raise mail.MailError("INVALID_PARAMS")
-        mail._bounded_int(params["days"], 1, mail.MAX_SYNC_DAYS, "SYNC_SCOPE_EXCEEDED")
         mail._bounded_int(params["maxMessages"], 1, mail.MAX_SYNC_MESSAGES, "SYNC_SCOPE_EXCEEDED")
     elif kind == "mail.search":
         if not keys <= {"query", "limit", "offset", "since", "until", "sender", "recipient", "folder"} or "query" not in keys:
             raise mail.MailError("INVALID_PARAMS")
         mail.validate_search_params(**params)
     elif kind == "mail.status":
-        if keys:
+        if not keys <= {"coverageOffset", "coverageLimit"}:
             raise mail.MailError("INVALID_PARAMS")
+        mail._bounded_int(params.get("coverageOffset", 0), 0, 10000, "INVALID_OFFSET")
+        mail._bounded_int(params.get("coverageLimit", 20), 1, 20, "INVALID_LIMIT")
         if not re.fullmatch(r"[a-f0-9]{64}", str((cfg.get("mail") or {}).get("account_fingerprint", ""))):
             raise mail.MailError("MAIL_ACCOUNT_PIN_REQUIRED")
     elif kind == "mail.recent":
@@ -124,6 +161,10 @@ def validate_local(kind, params, cfg):
         if not re.fullmatch(r"[a-f0-9]{64}", str((cfg.get("mail") or {}).get("account_fingerprint", ""))):
             raise mail.MailError("MAIL_ACCOUNT_PIN_REQUIRED")
         mail.validate_recent_params(**params)
+    elif kind == "mail.attachment.open":
+        if keys != {"messageId", "attachmentIndex"} or not mail.MESSAGE_ID.fullmatch(str(params["messageId"])):
+            raise mail.MailError("INVALID_PARAMS")
+        mail._bounded_int(params["attachmentIndex"], 0, 49, "INVALID_ATTACHMENT_INDEX")
     elif kind == "mail.read":
         if keys != {"messageId"} or not mail.MESSAGE_ID.fullmatch(str(params["messageId"])):
             raise mail.MailError("INVALID_MESSAGE_ID")
@@ -146,7 +187,12 @@ def run_job(job_dir, cfg):
     threading.Thread(target=keep_alive, daemon=True).start()
     deadline = job["runDeadline"]
 
+    current_stage = "starting"
+
     def progress(stage=None, percent=None, done=None, total=None):
+        nonlocal current_stage
+        if stage is not None:
+            current_stage = stage
         value = {k: v for k, v in {"stage": stage, "percent": percent, "done": done, "total": total}.items() if v is not None}
         write_json(job_dir / "progress.json", value)
 
@@ -181,16 +227,25 @@ def run_job(job_dir, cfg):
                 source = mail.source_from_config(mcfg.get("source"))
                 if account_pin is not None and mail.account_fingerprint(source.account) != account_pin:
                     raise mail.MailError("ACCOUNT_MISMATCH")
-                output = mail.sync(data_dir, source, params["days"], params["maxMessages"],
-                                   legacy_index=mcfg.get("legacy_index"), progress=progress, should_cancel=cancelled)
+                if params.get("mode") == "full":
+                    output = mail.sync_full(data_dir, source, params["maxMessages"],
+                                            progress=progress, should_cancel=cancelled)
+                else:
+                    output = mail.sync(data_dir, source, params["days"], params["maxMessages"],
+                                       legacy_index=mcfg.get("legacy_index"), progress=progress, should_cancel=cancelled)
             elif job["kind"] == "mail.status":
-                output = mail.status(data_dir, expected_account_fingerprint=account_pin)
+                output = mail.status(data_dir, coverage_offset=params.get("coverageOffset", 0),
+                                     coverage_limit=params.get("coverageLimit", 20), expected_account_fingerprint=account_pin)
             elif job["kind"] == "mail.recent":
                 output = mail.recent(data_dir, expected_account_fingerprint=account_pin, **params)
             elif job["kind"] == "mail.review_pending":
                 output = mail.review_pending(data_dir, expected_account_fingerprint=account_pin, **params)
             elif job["kind"] == "mail.search":
                 output = mail.search(data_dir, expected_account_fingerprint=account_pin, **params)
+            elif job["kind"] == "mail.attachment.open":
+                source = mail.source_from_config(mcfg.get("source"))
+                output = mail.read_attachment(data_dir, source, params["messageId"], params["attachmentIndex"],
+                                              expected_account_fingerprint=account_pin)
             else:
                 limit = mail.MAX_BODY_RETURN_BYTES
                 output = mail.read_message(data_dir, params["messageId"], max_bytes=limit)
@@ -203,6 +258,8 @@ def run_job(job_dir, cfg):
         code, output = 130, {"ok": False, "error": outcome}
     except mail.MailError as err:
         code, output = 2, {"ok": False, "error": str(err)}
+    except PermissionError as err:
+        code, output = 1, permission_failure(err, cfg, job_dir, current_stage)
     except Exception as err:  # noqa: BLE001 - only the exception type is reported
         code, output = 1, {"ok": False, "error": "RUNNER_" + type(err).__name__.upper()}
     text = json.dumps(output, ensure_ascii=False)

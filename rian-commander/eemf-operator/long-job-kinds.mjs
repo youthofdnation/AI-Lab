@@ -40,12 +40,18 @@ const MAIL_KINDS={
     label:'업무메일 색인 동기화 (신규 메일 병합, 기존 색인 자동 백업)',
     lockGroup:'mail-index',maxRuntimeSeconds:3600,leaseSeconds:120,grantable:true,
     validate(p){
+      if(p?.mode==='full'){
+        exactKeys(p,['mode','maxMessages']);
+        if(!Number.isInteger(p.maxMessages)||p.maxMessages<1||p.maxMessages>1000)throw Error('MAIL_SCOPE_DENIED');
+        return {mode:'full',maxMessages:p.maxMessages};
+      }
       exactKeys(p,['days','maxMessages']);
       const planned=plan({kind:'sync',days:p.days,maxMessages:p.maxMessages});
       if(planned.mode!=='DURABLE_BACKGROUND_JOB_REQUIRED'||planned.maySend||planned.mayDelete||planned.mayWriteMailbox)throw Error('MAIL_SCOPE_DENIED');
       return {days:p.days,maxMessages:p.maxMessages};
     },
-    describe:p=>['최근 '+p.days+'일, 최대 '+p.maxMessages+'건을 읽기 전용(IMAP EXAMINE / BODY.PEEK)으로 가져와 로컬 색인에 병합',
+    describe:p=>[p.mode==='full'?'보관 중인 전체 메일을 14일 구간씩 최대 '+p.maxMessages+'건 읽기 전용으로 색인하고 커서에서 재개':
+      '최근 '+p.days+'일, 최대 '+p.maxMessages+'건을 읽기 전용(IMAP EXAMINE / BODY.PEEK)으로 가져와 로컬 색인에 병합',
       '기존 색인은 쓰기 전에 자동 백업, 계정이 다르면 아무것도 바꾸지 않고 중단','메일 발송·삭제·이동·읽음 표시 변경 없음']
   },
   'mail.search':{
@@ -75,6 +81,18 @@ const MAIL_KINDS={
       return {messageId:p.messageId};
     },
     describe:p=>['메시지 ID '+p.messageId+' 단 1건의 본문만 (최대 64KB)','다른 메일·첨부파일·폴더는 열지 않음','본문은 서버 로그·감사 기록에 남기지 않음']
+  },
+  'mail.attachment.open':{
+    label:'선택한 업무메일의 첨부파일 1개 읽기',
+    lockGroup:null,maxRuntimeSeconds:120,leaseSeconds:60,grantable:false,
+    validate(p){
+      exactKeys(p,['messageId','attachmentIndex']);
+      plan({kind:'read',messageId:p.messageId});
+      if(!Number.isInteger(p.attachmentIndex)||p.attachmentIndex<0||p.attachmentIndex>49)throw Error('INVALID_ATTACHMENT_INDEX');
+      return {messageId:p.messageId,attachmentIndex:p.attachmentIndex};
+    },
+    describe:p=>['검색으로 확인한 메일 '+p.messageId+'의 첨부파일 '+p.attachmentIndex+'번만 읽기 전용으로 재조회',
+      '최대 48KiB를 반환하며 실행·저장·메일 상태 변경 없음','결과는 암호화해 보관하고 1시간 후 삭제']
   }
 };
 
@@ -90,7 +108,11 @@ const RECENT_KINDS={
   },
   'mail.status':{
     label:'업무메일 로컬 색인 상태 (본문 없음)',lockGroup:null,maxRuntimeSeconds:120,leaseSeconds:60,grantable:true,
-    validate(p){exactKeys(p,[]);return {};},
+    validate(p){exactKeys(p,['coverageOffset','coverageLimit'],[]);
+      const {coverageOffset=0,coverageLimit=20}=p;
+      if(!bounded(coverageOffset,0,10000)||!bounded(coverageLimit,1,20))throw Error('INVALID_PARAMS');
+      return {...(p.coverageOffset===undefined?{}:{coverageOffset}),
+        ...(p.coverageLimit===undefined?{}:{coverageLimit})};},
     describe:()=>['로컬 색인 건수, 최신 동기화 시각 및 수신·발신 분류 가능 여부만 확인','메일 본문 및 인증정보 반환 없음']
   },
   'mail.recent':{
