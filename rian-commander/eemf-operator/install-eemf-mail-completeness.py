@@ -18,9 +18,9 @@ from pathlib import Path
 
 DEVICE = "DESKTOP-EEMFO3L"
 TASK = "RIAN Commander V2 Agent"
-COMMIT = "584afeb7708a729fae1714ea0e2ae38fd66f3a25"
+COMMIT = "1ce091a0c4d121c89c58f058012d264085f5e0e8"
 FILES = {
-    "rian-v2-agent.py": "8e44b4a0878d5b6aedd7413a138285f45728e2589b900c780db12e438ece513f",
+    "rian-v2-agent.py": "8b5d60820a5ebb6af4976a7cdab7c51e44050cf464084d5aec5ac4a87483da3e",
     "rian_mail_index.py": "0da48d05b2ae3de3ffcb50e84f5d27d4786cba52ca7591737d35ed46ecac00f3",
 }
 
@@ -80,8 +80,8 @@ def main():
     new_config = dict(config)
     new_mail = dict(mail)
     new_mail["allow_full_archive"] = True
+    new_mail["allow_attachment_open"] = True
     new_config["mail"] = new_mail
-    new_config["allowed_kinds"] = list(dict.fromkeys([*config["allowed_kinds"], "mail.attachment.open"]))
     new_config_bytes = json.dumps(new_config, ensure_ascii=False, indent=2).encode("utf-8")
     backup = base / "backups" / ("20261203-mail-completeness-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
     backup.mkdir(parents=True, exist_ok=False)
@@ -102,7 +102,7 @@ def main():
         raise
     print(json.dumps({"device": DEVICE, "result": "INSTALLED", "module_sha256": FILES,
                       "backup": str(backup), "full_archive_pc_flag": True,
-                      "attachment_kind_added": True, "mailbox_modified": False}))
+                      "attachment_pc_flag": True, "mailbox_modified": False}))
 
 
 if __name__ == "__main__":
