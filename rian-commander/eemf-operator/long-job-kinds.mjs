@@ -73,26 +73,19 @@ const MAIL_KINDS={
     describe:p=>['로컬 제목·본문 검색 후 메타데이터와 첨부파일 정보만 최대 '+p.limit+'건','빈 검색어는 필터 목록 조회, 날짜만 지정하면 UTC 해당 날짜 전체','본문과 첨부파일 내용은 반환하지 않음']
   },
   'mail.read':{
-    label:'선택한 메일 1건 본문 읽기',
+    label:'선택한 메일 1건 본문 또는 승인된 첨부파일 읽기',
     lockGroup:null,maxRuntimeSeconds:120,leaseSeconds:60,grantable:false,
     validate(p){
-      exactKeys(p,['messageId']);
+      exactKeys(p,['messageId','attachmentIndex'],['messageId']);
       plan({kind:'read',messageId:p.messageId});
-      return {messageId:p.messageId};
-    },
-    describe:p=>['메시지 ID '+p.messageId+' 단 1건의 본문만 (최대 64KB)','다른 메일·첨부파일·폴더는 열지 않음','본문은 서버 로그·감사 기록에 남기지 않음']
-  },
-  'mail.attachment.open':{
-    label:'선택한 업무메일의 첨부파일 1개 읽기',
-    lockGroup:null,maxRuntimeSeconds:120,leaseSeconds:60,grantable:false,
-    validate(p){
-      exactKeys(p,['messageId','attachmentIndex']);
-      plan({kind:'read',messageId:p.messageId});
+      if(p.attachmentIndex===undefined)return {messageId:p.messageId};
       if(!Number.isInteger(p.attachmentIndex)||p.attachmentIndex<0||p.attachmentIndex>49)throw Error('INVALID_ATTACHMENT_INDEX');
       return {messageId:p.messageId,attachmentIndex:p.attachmentIndex};
     },
-    describe:p=>['검색으로 확인한 메일 '+p.messageId+'의 첨부파일 '+p.attachmentIndex+'번만 읽기 전용으로 재조회',
-      '최대 48KiB를 반환하며 실행·저장·메일 상태 변경 없음','결과는 암호화해 보관하고 1시간 후 삭제']
+    describe:p=>p.attachmentIndex===undefined?['메시지 ID '+p.messageId+' 단 1건의 본문만 (최대 64KB)',
+      '다른 메일·첨부파일·폴더는 열지 않음','본문은 서버 로그·감사 기록에 남기지 않음']:
+      ['검색으로 확인한 메일 '+p.messageId+'의 첨부파일 '+p.attachmentIndex+'번만 읽기 전용으로 재조회',
+       '별도 첨부 정책과 PC 허용이 필요하며 최대 48KiB 반환','실행·저장·메일 상태 변경 없음']
   }
 };
 

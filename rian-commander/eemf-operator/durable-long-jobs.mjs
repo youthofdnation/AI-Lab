@@ -130,7 +130,7 @@ export class LongJobQueue {
       progress:j.progress_pct===null&&j.progress_stage===null?null:{percent:j.progress_pct,stage:j.progress_stage,done:j.progress_done,total:j.progress_total},
       outcome:j.outcome,exit_code:j.exit_code,
       result:withResult&&terminal?this.#result(j):null,
-      result_purged:terminal&&['mail.read','mail.attachment.open'].includes(j.kind)&&j.result_cipher===null&&j.outcome==='SUCCEEDED',
+      result_purged:terminal&&j.kind==='mail.read'&&j.result_cipher===null&&j.outcome==='SUCCEEDED',
       retry_automatically:false,guidance:longJobGuidance(j.state)};
   }
   #reapLocked(now,where='',args=[]){
@@ -159,7 +159,7 @@ export class LongJobQueue {
       this.#store.audit(session.tenant,session.owner,session.id,'MAIL_REVIEW_EXPIRED',now);
     }
     // A selected mail body is kept (encrypted) only long enough for the owner to read it.
-    db.prepare("UPDATE long_jobs SET result_cipher=NULL,result_iv=NULL,result_tag=NULL WHERE kind IN ('mail.read','mail.attachment.open') AND result_cipher IS NOT NULL AND finished<=?").run(now-this.#limits.mailBodyRetentionSeconds);
+    db.prepare("UPDATE long_jobs SET result_cipher=NULL,result_iv=NULL,result_tag=NULL WHERE kind='mail.read' AND result_cipher IS NOT NULL AND finished<=?").run(now-this.#limits.mailBodyRetentionSeconds);
     return changed.length;
   }
   reap(){const now=this.#now();return this.#store.transaction(()=>this.#reapLocked(now));}
@@ -187,8 +187,8 @@ export class LongJobQueue {
     // The currently shipped agent uses the Outlook Bridge only. Proton needs its
     // own verified adapter before any policy for that provider can become active.
     if(scope?.accountType!=='outlook')throw Error('ACCOUNT_TYPE_NOT_SUPPORTED');
-    // Policy can be reviewed before the PC gains the attachment kind. Dispatch
-    // still checks the exact kind against the device allowlist at request/claim.
+    // These are policy features, not new device job kinds. Attachment bytes
+    // additionally require a local PC flag and an explicit attachmentIndex.
     if(!scope||!Array.isArray(scope.features)||scope.features.some(kind=>
         !this.#kindAllowed(deviceId,kind==='mail.sync.full'?'mail.sync':
           kind==='mail.read.history'||kind==='mail.attachment.open'?'mail.read':kind)))
@@ -249,12 +249,12 @@ export class LongJobQueue {
         const candidate=db.prepare("SELECT * FROM mail_review_sessions WHERE tenant=? AND owner=? AND device=? AND client_ref=? AND state='ACTIVE' AND expires>? AND runs_left>0 ORDER BY created DESC LIMIT 1")
           .get(actor.tenantId,actor.id,deviceId,clientRef,now);
         if(candidate){
-          if(kind==='mail.read'){
+          if(kind==='mail.read'&&safe.attachmentIndex===undefined){
             readHash=reviewMessageHash(safe.messageId);
             const found=db.prepare('SELECT 1 AS hit FROM mail_review_message_hashes WHERE session_id=? AND msg_sha=?')
               .get(candidate.id,readHash);
             if(reviewAllows(candidate,kind,safe,!!found))review=candidate;
-          }else if(reviewAllows(candidate,kind,safe))review=candidate;
+          }else if(kind!=='mail.read'&&reviewAllows(candidate,kind,safe))review=candidate;
         }
       }
       const policy=!grant&&!review&&clientRef!==null?this.#policies.find({actor,device:deviceId,clientRef,kind,params:safe}):null;

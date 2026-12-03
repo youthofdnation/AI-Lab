@@ -29,7 +29,8 @@ export function readPolicyAllows(policy,kind,params,{searched=false}={}){
     Number.isInteger(params.maxMessages)&&params.maxMessages>=1&&params.maxMessages<=policy.maxSyncMessages;
   if(kind==='mail.sync')return Number.isInteger(params.days)&&params.days>=1&&params.days<=policy.maxSyncDays&&
     Number.isInteger(params.maxMessages)&&params.maxMessages>=1&&params.maxMessages<=policy.maxSyncMessages;
-  if(kind==='mail.read'||kind==='mail.attachment.open')return searched===true;
+  if(kind==='mail.read')return searched===true&&(
+    params.attachmentIndex===undefined||policy.features.includes('mail.attachment.open'));
   if(kind==='mail.recent'||kind==='mail.review_pending')return Number.isInteger(params.days)&&params.days>=1&&params.days<=policy.maxSyncDays;
   return kind==='mail.status'||kind==='mail.search';
 }

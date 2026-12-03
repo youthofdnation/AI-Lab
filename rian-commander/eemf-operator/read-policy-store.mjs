@@ -119,7 +119,7 @@ export class ReadPolicyStore {
     const rows=this.#db().prepare("SELECT * FROM read_policies WHERE tenant=? AND owner=? AND device=? AND client_ref=? AND state='ACTIVE' AND expires>? ORDER BY created DESC")
       .all(actor.tenantId,actor.id,device,clientRef,now);
     for(const row of rows){
-      const searched=(kind==='mail.read'||kind==='mail.attachment.open')&&!!this.#db().prepare('SELECT 1 FROM read_policy_message_hashes WHERE policy_id=? AND msg_sha=? AND expires>?')
+      const searched=kind==='mail.read'&&!!this.#db().prepare('SELECT 1 FROM read_policy_message_hashes WHERE policy_id=? AND msg_sha=? AND expires>?')
         .get(row.id,reviewMessageHash(params.messageId),now);
       if(readPolicyAllows({...row,features:JSON.parse(row.features),maxSyncDays:row.max_days,maxSyncMessages:row.max_messages},kind,params,{searched}))
         return row;

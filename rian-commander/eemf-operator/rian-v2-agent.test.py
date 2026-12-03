@@ -53,16 +53,19 @@ class Base(unittest.TestCase):
 
 class AllowlistTests(Base):
     def test_archive_needs_pc_flag_and_attachment_needs_kind_allowlist(self):
-        self.cfg["allowed_kinds"] = ["mail.sync", "mail.attachment.open"]
+        self.cfg["allowed_kinds"] = ["mail.sync", "mail.read"]
         with self.assertRaisesRegex(agent.mail.MailError, "FULL_ARCHIVE_NOT_ALLOWED_ON_THIS_PC"):
             agent.validate_local("mail.sync", {"mode": "full", "maxMessages": 100}, self.cfg)
         self.cfg["mail"]["allow_full_archive"] = True
         agent.validate_local("mail.sync", {"mode": "full", "maxMessages": 100}, self.cfg)
         with self.assertRaises(agent.mail.MailError):
             agent.validate_local("mail.sync", {"mode": "full", "maxMessages": 1001}, self.cfg)
-        agent.validate_local("mail.attachment.open", {"messageId": "a" * 40, "attachmentIndex": 0}, self.cfg)
+        with self.assertRaisesRegex(agent.mail.MailError, "ATTACHMENT_OPEN_NOT_ALLOWED_ON_THIS_PC"):
+            agent.validate_local("mail.read", {"messageId": "a" * 40, "attachmentIndex": 0}, self.cfg)
+        self.cfg["mail"]["allow_attachment_open"] = True
+        agent.validate_local("mail.read", {"messageId": "a" * 40, "attachmentIndex": 0}, self.cfg)
         with self.assertRaises(agent.mail.MailError):
-            agent.validate_local("mail.attachment.open", {"messageId": "a" * 40, "attachmentIndex": 50}, self.cfg)
+            agent.validate_local("mail.read", {"messageId": "a" * 40, "attachmentIndex": 50}, self.cfg)
 
     def test_permission_diagnostic_omits_local_path_and_mail_id(self):
         job_dir = self.root / "state" / "jobs" / JOB

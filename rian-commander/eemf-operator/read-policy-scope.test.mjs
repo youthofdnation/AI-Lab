@@ -30,8 +30,8 @@ test('full archive needs separately selected feature and bounded page',()=>{
  assert.equal(readPolicyAllows({...p,state:'ACTIVE'},'mail.sync',{mode:'full',maxMessages:1000}),true);
  assert.equal(readPolicyAllows({...p,state:'ACTIVE'},'mail.sync',{mode:'full',maxMessages:1001}),false);
  assert.equal(readPolicyAllows({...p,state:'ACTIVE'},'mail.sync',{days:14,maxMessages:1000}),true);
- assert.equal(readPolicyAllows({...p,state:'ACTIVE'},'mail.attachment.open',{messageId:'a'.repeat(40),attachmentIndex:0},{searched:true}),false);
+ assert.equal(readPolicyAllows({...p,state:'ACTIVE'},'mail.read',{messageId:'a'.repeat(40),attachmentIndex:0},{searched:true}),false);
  const attachments=planReadPolicy({...base,features:[...p.features,'mail.attachment.open']});
- assert.equal(readPolicyAllows({...attachments,state:'ACTIVE'},'mail.attachment.open',{messageId:'a'.repeat(40),attachmentIndex:0},{searched:true}),true);
- assert.equal(readPolicyAllows({...attachments,state:'ACTIVE'},'mail.attachment.open',{messageId:'a'.repeat(40),attachmentIndex:0},{searched:false}),false);
+ assert.equal(readPolicyAllows({...attachments,state:'ACTIVE'},'mail.read',{messageId:'a'.repeat(40),attachmentIndex:0},{searched:true}),true);
+ assert.equal(readPolicyAllows({...attachments,state:'ACTIVE'},'mail.read',{messageId:'a'.repeat(40),attachmentIndex:0},{searched:false}),false);
 });

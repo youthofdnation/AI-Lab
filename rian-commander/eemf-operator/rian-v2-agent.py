@@ -41,7 +41,7 @@ _spec.loader.exec_module(_artifact)
 Client, TransferError = _artifact.Client, _artifact.TransferError
 
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-KNOWN_KINDS = {"mail.sync", "mail.search", "mail.read", "mail.attachment.open", "mail.status", "mail.recent", "mail.review_pending", "diag.wait"}
+KNOWN_KINDS = {"mail.sync", "mail.search", "mail.read", "mail.status", "mail.recent", "mail.review_pending", "diag.wait"}
 MAX_OUTPUT = 96 * 1024
 # The result travels as an ASCII-escaped JSON string (Korean = 6 bytes/char) inside a
 # request the relay caps at 110,000 bytes, so bound the *wire* size, not the UTF-8 size.
@@ -161,13 +161,15 @@ def validate_local(kind, params, cfg):
         if not re.fullmatch(r"[a-f0-9]{64}", str((cfg.get("mail") or {}).get("account_fingerprint", ""))):
             raise mail.MailError("MAIL_ACCOUNT_PIN_REQUIRED")
         mail.validate_recent_params(**params)
-    elif kind == "mail.attachment.open":
-        if keys != {"messageId", "attachmentIndex"} or not mail.MESSAGE_ID.fullmatch(str(params["messageId"])):
-            raise mail.MailError("INVALID_PARAMS")
-        mail._bounded_int(params["attachmentIndex"], 0, 49, "INVALID_ATTACHMENT_INDEX")
     elif kind == "mail.read":
-        if keys != {"messageId"} or not mail.MESSAGE_ID.fullmatch(str(params["messageId"])):
+        if not mail.MESSAGE_ID.fullmatch(str(params.get("messageId", ""))):
             raise mail.MailError("INVALID_MESSAGE_ID")
+        if keys == {"messageId", "attachmentIndex"}:
+            if not mcfg.get("allow_attachment_open", False):
+                raise mail.MailError("ATTACHMENT_OPEN_NOT_ALLOWED_ON_THIS_PC")
+            mail._bounded_int(params["attachmentIndex"], 0, 49, "INVALID_ATTACHMENT_INDEX")
+        elif keys != {"messageId"}:
+            raise mail.MailError("INVALID_PARAMS")
 
 
 # ------------------------------------------------------------------ runner
@@ -242,16 +244,17 @@ def run_job(job_dir, cfg):
                 output = mail.review_pending(data_dir, expected_account_fingerprint=account_pin, **params)
             elif job["kind"] == "mail.search":
                 output = mail.search(data_dir, expected_account_fingerprint=account_pin, **params)
-            elif job["kind"] == "mail.attachment.open":
-                source = mail.source_from_config(mcfg.get("source"))
-                output = mail.read_attachment(data_dir, source, params["messageId"], params["attachmentIndex"],
-                                              expected_account_fingerprint=account_pin)
             else:
-                limit = mail.MAX_BODY_RETURN_BYTES
-                output = mail.read_message(data_dir, params["messageId"], max_bytes=limit)
-                while len(json.dumps(json.dumps(output, ensure_ascii=False))) > MAX_WIRE and limit > 1024:
-                    limit //= 2
+                if "attachmentIndex" in params:
+                    source = mail.source_from_config(mcfg.get("source"))
+                    output = mail.read_attachment(data_dir, source, params["messageId"], params["attachmentIndex"],
+                                                  expected_account_fingerprint=account_pin)
+                else:
+                    limit = mail.MAX_BODY_RETURN_BYTES
                     output = mail.read_message(data_dir, params["messageId"], max_bytes=limit)
+                    while len(json.dumps(json.dumps(output, ensure_ascii=False))) > MAX_WIRE and limit > 1024:
+                        limit //= 2
+                        output = mail.read_message(data_dir, params["messageId"], max_bytes=limit)
         outcome, code = "SUCCEEDED", 0
     except mail.MailCancelled:
         outcome = "TIMED_OUT" if time.time() >= deadline else "CANCELLED"
