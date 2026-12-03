@@ -73,8 +73,10 @@ test('archive and history policy features map to existing PC job kinds',t=>{
    deviceKinds:{pcA:['mail.sync','mail.read','mail.search']}}),ref='d'.repeat(32);
  const requested=q.prepareReadPolicy({actor:f.actors.oa,deviceId:'pcA',clientRef:ref,
    scope:{account:'owner@example.test',accountType:'outlook',duration:'month',
-     features:['mail.sync','mail.sync.full','mail.search','mail.read','mail.read.history']}});
+     features:['mail.sync','mail.sync.full','mail.search','mail.read','mail.read.history','mail.attachment.open']}});
  assert.equal(requested.state,'PENDING');
+ assert.throws(()=>q.request({actor:f.actors.oa,deviceId:'pcA',clientRef:ref,
+   kind:'mail.attachment.open',params:{messageId:'a'.repeat(40),attachmentIndex:0}}),/KIND_NOT_ALLOWED_FOR_DEVICE/);
 });
 
 test('read policy duration and account isolation fail closed',t=>{

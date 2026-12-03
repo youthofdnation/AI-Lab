@@ -187,8 +187,11 @@ export class LongJobQueue {
     // The currently shipped agent uses the Outlook Bridge only. Proton needs its
     // own verified adapter before any policy for that provider can become active.
     if(scope?.accountType!=='outlook')throw Error('ACCOUNT_TYPE_NOT_SUPPORTED');
+    // Policy can be reviewed before the PC gains the attachment kind. Dispatch
+    // still checks the exact kind against the device allowlist at request/claim.
     if(!scope||!Array.isArray(scope.features)||scope.features.some(kind=>
-        !this.#kindAllowed(deviceId,kind==='mail.sync.full'?'mail.sync':kind==='mail.read.history'?'mail.read':kind)))
+        !this.#kindAllowed(deviceId,kind==='mail.sync.full'?'mail.sync':
+          kind==='mail.read.history'||kind==='mail.attachment.open'?'mail.read':kind)))
       throw Error('KIND_NOT_ALLOWED_FOR_DEVICE');
     return this.#policies.prepare({actor,device:deviceId,clientRef,scope});
   }
@@ -197,7 +200,8 @@ export class LongJobQueue {
     if(!scope||!Array.isArray(scope.features))throw Error('INVALID_POLICY_SCOPE');
     const old=this.#policies.list(actor).find(x=>x.grant_id===grantId);
     if(!old)throw Error('GRANT_NOT_FOUND');
-    if(scope.features.some(kind=>!this.#kindAllowed(old.device,kind==='mail.sync.full'?'mail.sync':kind==='mail.read.history'?'mail.read':kind)))
+    if(scope.features.some(kind=>!this.#kindAllowed(old.device,kind==='mail.sync.full'?'mail.sync':
+        kind==='mail.read.history'||kind==='mail.attachment.open'?'mail.read':kind)))
       throw Error('KIND_NOT_ALLOWED_FOR_DEVICE');
     return this.#policies.prepareChange({actor,grantId,scope});
   }
