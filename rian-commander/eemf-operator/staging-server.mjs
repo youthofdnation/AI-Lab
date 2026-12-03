@@ -6,13 +6,15 @@
  */
 import {createServer} from 'node:http';
 import {StagingSqlite} from './staging-sqlite.mjs';
-import {TenantDirectory,OwnerTransferApproval} from './tenant-artifact-core.mjs';
+import {TenantDirectory,OwnerTransferApproval,ARTIFACT_MAX_BYTES,ARTIFACT_LARGE_MAX_BYTES} from './tenant-artifact-core.mjs';
 import {DurableTenantArtifactBroker} from './durable-tenant-artifacts.mjs';
 import {createStagingArtifactHandler} from './tenant-artifact-http.mjs';
 import {LongJobQueue} from './durable-long-jobs.mjs';
 import {LongJobKinds} from './long-job-kinds.mjs';
 import {createLongJobHandler} from './long-job-http.mjs';
 import {createOwnerCenter} from './owner-center.mjs';
+import {TransferIntents} from './transfer-intents.mjs';
+import {createTransferHandler} from './transfer-http.mjs';
 
 const LIMIT=110000;
 function parseJson(text,label){
@@ -21,13 +23,34 @@ function parseJson(text,label){
 /** Reads only explicit configuration; there is no global admin token fallback. */
 export function stagingConfigFromEnv(env){
   const artifactsEnabled=env.RIAN_STAGE_API_ENABLED==='1',jobsEnabled=env.RIAN_STAGE_JOBS_ENABLED==='1';
-  const cfg={artifactsEnabled,jobsEnabled,allowDiagnostics:env.RIAN_STAGE_ALLOW_DIAGNOSTICS==='1',allowMailReviewTools:env.RIAN_STAGE_MAIL_REVIEW_TOOLS==='1'};
+  const transferEnabled=env.RIAN_STAGE_TRANSFER_ENABLED==='1';
+  if(env.RIAN_STAGE_TRANSFER_LARGE_FILES!==undefined&&!['0','1'].includes(env.RIAN_STAGE_TRANSFER_LARGE_FILES))throw Error('INVALID_TRANSFER_SIZE_CONFIG');
+  if(env.RIAN_STAGE_TRANSFER_LARGE_FILES==='1'&&!transferEnabled)throw Error('LARGE_FILES_REQUIRE_TRANSFER_MODE');
+  if(transferEnabled&&(!artifactsEnabled||!jobsEnabled))throw Error('TRANSFER_REQUIRES_OWNER_CENTER_AND_ARTIFACTS');
+  const cfg={artifactsEnabled,jobsEnabled,transferEnabled,transferMaxBytes:env.RIAN_STAGE_TRANSFER_LARGE_FILES==='1'?ARTIFACT_LARGE_MAX_BYTES:ARTIFACT_MAX_BYTES,allowDiagnostics:env.RIAN_STAGE_ALLOW_DIAGNOSTICS==='1',allowMailReviewTools:env.RIAN_STAGE_MAIL_REVIEW_TOOLS==='1'};
   if(artifactsEnabled||jobsEnabled){
     cfg.principals=parseJson(env.RIAN_STAGE_PRINCIPALS_JSON,'TENANT_CONFIGURATION');
     cfg.devices=parseJson(env.RIAN_STAGE_DEVICES_JSON,'TENANT_CONFIGURATION');
     if(!Array.isArray(cfg.principals)||!Array.isArray(cfg.devices)||new Set(cfg.principals.map(p=>p.tenantId)).size<2)throw Error('INDEPENDENT_TEST_TENANTS_REQUIRED');
   }
   if(artifactsEnabled)cfg.artifactApprovalSecret=env.RIAN_STAGE_APPROVAL_SECRET||'';
+  if(transferEnabled){
+    cfg.transferPairs=parseJson(env.RIAN_STAGE_TRANSFER_PAIRS_JSON,'TRANSFER_PAIRS');
+    // Explicit directed pairs only. Registration alone grants no transfer access.
+    const registered=new Map(cfg.devices.map(d=>[d.id,d.tenantId]));
+    const enrolled=new Set(cfg.principals.filter(p=>p.kind==='agent'&&registered.get(p.deviceId)===p.tenantId).map(p=>p.deviceId));
+    const unique=new Set();
+    if(!Array.isArray(cfg.transferPairs)||!cfg.transferPairs.length||cfg.transferPairs.length>256)throw Error('INVALID_TRANSFER_PAIR_CONFIG');
+    for(const p of cfg.transferPairs){
+      if(!p||typeof p!=='object'||Array.isArray(p)||Object.keys(p).length!==2||
+        typeof p.sourceDeviceId!=='string'||typeof p.targetDeviceId!=='string'||
+        p.sourceDeviceId===p.targetDeviceId||!enrolled.has(p.sourceDeviceId)||!enrolled.has(p.targetDeviceId)||
+        registered.get(p.sourceDeviceId)!==registered.get(p.targetDeviceId))throw Error('INVALID_TRANSFER_PAIR_CONFIG');
+      const key=JSON.stringify([p.sourceDeviceId,p.targetDeviceId]);
+      if(unique.has(key))throw Error('INVALID_TRANSFER_PAIR_CONFIG');
+      unique.add(key);
+    }
+  }
   if(jobsEnabled){
     cfg.approvers=parseJson(env.RIAN_STAGE_APPROVERS_JSON,'APPROVER_CONFIGURATION');
     cfg.publicOrigin=(env.RIAN_STAGE_PUBLIC_URL||'').replace(/\/+$/,'');
@@ -49,11 +72,17 @@ export function stagingConfigFromEnv(env){
 
 export function createStagingService({store,config,clock=()=>Date.now(),log=()=>{}}){
   if(!(store instanceof StagingSqlite))throw Error('INVALID_STORE');
-  let artifactHandler=null,jobHandler=null,ownerCenter=null,jobs=null,directory=null;
+  let artifactHandler=null,jobHandler=null,ownerCenter=null,jobs=null,directory=null,transferHandler=null,intents=null;
   if(config.artifactsEnabled||config.jobsEnabled)directory=new TenantDirectory({principals:config.principals,devices:config.devices});
   if(config.artifactsEnabled){
-    const approval=new OwnerTransferApproval(config.artifactApprovalSecret);
-    artifactHandler=createStagingArtifactHandler({directory,broker:new DurableTenantArtifactBroker({directory,approval,store,clock})});
+    const maxBytes=config.transferEnabled?(config.transferMaxBytes??ARTIFACT_MAX_BYTES):ARTIFACT_MAX_BYTES;
+    const approval=new OwnerTransferApproval(config.artifactApprovalSecret,{maxBytes});
+    const broker=new DurableTenantArtifactBroker({directory,approval,store,clock,maxBytes});
+    if(config.transferEnabled){
+      intents=new TransferIntents({store,directory,approval,broker,allowedPairs:config.transferPairs,clock,maxBytes});
+      transferHandler=createTransferHandler({directory,intents,publicOrigin:config.publicOrigin,clock});
+    }
+    artifactHandler=createStagingArtifactHandler({directory,broker,intentOnly:config.transferEnabled});
   }
   let recovery=null;
   if(config.jobsEnabled){
@@ -63,7 +92,7 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     recovery=jobs.recoverAfterRestart();
     jobHandler=createLongJobHandler({directory,queue:jobs,approvers:config.approvers,publicOrigin:config.publicOrigin,formSecret:config.formSecret,clock});
     ownerCenter=createOwnerCenter({store,queue:jobs,directory,approvers:config.approvers,publicOrigin:config.publicOrigin,
-      formSecret:config.formSecret,googleOwner:config.googleOwner,clock});
+      formSecret:config.formSecret,googleOwner:config.googleOwner,transferIntents:intents,clock});
   }
   const reaper=jobs?setInterval(()=>{try{jobs.reap();store.sweep(Math.floor(clock()/1000));}catch{log('RIAN_STAGING_REAP_FAILED');}},5000):null;
   reaper?.unref?.();
@@ -77,7 +106,8 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     }
     const url=req.url||'';
     const target=url==='/v2/permissions'||url.startsWith('/v2/permissions/')?ownerCenter:
-      url.startsWith('/v2/mcp')||url.startsWith('/v2/agent/')||url.startsWith('/v2/approve/')||url.startsWith('/v2/policy/')?jobHandler:url.startsWith('/v2/')?artifactHandler:null;
+      transferHandler&&(url==='/v2/mcp'||url.startsWith('/v2/transfer-requests/'))?transferHandler:
+      url.startsWith('/v2/mcp')||url.startsWith('/v2/agent/')||url.startsWith('/v2/approve/')||url.startsWith('/v2/policy/')?(config.transferEnabled?null:jobHandler):url.startsWith('/v2/')?artifactHandler:null;
     if(!target){res.writeHead(404,{'content-type':'application/json'});res.end('{"error":"NOT_FOUND"}');return;}
     const chunks=[];let size=0;
     try{
@@ -96,5 +126,6 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     }
   });
   server.on('close',()=>{if(reaper)clearInterval(reaper);});
-  return {server,jobs,recovery,artifactsEnabled:!!artifactHandler,jobsEnabled:!!jobHandler};
+  return {server,jobs,recovery,transferIntents:intents,transferDirectory:config.transferEnabled?directory:null,
+    artifactsEnabled:!!artifactHandler,jobsEnabled:!!jobHandler,transferEnabled:!!transferHandler};
 }

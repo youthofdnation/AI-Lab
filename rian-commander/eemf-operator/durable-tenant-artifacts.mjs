@@ -4,7 +4,7 @@
  * and dedup; no local file path or agent command is accepted here.
  */
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
-import {TenantArtifactBroker, TenantDirectory, OwnerTransferApproval, ARTIFACT_CHUNK_BYTES, ARTIFACT_MAX_BYTES, ARTIFACT_TTL_SECONDS} from './tenant-artifact-core.mjs';
+import {TenantArtifactBroker, TenantDirectory, OwnerTransferApproval, ARTIFACT_CHUNK_BYTES, ARTIFACT_MAX_BYTES, ARTIFACT_TTL_SECONDS, validateArtifactLimit} from './tenant-artifact-core.mjs';
 import {StagingSqlite} from './staging-sqlite.mjs';
 const SHA=/^[a-f0-9]{64}$/, KEY=/^[A-Za-z0-9_-]{16,80}$/;
 const sha=b=>createHash('sha256').update(b).digest('hex');
@@ -15,11 +15,11 @@ function filename(x){
  return x.normalize('NFC');
 }
 export class DurableTenantArtifactBroker extends TenantArtifactBroker {
- #store;#directory;#approval;#clock;
- constructor({directory,approval,store,clock=()=>Date.now()}){
+ #store;#directory;#approval;#clock;#maxBytes;
+ constructor({directory,approval,store,clock=()=>Date.now(),maxBytes=ARTIFACT_MAX_BYTES}){
    super({directory,approval,clock});
    if(!(store instanceof StagingSqlite)||typeof clock!=='function')throw Error('INVALID_DURABLE_CONFIG');
-   this.#store=store;this.#directory=directory;this.#approval=approval;this.#clock=clock;
+   this.#store=store;this.#directory=directory;this.#approval=approval;this.#clock=clock;this.#maxBytes=validateArtifactLimit(maxBytes);
  }
  #now(){return Math.floor(this.#clock()/1000);}
  #load(actor,id){
@@ -41,7 +41,7 @@ export class DurableTenantArtifactBroker extends TenantArtifactBroker {
    this.#directory.assertDevice(actor.tenantId,targetDeviceId);
    if(sourceDeviceId===targetDeviceId)throw Error('DISTINCT_DEVICES_REQUIRED');
    const safeName=filename(name);
-   if(!Number.isSafeInteger(sizeBytes)||sizeBytes<1||sizeBytes>ARTIFACT_MAX_BYTES||!SHA.test(sha256||''))throw Error('INVALID_MANIFEST');
+   if(!Number.isSafeInteger(sizeBytes)||sizeBytes<1||sizeBytes>this.#maxBytes||!SHA.test(sha256||''))throw Error('INVALID_MANIFEST');
    if(typeof idempotencyKey!=='string'||!KEY.test(idempotencyKey))throw Error('INVALID_IDEMPOTENCY_KEY');
    const now=this.#now(),spec=JSON.stringify([sourceDeviceId,targetDeviceId,safeName,sizeBytes,sha256]);
    return this.#store.transaction(()=>{
@@ -53,7 +53,13 @@ export class DurableTenantArtifactBroker extends TenantArtifactBroker {
      const used=this.#store.db.prepare('SELECT 1 FROM approval_nonces WHERE nonce=?').get(grant.nonce);
      if(used)throw Error('APPROVAL_REPLAY');
      const active=this.#store.db.prepare("SELECT COALESCE(SUM(size),0) AS bytes, COUNT(*) AS n FROM transfers WHERE tenant=? AND expires>? AND state IN ('UPLOADING','READY')").get(actor.tenantId,now);
-     if(active.bytes+sizeBytes>32*1024*1024||active.n>=16)throw Error('TENANT_QUOTA_EXCEEDED');
+     if(active.bytes+sizeBytes>Math.max(32*1024*1024,this.#maxBytes)||active.n>=16)throw Error('TENANT_QUOTA_EXCEEDED');
+     // A dedicated large-file pilot has a conservative service-wide reservation
+     // cap, including expired transfers until their stored chunks are swept.
+     if(this.#maxBytes>ARTIFACT_MAX_BYTES){
+       const reserved=this.#store.db.prepare("SELECT COALESCE(SUM(size),0) AS bytes FROM transfers WHERE state IN ('UPLOADING','READY','FAILED_INTEGRITY')").get();
+       if(reserved.bytes+sizeBytes>this.#maxBytes)throw Error('TRANSFER_STORAGE_QUOTA_EXCEEDED');
+     }
      const id=randomUUID(),expires=now+ARTIFACT_TTL_SECONDS;
      this.#store.db.prepare('INSERT INTO approval_nonces(nonce,tenant,expires,kind) VALUES(?,?,?,?)').run(grant.nonce,actor.tenantId,grant.expiresAt,'artifact');
      this.#store.db.prepare('INSERT INTO transfers(id,tenant,owner,src,dst,filename,size,sha,chunks_total,state,created,expires) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
@@ -97,14 +103,16 @@ export class DurableTenantArtifactBroker extends TenantArtifactBroker {
    const result=this.#store.transaction(()=>{
      const fresh=this.#load(actor,transferId);
      if(fresh.state!=='UPLOADING')throw Error('TRANSFER_NOT_WRITABLE');
-     const rows=this.#store.db.prepare('SELECT idx,sha,cipher,iv,tag FROM transfer_chunks WHERE transfer_id=? ORDER BY idx').all(transferId);
-     if(rows.length!==fresh.chunks_total)throw Error('CHUNKS_MISSING');
-     const full=createHash('sha256');let bytes=0;
-     for(let i=0;i<rows.length;i++){
-       const row=rows[i];if(row.idx!==i)throw Error('CHUNKS_MISSING');
+     const count=this.#store.db.prepare('SELECT COUNT(*) AS n FROM transfer_chunks WHERE transfer_id=?').get(transferId).n;
+     if(count!==fresh.chunks_total)throw Error('CHUNKS_MISSING');
+     const full=createHash('sha256');let bytes=0,i=0;
+     // Iterate one encrypted chunk at a time; do not materialize the full file.
+     const rows=this.#store.db.prepare('SELECT idx,sha,cipher,iv,tag FROM transfer_chunks WHERE transfer_id=? ORDER BY idx').iterate(transferId);
+     for(const row of rows){
+       if(row.idx!==i)throw Error('CHUNKS_MISSING');
        const plain=this.#store.decrypt(row,fresh.tenant+'|'+fresh.id+'|'+i);
        if(!equal(sha(plain),row.sha))throw Error('STORAGE_INTEGRITY_FAILED');
-       bytes+=plain.length;full.update(plain);
+       bytes+=plain.length;full.update(plain);i++;
      }
      const valid=bytes===fresh.size&&equal(full.digest('hex'),fresh.sha);
      this.#store.db.prepare('UPDATE transfers SET state=? WHERE id=?').run(valid?'READY':'FAILED_INTEGRITY',fresh.id);
@@ -126,12 +134,12 @@ export class DurableTenantArtifactBroker extends TenantArtifactBroker {
    return {index,base64:plain.toString('base64'),sha256:row.sha};
  }
  acknowledge({actor,transferId,receivedSha256}){
-   const rec=this.#load(actor,transferId);
-   this.#directory.assertAgent(actor,rec.tenant,rec.dst);
-   if(rec.state==='DELIVERED'&&equal(receivedSha256,rec.sha))return this.#summary(rec);
-   if(rec.state!=='READY')throw Error('TRANSFER_NOT_READY');
-   if(!equal(receivedSha256,rec.sha))throw Error('DESTINATION_HASH_MISMATCH');
    return this.#store.transaction(()=>{
+     const rec=this.#load(actor,transferId);
+     this.#directory.assertAgent(actor,rec.tenant,rec.dst);
+     if(rec.state==='DELIVERED'&&equal(receivedSha256,rec.sha))return this.#summary(rec);
+     if(rec.state!=='READY')throw Error('TRANSFER_NOT_READY');
+     if(!equal(receivedSha256,rec.sha))throw Error('DESTINATION_HASH_MISMATCH');
      this.#store.db.prepare("UPDATE transfers SET state='DELIVERED' WHERE id=? AND state='READY'").run(rec.id);
      this.#store.db.prepare('DELETE FROM transfer_chunks WHERE transfer_id=?').run(rec.id);
      this.#store.audit(rec.tenant,actor.id,rec.id,'TRANSFER_DELIVERED',this.#now());
@@ -140,9 +148,9 @@ export class DurableTenantArtifactBroker extends TenantArtifactBroker {
  }
  cancel(actor,transferId){
    this.#directory.assertOwner(actor);
-   const rec=this.#load(actor,transferId);
-   if(rec.state==='DELIVERED')throw Error('DELIVERED_CANNOT_CANCEL');
    return this.#store.transaction(()=>{
+     const rec=this.#load(actor,transferId);
+     if(rec.state==='DELIVERED')throw Error('DELIVERED_CANNOT_CANCEL');
      this.#store.db.prepare("UPDATE transfers SET state='CANCELLED' WHERE id=?").run(rec.id);
      this.#store.db.prepare('DELETE FROM transfer_chunks WHERE transfer_id=?').run(rec.id);
      this.#store.audit(rec.tenant,actor.id,rec.id,'TRANSFER_CANCELLED',this.#now());

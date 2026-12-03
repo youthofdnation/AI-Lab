@@ -7,6 +7,9 @@ from uuid import uuid4
 import hashlib
 import base64
 import os
+import json
+from types import SimpleNamespace
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location('rian_artifact_agent', Path(__file__).with_name('tenant-artifact-agent.py'))
 agent = importlib.util.module_from_spec(SPEC)
@@ -87,6 +90,84 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(target_result['state'],'DELIVERED')
         self.assertEqual((self.target/'result.bin').read_bytes(),content)
 
+    def test_inspection_is_read_only_and_reports_exact_manifest(self):
+        content=b'synthetic approved file'
+        (self.source/'result.bin').write_bytes(content)
+        request_id=str(uuid4())
+        class InspectClient:
+            calls=[]
+            def request(self,method,path,payload=None):
+                self.calls.append((method,path,payload))
+                if path=='/v2/transfer-requests/next/source':
+                    return {'kind':'inspect','request_id':request_id,'source_path':'result.bin'}
+                return {'state':'AWAITING_APPROVAL'}
+        client=InspectClient()
+        with agent.single_agent_lock(self.root,'source'):
+            with self.assertRaisesRegex(agent.TransferError,'AGENT_ALREADY_RUNNING'):
+                with agent.single_agent_lock(self.root,'source'):
+                    pass
+            self.assertEqual(agent.run_once(client,'source',self.source)['state'],'AWAITING_APPROVAL')
+        self.assertEqual(client.calls[1][2],{'size_bytes':len(content),'sha256':agent.sha256(content),'name':'result.bin'})
+        self.assertFalse((self.source/'.rian-transfer-source.lock').exists())
+
+    def test_empty_source_root_is_never_current_directory(self):
+        with self.assertRaisesRegex(agent.TransferError,'APPROVED_ROOT_REQUIRED'):
+            agent.authorized_path('','result.bin',must_exist=True)
+
+    def test_changed_file_identity_is_rejected_before_manifest(self):
+        path=self.source/'result.bin'
+        path.write_bytes(b'approved')
+        original=os.fstat
+        def changed(fd):
+            value=original(fd)
+            return SimpleNamespace(st_dev=value.st_dev,st_ino=value.st_ino+1)
+        with patch.object(agent.os,'fstat',side_effect=changed):
+            with self.assertRaisesRegex(agent.TransferError,'SOURCE_FILE_INVALID'):
+                agent.inspect_source(self.source,'result.bin')
+
+    def test_protected_profile_pins_device_role_and_local_token_file(self):
+        token_file=self.root/'device.token'
+        token_file.write_text('A'*48)
+        config=self.root/'agent.json'
+        profile={'device_id':'DESKTOP-1QGT8D6','role':'source','relay_url':'https://transfer.example.test',
+                 'root':str(self.source),'state_dir':str(self.root),'token_file':str(token_file),'poll_seconds':10}
+        config.write_text(json.dumps(profile))
+        with patch.dict(os.environ,{'COMPUTERNAME':'DESKTOP-1QGT8D6'}), patch.object(agent.socket,'gethostname',return_value='DESKTOP-1QGT8D6'):
+            loaded,token=agent.load_agent_config(str(config))
+            self.assertEqual(loaded['root'],str(self.source))
+            self.assertEqual(token,'A'*48)
+            config.write_text(json.dumps({**profile,'role':'destination','root':str(self.target)}))
+            destination,_=agent.load_agent_config(str(config))
+            self.assertEqual(destination['role'],'destination')
+            self.assertEqual(destination['root'],str(self.target))
+            config.write_text(json.dumps({**profile,'device_id':'DESKTOP-OTHER'}))
+            with self.assertRaisesRegex(agent.TransferError,'AGENT_DEVICE_ROLE_MISMATCH'):
+                agent.load_agent_config(str(config))
+            config.write_text(json.dumps({**profile,'role':'shell'}))
+            with self.assertRaisesRegex(agent.TransferError,'AGENT_DEVICE_ROLE_MISMATCH'):
+                agent.load_agent_config(str(config))
+            (self.source/'outside.token').write_text('B'*48)
+            config.write_text(json.dumps({**profile,'token_file':str(self.source/'outside.token')}))
+            with self.assertRaisesRegex(agent.TransferError,'AGENT_TOKEN_FILE_INVALID'):
+                agent.load_agent_config(str(config))
+
+    def test_large_file_cap_is_explicit_and_copy_integrity_preserved(self):
+        content = b'L' * (agent.MAX_BYTES + 17)
+        (self.source/'result.bin').write_bytes(content)
+        t = FakeTransfer(content)
+        with self.assertRaisesRegex(agent.TransferError,'SOURCE_FILE_INVALID'):
+            agent.inspect_source(self.source,'result.bin')
+        with self.assertRaisesRegex(agent.TransferError,'INVALID_ARTIFACT_LIMIT'):
+            agent.inspect_source(self.source,'result.bin',agent.LARGE_MAX_BYTES+1)
+        manifest=agent.inspect_source(self.source,'result.bin',agent.LARGE_MAX_BYTES)
+        self.assertEqual(manifest['sha256'],agent.sha256(content))
+        self.assertEqual(agent.upload(t.client('source'),self.source,'result.bin',t.id,agent.LARGE_MAX_BYTES)['state'],'READY')
+        with self.assertRaisesRegex(agent.TransferError,'UNSUPPORTED_MANIFEST'):
+            agent.download(t.client('target'),self.target,t.id)
+        self.assertEqual(agent.download(t.client('target'),self.target,t.id,agent.LARGE_MAX_BYTES)['state'],'DELIVERED')
+        self.assertEqual((self.target/'result.bin').read_bytes(),content)
+        self.assertEqual((self.source/'result.bin').read_bytes(),content)
+
     def test_upload_interruption_then_idempotent_retry(self):
         content=os.urandom(agent.CHUNK_BYTES+17)
         (self.source/'result.bin').write_bytes(content)
@@ -133,6 +214,12 @@ class AgentTests(unittest.TestCase):
             self.skipTest('Symlinks unavailable on this host')
         with self.assertRaisesRegex(agent.TransferError,'SYMLINK_NOT_ALLOWED'):
             agent.authorized_path(self.source,'alias',must_exist=True)
+
+    def test_rejects_sensitive_paths_even_with_a_compromised_relay(self):
+        for name in ('.env', 'key.pem', 'id_rsa'):
+            (self.source/name).write_text('synthetic secret')
+            with self.assertRaises(agent.TransferError):
+                agent.inspect_source(self.source,name)
 
     def test_failed_destination_checksum_must_not_ack(self):
         content=b'a'*100

@@ -11,6 +11,12 @@ const B64URL = /^[A-Za-z0-9_-]+$/;
 const GRANT_AUDIENCE = 'rian-tenant-artifact-v1';
 export const ARTIFACT_CHUNK_BYTES = 64 * 1024;
 export const ARTIFACT_MAX_BYTES = 8 * 1024 * 1024;
+// Higher limits are opt-in for the isolated durable transfer service only.
+export const ARTIFACT_LARGE_MAX_BYTES = 64 * 1024 * 1024;
+export function validateArtifactLimit(bytes){
+  if(![ARTIFACT_MAX_BYTES,ARTIFACT_LARGE_MAX_BYTES].includes(bytes))throw Error('INVALID_ARTIFACT_LIMIT');
+  return bytes;
+}
 export const ARTIFACT_TTL_SECONDS = 3600;
 
 function denied() { throw new Error('ACCESS_DENIED'); }
@@ -86,13 +92,13 @@ export class TenantDirectory {
 
 /** Only a privileged owner-approval handler may hold this signing secret or call issue(). */
 export class OwnerTransferApproval {
-  #secret;
-  constructor(secret) { if (typeof secret !== 'string' || Buffer.byteLength(secret) < 48) throw new Error('INVALID_GRANT_SECRET'); this.#secret = secret; }
+  #secret;#maxBytes;
+  constructor(secret,{maxBytes=ARTIFACT_MAX_BYTES}={}) { if (typeof secret !== 'string' || Buffer.byteLength(secret) < 48) throw new Error('INVALID_GRANT_SECRET'); this.#secret = secret;this.#maxBytes=validateArtifactLimit(maxBytes); }
   issue(scope) {
     if (!scope || Object.keys(scope).sort().join(',') !== 'expiresAt,nonce,ownerId,sha256,sizeBytes,sourceDeviceId,targetDeviceId,tenantId') throw new Error('INVALID_GRANT');
     if (!isSha(scope.sha256) || !Number.isInteger(scope.expiresAt) || !/^[a-f0-9]{32}$/.test(scope.nonce)) throw new Error('INVALID_GRANT');
     for (const k of ['tenantId', 'ownerId', 'sourceDeviceId', 'targetDeviceId']) requireId(scope[k]);
-    if (!Number.isSafeInteger(scope.sizeBytes) || scope.sizeBytes < 1 || scope.sizeBytes > ARTIFACT_MAX_BYTES) throw new Error('INVALID_GRANT');
+    if (!Number.isSafeInteger(scope.sizeBytes) || scope.sizeBytes < 1 || scope.sizeBytes > this.#maxBytes) throw new Error('INVALID_GRANT');
     const encoded = Buffer.from(JSON.stringify({aud:GRANT_AUDIENCE,...scope})).toString('base64url');
     const signature = createHmac('sha256', this.#secret).update(encoded).digest('hex');
     return encoded + '.' + signature;
@@ -107,7 +113,7 @@ export class OwnerTransferApproval {
     try { claim = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')); } catch { denied(); }
     if (!claim || typeof claim !== 'object' || Array.isArray(claim) || claim.aud !== GRANT_AUDIENCE) denied();
     if (!Number.isInteger(claim.expiresAt) || claim.expiresAt <= nowSeconds || claim.expiresAt > nowSeconds + 300 || !/^[a-f0-9]{32}$/.test(claim.nonce || '')) denied();
-    if (!isSha(claim.sha256) || !Number.isSafeInteger(claim.sizeBytes)) denied();
+    if (!isSha(claim.sha256) || !Number.isSafeInteger(claim.sizeBytes)||claim.sizeBytes<1||claim.sizeBytes>this.#maxBytes) denied();
     for (const k of ['tenantId', 'ownerId', 'sourceDeviceId', 'targetDeviceId']) requireId(claim[k]);
     if (Object.keys(claim).sort().join(',') !== 'aud,expiresAt,nonce,ownerId,sha256,sizeBytes,sourceDeviceId,targetDeviceId,tenantId') denied();
     return claim;

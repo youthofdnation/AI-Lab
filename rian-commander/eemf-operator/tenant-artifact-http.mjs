@@ -28,7 +28,7 @@ async function jsonBody(request, expected) {
   return parsed;
 }
 /** No query-provided tenant identifier, device impersonation, or global admin fallback. */
-export function createStagingArtifactHandler({directory, broker}) {
+export function createStagingArtifactHandler({directory, broker, intentOnly=false}) {
   if (!(directory instanceof TenantDirectory) || !(broker instanceof TenantArtifactBroker)) throw new Error('INVALID_HANDLER');
   return async request => {
     try {
@@ -38,6 +38,7 @@ export function createStagingArtifactHandler({directory, broker}) {
       const method = request.method.toUpperCase(), path=url.pathname;
       if (method === 'GET' && path === '/v2/tenant/devices') return respond({devices:directory.listOwnDevices(actor)});
       if (method === 'POST' && path === '/v2/transfers') {
+        if(intentOnly)return respond({error:'OWNER_CENTER_APPROVAL_REQUIRED'},403);
         const body=await jsonBody(request,['sourceDeviceId','targetDeviceId','name','sizeBytes','sha256','approvalProof','idempotencyKey']);
         return respond(broker.begin({actor,...body}),201);
       }
@@ -50,7 +51,7 @@ export function createStagingArtifactHandler({directory, broker}) {
         const body=await jsonBody(request,['receivedSha256']);
         return respond(broker.acknowledge({actor,transferId,...body}));
       }
-      if (route==='cancel' && method==='POST') return respond(broker.cancel(actor,transferId));
+      if (route==='cancel' && method==='POST') return intentOnly?respond({error:'USE_TRANSFER_REQUEST_CANCEL'},403):respond(broker.cancel(actor,transferId));
       if (indexText !== undefined) {
         const index=Number(indexText);
         if (method==='PUT') {

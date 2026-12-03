@@ -1,0 +1,69 @@
+/** Exact registered-device transfer tools and agent task API. Owner approval is browser-only. */
+import {TenantDirectory} from './tenant-artifact-core.mjs';
+import {TransferIntents} from './transfer-intents.mjs';
+import {publicError} from './long-job-http.mjs';
+
+const HEADERS={'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'};
+const json=(value,status=200)=>new Response(JSON.stringify(value),{status,headers:HEADERS});
+const exact=(v,fields,required=fields)=>{
+  if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).some(k=>!fields.includes(k))||required.some(k=>!Object.hasOwn(v,k)))throw Error('INVALID_ARGUMENTS');
+};
+async function body(request){
+  if(request.headers.get('content-type')?.split(';')[0].trim().toLowerCase()!=='application/json')throw Error('INVALID_BODY');
+  const raw=await request.text();if(raw.length>4096)throw Error('BODY_TOO_LARGE');
+  try{const value=JSON.parse(raw);exact(value,Object.keys(value));return value;}catch{throw Error('INVALID_BODY');}
+}
+const TOOLS=[
+  {name:'rian_v2_transfer_routes',description:'List only permitted enrolled-device transfer routes and role-specific online status. Read only.',inputSchema:{type:'object',properties:{},additionalProperties:false}},
+  {name:'rian_v2_request_transfer_batch',description:'Prepare 2–10 exact file copies on one permitted route. No upload before owner approves the inspected manifest(s). No wildcard or directory recursion.',inputSchema:{type:'object',properties:{source_device:{type:'string'},target_device:{type:'string'},source_paths:{type:'array',items:{type:'string'},minItems:2,maxItems:10},request_key:{type:'string'}},required:['source_device','target_device','source_paths','request_key'],additionalProperties:false}},
+  {name:'rian_v2_request_transfer',description:'Prepare one exact file copy between two explicitly enrolled devices on an approved directed route in the same tenant. Returns a request ID; source inspection then separate owner passkey approval at the fixed permission center are required. Default maximum 8 MiB; a separately configured large-file pilot supports 64 MiB. The actual limit is returned as max_file_bytes. No shell or unrestricted file access.',inputSchema:{type:'object',properties:{source_device:{type:'string'},target_device:{type:'string'},source_path:{type:'string'},request_key:{type:'string'}},required:['source_device','target_device','source_path','request_key'],additionalProperties:false}},
+  {name:'rian_v2_transfer_status',description:'Check exact transfer progress for this owner and OAuth connection. No approval can be given through this tool.',inputSchema:{type:'object',properties:{request_id:{type:'string'}},required:['request_id'],additionalProperties:false}},
+  {name:'rian_v2_cancel_transfer',description:'Cancel one pending or active exact-file transfer; a delivered file remains in the approved destination inbox.',inputSchema:{type:'object',properties:{request_id:{type:'string'}},required:['request_id'],additionalProperties:false}}
+];
+export function createTransferHandler({directory,intents,publicOrigin}){
+  if(!(directory instanceof TenantDirectory)||!(intents instanceof TransferIntents)||!/^https:\/\/[^/?#]+$/.test(publicOrigin)&&!/^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/.test(publicOrigin))throw Error('INVALID_TRANSFER_HANDLER');
+  const center=publicOrigin+'/v2/permissions';
+  return async request=>{
+    try{
+      const url=new URL(request.url),path=url.pathname,method=request.method.toUpperCase();
+      if(url.search||url.hash)return json({error:'NOT_FOUND'},404);
+      const actor=directory.authenticate(request.headers.get('authorization'));
+      if(path==='/v2/mcp'&&method==='POST'){
+        if(actor.kind!=='owner')throw Error('ACCESS_DENIED');
+        const x=await body(request),id=x.id??null;
+        if(x.method==='notifications/initialized')return new Response(null,{status:202});
+        let result;
+        if(x.method==='initialize')result={protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'rian-transfer-stage',version:'1.0.0'}};
+        else if(x.method==='tools/list')result={tools:TOOLS};
+        else if(x.method==='ping')result={};
+        else if(x.method==='tools/call'){
+          try{
+            const name=x.params?.name,args=x.params?.arguments??{},ref=request.headers.get('x-rian-client-ref');
+            exact(args,name==='rian_v2_transfer_routes'?[]:name==='rian_v2_request_transfer_batch'?['source_device','target_device','source_paths','request_key']:name==='rian_v2_request_transfer'?['source_device','target_device','source_path','request_key']:['request_id']);
+            let out;
+            if(name==='rian_v2_transfer_routes')out=intents.routes(actor,ref);
+            else if(name==='rian_v2_request_transfer_batch')out=intents.requestBatch({actor,sourceDeviceId:args.source_device,targetDeviceId:args.target_device,sourcePaths:args.source_paths,requestKey:args.request_key,clientRef:ref});
+            else if(name==='rian_v2_request_transfer')out=intents.request({actor,sourceDeviceId:args.source_device,targetDeviceId:args.target_device,sourcePath:args.source_path,requestKey:args.request_key,clientRef:ref});
+            else if(name==='rian_v2_transfer_status')out=intents.status({actor,id:args.request_id,clientRef:ref});
+            else if(name==='rian_v2_cancel_transfer')out=intents.cancel(actor,args.request_id,ref);
+            else throw Error('UNKNOWN_TOOL');
+            result={content:[{type:'text',text:JSON.stringify({...out,management_url:center})}]};
+          }catch(e){result={isError:true,content:[{type:'text',text:publicError(e)}]};}
+        }else return json({jsonrpc:'2.0',id,error:{code:-32601,message:'Unknown method'}});
+        return json({jsonrpc:'2.0',id,result});
+      }
+      if(actor.kind!=='agent')throw Error('ACCESS_DENIED');
+      const poll=/^\/v2\/transfer-requests\/next(?:\/(source|destination))?$/.exec(path);
+      if(poll&&method==='GET')return json(intents.next(actor,poll[1]||null));
+      const m=/^\/v2\/transfer-requests\/([0-9a-f-]{36})\/(manifest|fail)$/.exec(path);
+      if(!m||method!=='POST')return json({error:'NOT_FOUND'},404);
+      const x=await body(request);
+      if(m[2]==='manifest'){
+        exact(x,['size_bytes','sha256','name']);
+        return json(intents.manifest({actor,id:m[1],sizeBytes:x.size_bytes,sha256:x.sha256,name:x.name}));
+      }
+      exact(x,['code']);
+      return json(intents.fail({actor,id:m[1],code:x.code}));
+    }catch(e){const code=publicError(e);return json({error:code},code==='NOT_FOUND'?404:400);}
+  };
+}

@@ -11,6 +11,7 @@
  * varied searches, recent/pending metadata and one selected body read.
  */
 import test from 'node:test';
+import './transfer-process-e2e.test.mjs';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {createServer} from 'node:net';
