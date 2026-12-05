@@ -21,7 +21,7 @@ $ErrorActionPreference='Stop'
 $taskName='RIAN Commander V2 Agent'
 $base=Join-Path $env:LOCALAPPDATA 'RIAN-Commander-V2'
 $agentDir=Join-Path $base 'agent'
-$files=@('rian-v2-agent.py','rian_mail_index.py','tenant-artifact-agent.py','storage_inventory.py','direct-transfer.py','direct_profile.py','registry_agent.py','direct_credentials.py')
+$files=@('rian-v2-agent.py','rian_mail_index.py','tenant-artifact-agent.py','storage_inventory.py','ai_inventory.py','direct-transfer.py','direct_profile.py','registry_agent.py','direct_credentials.py')
 $who="$env:USERDOMAIN\$env:USERNAME"
 
 function Get-RianStatus {
@@ -52,8 +52,8 @@ foreach($key in 'relay_url','device_id','state_dir','allowed_kinds'){ if(-not $c
 if($cfg.relay_url -notmatch '^https://'){ throw 'relay_url must be https://' }
 if($cfg.device_id -ine $env:COMPUTERNAME){ throw "agent.json device_id does not match this PC ($env:COMPUTERNAME)" }
 if($cfg.allow_test_loopback){ throw 'allow_test_loopback is for automated tests only' }
-if ($cfg.direct_transfer -or 'storage.inventory' -in $cfg.allowed_kinds) {
-  $supported=@('storage.inventory','diag.wait','mail.sync','mail.search','mail.read','mail.status','mail.recent','mail.review_pending')
+if ($cfg.direct_transfer -or 'storage.inventory' -in $cfg.allowed_kinds -or 'ai.inventory' -in $cfg.allowed_kinds) {
+  $supported=@('ai.inventory','storage.inventory','diag.wait','mail.sync','mail.search','mail.read','mail.status','mail.recent','mail.review_pending')
   if (@($cfg.allowed_kinds | Where-Object {$_ -notin $supported}).Count) { throw 'Existing agent capabilities require a compatible build' }
   $installedConfig=Join-Path $base 'agent.json'
   if (Test-Path -LiteralPath $installedConfig -PathType Leaf) {

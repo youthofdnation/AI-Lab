@@ -117,8 +117,16 @@ const DIAG_KINDS={
 
 export class LongJobKinds {
   #kinds;
-  constructor({allowStorageInventory=false,allowDiagnostics=false,allowMailReviewTools=false}={}){
-    this.#kinds=new Map(Object.entries({...MAIL_KINDS,...(allowStorageInventory ? {
+  constructor({allowStorageInventory=false,allowAiInventory=false,allowDiagnostics=false,allowMailReviewTools=false}={}){
+    this.#kinds=new Map(Object.entries({...MAIL_KINDS,...(allowAiInventory ? {
+      'ai.inventory': {label:'등록 AI 장비 읽기 조회',lockGroup:'ai-inventory',maxRuntimeSeconds:30,
+        leaseSeconds:45,grantable:true,validate(p){exactKeys(p,['profile_sha256']);
+          if(typeof p.profile_sha256!=='string'||! /^[a-f0-9]{64}$/.test(p.profile_sha256))throw Error('INVALID_PROFILE_PIN');
+          return {profile_sha256:p.profile_sha256};},
+        describe:p=>['GPU·VRAM·온도·RAM·Commit·등록 저장소 여유 공간만 조회',
+          '등록된 CUDA 환경·워커 상태 파일·모델 존재/크기만 읽기, 모델 내용 해시는 재검증하지 않음',
+          '프로필 SHA256 '+p.profile_sha256+'에 한정. 셸·임의 명령·모델 실행·설치·파일 변경·프로세스 종료 권한 없음']}
+    }:{}),...(allowStorageInventory ? {
       'storage.inventory': {label:'저장장치 메타데이터 조회',lockGroup:'storage-inventory',maxRuntimeSeconds:180,
         leaseSeconds:60,grantable:true,validate(params){exactKeys(params,[]);return {};},
         describe:()=>['물리 디스크, 파티션, 마운트된 볼륨의 식별자·파일시스템·용량·암호화 상태 조회']}

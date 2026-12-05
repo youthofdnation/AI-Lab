@@ -82,6 +82,17 @@ export class StagingSqlite {
         'CREATE INDEX IF NOT EXISTS idx_direct_transfer_agent ON direct_transfer_intents(tenant,src,state,created)'
       ];
       this.#db.exec(ddl.join(';')+';');
+      const grantColumns=this.#db.prepare('PRAGMA table_info(long_job_grants)').all().map(c=>c.name);
+      if(!grantColumns.includes('client_ref')){
+        this.#db.exec('ALTER TABLE long_job_grants ADD COLUMN client_ref TEXT;');
+      }
+      {
+        // The OAuth origin of older inventory grants cannot be reconstructed.
+        // Do not assign an owner-wide grant to whichever client queries first.
+        this.#db.exec("UPDATE long_jobs SET state='CANCELLED' WHERE state='QUEUED' AND grant_id IN (SELECT id FROM long_job_grants WHERE kind IN ('storage.inventory','ai.inventory') AND client_ref IS NULL);");
+        this.#db.exec("UPDATE long_jobs SET state='CANCEL_REQUESTED' WHERE state='RUNNING' AND grant_id IN (SELECT id FROM long_job_grants WHERE kind IN ('storage.inventory','ai.inventory') AND client_ref IS NULL);");
+        this.#db.exec("UPDATE long_job_grants SET state='REVOKED',runs_left=0 WHERE kind IN ('storage.inventory','ai.inventory') AND client_ref IS NULL AND state='ACTIVE';");
+      }
       const modelColumns=this.#db.prepare('PRAGMA table_info(model_requests)').all().map(c=>c.name);
       if(!modelColumns.includes('policy_sha'))this.#db.exec('ALTER TABLE model_requests ADD COLUMN policy_sha TEXT');
       const directColumns=this.#db.prepare('PRAGMA table_info(direct_transfer_intents)').all().map(c=>c.name);
