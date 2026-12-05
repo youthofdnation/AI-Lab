@@ -82,7 +82,7 @@ class ControlClient:
         return result.get("state") == "DELIVERED"
 
 
-def run_source_once(control, source_roots, tls_context, *, tailscale_binary=None, peers=None, bytes_per_second=0, releases=None):
+def run_source_once(control, source_roots, tls_context, *, tailscale_binary=None, peers=None, bytes_per_second=0, releases=None, peer_active=None):
     """Process one exact V2 direct task under separately configured local roots."""
     task = control.request("GET", "/v2/direct-requests/next")
     if task.get("kind") == "idle":
@@ -148,7 +148,7 @@ def run_source_once(control, source_roots, tls_context, *, tailscale_binary=None
 
     return send_file(address=task["target_endpoint"], tls_context=tls_context, grant=task["grant"],
                      source_root=source_roots[root_id], relative_path=relative, progress=progress,
-                     tailscale_binary=tailscale_binary, peer_certificate=peer, renew=renew, bytes_per_second=bytes_per_second)
+                     tailscale_binary=tailscale_binary, peer_certificate=peer, renew=renew, bytes_per_second=bytes_per_second, peer_active=peer_active)
 
 
 def tailnet_preflight(address, *, tailscale_binary=None):
@@ -341,7 +341,7 @@ def verify_grant(secret, token, target_device, root_id, peer_cert_sha, revoked):
 class DirectReceiver(ThreadingHTTPServer):
     def __init__(self, address, *, tls_context, secret, target_device, root_id, destination_root,
                  mount_anchor, grant_active=None, mount_verified=None, on_delivered=None,
-                 allow_loopback=False):
+                 allow_loopback=False,peer_active=None):
         ip = ipaddress.ip_address(address[0])
         if ip not in TAILNET and not (allow_loopback and ip.is_loopback):
             raise DirectError("TAILNET_BIND_REQUIRED")
@@ -366,6 +366,7 @@ class DirectReceiver(ThreadingHTTPServer):
         self.grant_active = grant_active
         self.mount_verified = mount_verified
         self.on_delivered = on_delivered
+        self.peer_active = peer_active
         self.revoked = set()
         self.lock = threading.RLock()
         super().__init__(address, _Handler)
@@ -478,6 +479,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _still_authorized(self, grant, token):
         self.server.check_mount()
+        if self.server.peer_active and not self.server.peer_active(self.connection.getpeercert(binary_form=True)):
+            raise DirectError("PEER_CERTIFICATE_REVOKED")
         if time.time() >= grant["expires"] or grant["id"] in self.server.revoked:
             raise DirectError("GRANT_DENIED")
         if self.server.grant_active:
@@ -600,7 +603,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def send_file(*, address, tls_context, grant, source_root, relative_path, timeout=60,
-              stop_after_chunks=None, progress=None, tailscale_binary=None, peer_certificate=None, renew=None, bytes_per_second=0):
+              stop_after_chunks=None, progress=None, tailscale_binary=None, peer_certificate=None, renew=None, bytes_per_second=0, peer_active=None):
     """Stream one scoped source through an already authorized mTLS/Tailnet route."""
     url = urlsplit(address)
     if url.scheme != "https" or not url.hostname or url.path or url.query or url.fragment or url.username:
@@ -645,6 +648,8 @@ def send_file(*, address, tls_context, grant, source_root, relative_path, timeou
             conn.connect()
             if peer_certificate and hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()!=peer_certificate:
                 raise DirectError("PEER_CERTIFICATE_MISMATCH")
+        if peer_active and not peer_active(conn.sock.getpeercert(binary_form=True)):
+            raise DirectError("PEER_CERTIFICATE_REVOKED")
         headers = {"X-RIAN-Grant": grant, "Content-Length": str(len(data) if data else 0)}
         if digest:
             headers["X-Chunk-SHA256"] = digest

@@ -52,6 +52,7 @@ class DirectTransferTest(unittest.TestCase):
               .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(days=1))
               .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True).sign(ca_key, hashes.SHA256()))
         (base / "ca.pem").write_bytes(ca.public_bytes(serialization.Encoding.PEM))
+        self.ca, self.ca_key = ca, ca_key
         certs = {}
         for name, is_server in (("server", True), ("client", False)):
             key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -106,6 +107,36 @@ class DirectTransferTest(unittest.TestCase):
         with self.assertRaises(direct.DirectError):
             direct.send_file(**args)
         self.assertEqual(direct.file_sha(self.dest / relative), claims["sha256"])
+
+    def test_device_enrollment_and_hot_revocation(self):
+        import direct_profile
+        from cryptography.hazmat.primitives.asymmetric import ec
+        spec = importlib.util.spec_from_file_location("rian_cert", Path(__file__).with_name("direct-cert.py"))
+        cert_tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cert_tool)
+        name, ip = cert_tool.identity("source-device","100.64.0.1")
+        key = ec.generate_private_key(ec.SECP256R1())
+        csr = (x509.CertificateSigningRequestBuilder().subject_name(name)
+               .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ip)]),False).sign(key,hashes.SHA256()))
+        enrollment = {"device":"source-device","address":str(ip),"roles":["source"],
+                      "approved_csr_sha256":hashlib.sha256(csr.public_bytes(serialization.Encoding.DER)).hexdigest()}
+        pem = csr.public_bytes(serialization.Encoding.PEM)
+        with self.assertRaisesRegex(ValueError,"ENROLLMENT_MISMATCH"):
+            cert_tool.issue(self.ca,self.ca_key,pem,dict(enrollment,device="other-device"))
+        leaf = cert_tool.issue(self.ca,self.ca_key,pem,enrollment)
+        now = datetime.now(timezone.utc)
+        crl = (x509.CertificateRevocationListBuilder().issuer_name(self.ca.subject)
+               .last_update(now-timedelta(minutes=1)).next_update(now+timedelta(days=1))
+               .add_extension(x509.CRLNumber(1),False).sign(self.ca_key,hashes.SHA256()))
+        path = Path(self.tmp.name)/"valid.crl"
+        path.write_bytes(crl.public_bytes(serialization.Encoding.PEM))
+        active = direct_profile.revocation_check({"ca":str(path.with_name("ca.pem")),"crl":str(path)})
+        der = leaf.public_bytes(serialization.Encoding.DER)
+        self.assertTrue(active(der))
+        path.write_bytes(cert_tool.revoke(self.ca,self.ca_key,crl,leaf).public_bytes(serialization.Encoding.PEM))
+        self.assertFalse(active(der))
+        path.write_bytes(crl.public_bytes(serialization.Encoding.PEM))
+        self.assertFalse(active(der))
 
     def test_release_preserves_empty_directory_and_zero_file(self):
         folder = self.source / "project"

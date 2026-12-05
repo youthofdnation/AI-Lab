@@ -43,6 +43,10 @@ def mac_plist(*args):
 def macos(query=mac_plist):
     listing = query("list", "-plist")["AllDisksAndPartitions"]
     containers = query("apfs", "list", "-plist").get("Containers", [])
+    apfs_volumes = {c["ContainerReference"]:c.get("Volumes", []) for c in containers}
+    # Some diskutil releases enumerate synthesized volumes only in apfs list.
+    listed = {d["DeviceIdentifier"] for d in listing}
+    listing = list(listing) + [{"DeviceIdentifier":c} for c in apfs_volumes if c not in listed]
     parents = {p["DeviceIdentifier"]:disk["DeviceIdentifier"] for disk in listing for p in disk.get("Partitions", [])}
     by_container = {c["ContainerReference"]:[parents.get(s["DeviceIdentifier"]) for s in c.get("PhysicalStores", [])] for c in containers}
     result = {"disks":[], "volumes":[]}
@@ -62,7 +66,7 @@ def macos(query=mac_plist):
         stores = by_container.get(name,[name])
         flags = [physical.get(x) for x in stores]
         ext = True if flags and all(x is True for x in flags) else False if False in flags else None
-        items = disk.get("Partitions",[]) + disk.get("APFSVolumes",[])
+        items = disk.get("Partitions",[]) + disk.get("APFSVolumes",[]) + apfs_volumes.get(name,[])
         if not items and name in physical:
             items = [disk]
         for p in items:
@@ -71,13 +75,21 @@ def macos(query=mac_plist):
                 continue
             seen.add(identifier)
             v = query("info","-plist",identifier)
-            mount = v.get("MountPoint")
+            mount = v.get("MountPoint") or p.get("MountPoint")
             total, free, used = v.get("VolumeTotalSpace"), v.get("VolumeFreeSpace"), None
-            if total is not None and free is not None:
+            if mount and (total is None or free is None) and hasattr(os,"statvfs"):
+                try:
+                    fs = os.statvfs(mount)
+                    total = fs.f_blocks * fs.f_frsize
+                    free = fs.f_bavail * fs.f_frsize
+                    used = (fs.f_blocks-fs.f_bfree) * fs.f_frsize
+                except OSError:
+                    pass
+            if used is None and total is not None and free is not None:
                 used = total-free
             enc = v.get("FileVault",v.get("Encrypted"))
             result["volumes"].append(dict(disk=stores,partition=identifier,partition_type=v.get("Content"),
-                partition_bytes=v.get("TotalSize"),mounts=[mount] if mount else [],id=v.get("VolumeUUID"),
+                partition_bytes=v.get("TotalSize"),mounts=[mount] if mount else [],id=v.get("VolumeUUID") or v.get("APFSVolumeUUID") or p.get("APFSVolumeUUID"),
                 fs=v.get("FilesystemType"),bytes=total,used=used,free=free,external=ext,
                 encryption=("ON" if enc else "OFF") if type(enc) is bool else "UNKNOWN"))
     return result
@@ -102,8 +114,9 @@ def volume_verifier(anchor, volume_id):
     # identity on every operation without spawning PowerShell per chunk.
     if not external_mount(anchor, volume_id, inventory()):
         raise ValueError("EXTERNAL_MOUNT_NOT_VERIFIED")
+    initial_dev = os.stat(anchor).st_dev
     def verify(current):
-        if Path(current) != Path(anchor) or not os.path.ismount(current):
+        if os.stat(current).st_dev != initial_dev or Path(current) != Path(anchor) or not os.path.ismount(current):
             return False
         if os.name == "nt":
             import ctypes
@@ -111,7 +124,11 @@ def volume_verifier(anchor, volume_id):
             ok = ctypes.windll.kernel32.GetVolumeNameForVolumeMountPointW(str(current).rstrip("\\")+"\\",buf,len(buf))
             return bool(ok) and buf.value.casefold()==volume_id.casefold()
         info = mac_plist("info","-plist",str(current))
-        return info.get("VolumeUUID")==volume_id and info.get("MountPoint")==str(current) and info.get("Internal") is False
+        if (info.get("VolumeUUID") or info.get("APFSVolumeUUID")) != volume_id or info.get("MountPoint") != str(current):
+            return False
+        if type(info.get("Internal")) is bool:
+            return not info["Internal"]
+        return external_mount(anchor,volume_id,inventory())
     return verify
 
 if __name__ == "__main__":
