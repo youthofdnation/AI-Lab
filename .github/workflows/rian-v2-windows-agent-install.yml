@@ -32,5 +32,8 @@ jobs:
           RIAN_TEST_SCHEDULED_TASK: '1'
         run: |
           python -m py_compile install-v2-agent-windows.py
-          python install-v2-agent-windows.test.py -v
+          python install-v2-agent-windows.test.py -v 2>&1 | tee installer-test.log
+          # The two real-Windows checks must have run here, not been skipped.
+          grep -q "test_the_folder_is_limited_to_the_current_user .*\.\.\. ok" installer-test.log
+          grep -q "test_register_inspect_remove .*\.\.\. ok" installer-test.log
           python install-v2-agent-windows.py status
