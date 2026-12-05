@@ -60,13 +60,15 @@ function render(state){
     '<button data-action="logout">로그아웃</button></section>'+
     (state.transfers?.length?'<section><h2>등록 PC 간 파일 전송</h2><p>원본 경로와 해시 확인 뒤에만 패스키로 승인합니다. 기존 중계 전송의 파일 최대 10개만 일괄 선택할 수 있습니다.</p><button data-action="approve-transfer-batch">선택한 중계 파일 일괄 승인</button>'+
       state.transfers.map(t=>'<article><h3>'+esc(t.source_device)+' → '+esc(t.target_device)+(t.transport==='DIRECT'?' · 직접 mTLS':'')+'</h3><p>원본: <code>'+esc(t.source_path)+'</code>'+
-        (t.transport==='DIRECT'?' · 송신 폴더 범위: '+esc(t.source_root_id)+' · 수신 폴더 범위: '+esc(t.target_root_id)+
+        (t.project?'<details><summary>'+esc(t.project)+'/'+esc(t.version)+'/'+(t.model_name?' · '+esc(t.model_name):'')+' · '+esc(t.completed_entries)+' / '+esc(t.entry_count)+'개 항목</summary>'+
+          (t.entries||[]).map(e=>'<p>'+esc(e.type)+' <code>'+esc(e.path)+'</code> · '+esc(e.size)+' B · '+esc(e.sha256)+'</p>').join('')+'</details>':'')+
+        (t.transport==='DIRECT'?' · 같은 파일 이어받기 승인 24시간 · 속도 '+esc(t.bytes_per_second||0)+' B/s · 예상 잔여 '+esc(t.eta_seconds??'—')+'초 · 송신 폴더 범위: '+esc(t.source_root_id)+' · 수신 폴더 범위: '+esc(t.target_root_id)+
           ' · 수신 주소: '+esc(t.target_endpoint)+' · 송신 인증서 SHA-256: <code>'+esc(t.source_cert_sha256)+'</code>':'')+
         ' · 크기: '+esc(t.size_bytes??'확인 중')+' bytes · SHA-256: <code>'+esc(t.sha256??'확인 중')+
         '</code></p><p>상태: '+esc(t.state)+' · 송신 에이전트: '+(t.source_agent_online?'온라인':'오프라인')+
         ' · 수신 에이전트: '+(t.target_agent_online?'온라인':'오프라인')+' · 만료: '+esc(when(t.expires_at))+
         (t.error?' · 오류: '+esc(t.error):'')+'</p>'+
-        (t.state==='AWAITING_APPROVAL'?(t.transport==='DIRECT'?'':'<label><input type="checkbox" name="transfer_selected" value="'+esc(t.request_id)+'"> 이 파일을 일괄 승인 목록에 포함</label>')+'<button data-action="approve-transfer" data-id="'+esc(t.request_id)+'">이 파일만 패스키로 승인</button>':'')+
+        (t.state==='AWAITING_APPROVAL'?(t.transport==='DIRECT'?'':'<label><input type="checkbox" name="transfer_selected" value="'+esc(t.request_id)+'"> 이 파일을 일괄 승인 목록에 포함</label>')+'<button data-action="approve-transfer" data-id="'+esc(t.request_id)+'">'+(t.project?'표시된 프로젝트 목록을 패스키로 승인':'이 파일만 패스키로 승인')+'</button>':'')+
         (['INSPECTING','AWAITING_APPROVAL','TRANSFERRING'].includes(t.state)?'<button data-action="cancel-transfer" data-id="'+esc(t.request_id)+'">전송 취소</button>':'')+
         '</article>').join('')+'</section>':'')+
     '<section><h2>승인 대기 <small>자동 갱신</small></h2>'+
@@ -77,7 +79,7 @@ function render(state){
       '<p>대기 중인 읽기 전용 정책이 없습니다. ChatGPT의 기존 MCP에서 최초 정책 요청을 준비하면 이곳에 자동 표시됩니다.</p>')+
     (state.pending_jobs.length?'<h3>작업별 승인 대기</h3>'+state.pending_jobs.map(j=>'<article><p>'+esc(j.device)+' · '+esc(j.label)+
       ' · '+esc(j.state)+'</p><ul>'+j.lines.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul><p><code>'+esc(JSON.stringify(j.params))+
-      '</code></p><button data-action="approve-job" data-id="'+esc(j.job_id)+'">패스키로 이번 작업만 승인</button></article>').join(''):'')+
+      '</code></p><button data-action="approve-job" data-id="'+esc(j.job_id)+'">패스키로 이번 작업만 승인</button>'+(j.kind==='storage.inventory'?'<button data-action="repeat-inventory" data-id="'+esc(j.job_id)+'">동일 장치 저장장치 조회를 24시간 동안 추가 12회 승인</button>':'')+'</article>').join(''):'')+
     '</section><section><h2>활성 권한</h2>'+(state.grants.length?state.grants.map(g=>{
       const p=state.requests.find(x=>x.request_id===g.grant_id);
       return '<article><h3>'+esc(g.device)+' · '+esc(g.account||accountFor(g.grant_id))+'</h3><p>'+esc(g.kind)+' · '+esc(g.state)+
@@ -128,10 +130,10 @@ async function approvePolicy(form){
   notify('정책 등록 완료 · '+result.state+' · grant_id '+result.grant_id+' · 만료 '+when(result.expires_at));
   await refresh(true);
 }
-async function approveJob(id){
+async function approveJob(id,repeat=false){
   if(!available())return;
-  notify('이 작업 하나에 대한 패스키 인증을 시작합니다.');
-  const options=await post('approve/options',{job_id:id});
+  notify(repeat?'동일 장치의 저장장치 조회를 24시간 동안 추가 12회 승인합니다.':'이 작업 하나에 대한 패스키 인증을 시작합니다.');
+  const options=await post('approve/options',{job_id:id,...(repeat?{scope:{repeat_inventory:true}}:{})});
   const response=await webauthn.startAuthentication({optionsJSON:options.optionsJSON});
   const result=await post('approve/verify',{challenge_id:options.challenge_id,response,kind:'approve_job'});
   notify('작업 승인 완료 · '+result.state+' · 작업 ID '+result.jobId);
@@ -176,6 +178,7 @@ center?.addEventListener('click',async event=>{
   button.disabled=true;
   try{
     if(button.dataset.action==='register')await enroll();
+    else if(button.dataset.action==='repeat-inventory')await approveJob(button.dataset.id,true);
     else if(button.dataset.action==='approve-job')await approveJob(button.dataset.id);
     else if(button.dataset.action==='approve-transfer')await approveTransfer(button.dataset.id);
     else if(button.dataset.action==='approve-transfer-batch')await approveTransferBatch();

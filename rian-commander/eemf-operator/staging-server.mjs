@@ -31,7 +31,7 @@ export function stagingConfigFromEnv(env){
   if(env.RIAN_STAGE_TRANSFER_LARGE_FILES!==undefined&&!['0','1'].includes(env.RIAN_STAGE_TRANSFER_LARGE_FILES))throw Error('INVALID_TRANSFER_SIZE_CONFIG');
   if(env.RIAN_STAGE_TRANSFER_LARGE_FILES==='1'&&!transferEnabled)throw Error('LARGE_FILES_REQUIRE_TRANSFER_MODE');
   if(transferEnabled&&(!artifactsEnabled||!jobsEnabled))throw Error('TRANSFER_REQUIRES_OWNER_CENTER_AND_ARTIFACTS');
-  const cfg={artifactsEnabled,jobsEnabled,transferEnabled,directEnabled,transferMaxBytes:env.RIAN_STAGE_TRANSFER_LARGE_FILES==='1'?ARTIFACT_LARGE_MAX_BYTES:ARTIFACT_MAX_BYTES,allowDiagnostics:env.RIAN_STAGE_ALLOW_DIAGNOSTICS==='1',allowMailReviewTools:env.RIAN_STAGE_MAIL_REVIEW_TOOLS==='1'};
+  const cfg={allowStorageInventory:env.RIAN_STAGE_STORAGE_INVENTORY==="1",artifactsEnabled,jobsEnabled,transferEnabled,directEnabled,transferMaxBytes:env.RIAN_STAGE_TRANSFER_LARGE_FILES==='1'?ARTIFACT_LARGE_MAX_BYTES:ARTIFACT_MAX_BYTES,allowDiagnostics:env.RIAN_STAGE_ALLOW_DIAGNOSTICS==='1',allowMailReviewTools:env.RIAN_STAGE_MAIL_REVIEW_TOOLS==='1'};
   if(artifactsEnabled||jobsEnabled){
     cfg.principals=parseJson(env.RIAN_STAGE_PRINCIPALS_JSON,'TENANT_CONFIGURATION');
     cfg.devices=parseJson(env.RIAN_STAGE_DEVICES_JSON,'TENANT_CONFIGURATION');
@@ -111,7 +111,7 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
   if(config.jobsEnabled){
     // Optional per-device allowlist: RIAN_STAGE_DEVICES_JSON [{id,tenantId,allowedKinds:["diag.wait"]}]
     const deviceKinds=new Map((config.devices||[]).filter(d=>d&&d.allowedKinds!==undefined).map(d=>[d.id,d.allowedKinds]));
-    jobs=new LongJobQueue({directory,store,kinds:new LongJobKinds({allowDiagnostics:config.allowDiagnostics===true,allowMailReviewTools:config.allowMailReviewTools===true}),clock,deviceKinds});
+    jobs=new LongJobQueue({directory,store,kinds:new LongJobKinds({allowStorageInventory:config.allowStorageInventory===true,allowDiagnostics:config.allowDiagnostics===true,allowMailReviewTools:config.allowMailReviewTools===true}),clock,deviceKinds});
     recovery=jobs.recoverAfterRestart();
     jobHandler=createLongJobHandler({directory,queue:jobs,approvers:config.approvers,publicOrigin:config.publicOrigin,formSecret:config.formSecret,clock});
     ownerCenter=createOwnerCenter({store,queue:jobs,directory,approvers:config.approvers,publicOrigin:config.publicOrigin,
@@ -135,7 +135,7 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     if(!target){res.writeHead(404,{'content-type':'application/json'});res.end('{"error":"NOT_FOUND"}');return;}
     const chunks=[];let size=0;
     try{
-      for await(const chunk of req){size+=chunk.byteLength;if(size>LIMIT){res.writeHead(413);res.end();return;}chunks.push(chunk);}
+      for await(const chunk of req){size+=chunk.byteLength;if(size>(/^(?:\/v2\/direct-requests\/[a-f0-9-]{36}\/project-manifest)$/.test(url)&&direct?192*1024:LIMIT)){res.writeHead(413);res.end();return;}chunks.push(chunk);}
       const body=Buffer.concat(chunks),headers=new Headers();
       for(const [name,value] of Object.entries(req.headers))if(typeof value==='string')headers.set(name,value);
       const request=new Request('http://staging.internal'+url,{method:req.method,headers,...(body.length?{body}:{})});

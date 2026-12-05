@@ -68,9 +68,16 @@ export class StagingSqlite {
         'CREATE TABLE IF NOT EXISTS transfer_batches (tenant TEXT NOT NULL, owner TEXT NOT NULL, request_key TEXT NOT NULL, spec_sha TEXT NOT NULL, request_ids TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(tenant,owner,request_key))',
         // Direct mode stores only encrypted scope metadata and progress, never file bytes.
         'CREATE TABLE IF NOT EXISTS direct_transfer_intents (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, owner TEXT NOT NULL, client_ref TEXT NOT NULL, src TEXT NOT NULL, dst TEXT NOT NULL, source_root TEXT NOT NULL, target_root TEXT NOT NULL, source_cert_sha256 TEXT NOT NULL, target_endpoint TEXT NOT NULL, path_cipher BLOB NOT NULL, path_iv BLOB NOT NULL, path_tag BLOB NOT NULL, name TEXT NOT NULL, size INTEGER, sha256 TEXT, state TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, request_key TEXT NOT NULL, progress INTEGER NOT NULL DEFAULT 0, error TEXT, UNIQUE(tenant,owner,request_key))',
+        'CREATE TABLE IF NOT EXISTS direct_projects (id TEXT PRIMARY KEY REFERENCES direct_transfer_intents(id) ON DELETE CASCADE, project TEXT NOT NULL, version TEXT NOT NULL, model_name TEXT)',
+        'CREATE TABLE IF NOT EXISTS direct_members (id TEXT PRIMARY KEY REFERENCES direct_transfer_intents(id) ON DELETE CASCADE, project_id TEXT NOT NULL REFERENCES direct_projects(id) ON DELETE CASCADE, entry_type TEXT NOT NULL, reuse_id TEXT)',
+        'CREATE INDEX IF NOT EXISTS idx_direct_members_project ON direct_members(project_id)',
         'CREATE INDEX IF NOT EXISTS idx_direct_transfer_agent ON direct_transfer_intents(tenant,src,state,created)'
       ];
       this.#db.exec(ddl.join(';')+';');
+      const directColumns=this.#db.prepare('PRAGMA table_info(direct_transfer_intents)').all().map(c=>c.name);
+      for(const col of ['approved_until','updated_at','bytes_per_second']){
+        if(!directColumns.includes(col))this.#db.exec('ALTER TABLE direct_transfer_intents ADD COLUMN '+col+' INTEGER NOT NULL DEFAULT 0');
+      }
       const policyRequestColumns=this.#db.prepare('PRAGMA table_info(read_policy_requests)').all().map(c=>c.name);
       if(!policyRequestColumns.includes('replace_policy_id'))this.#db.exec('ALTER TABLE read_policy_requests ADD COLUMN replace_policy_id TEXT;');
       // PR #13 has not been deployed, but keep local/staging databases made by

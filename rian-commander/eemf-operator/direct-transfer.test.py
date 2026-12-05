@@ -71,6 +71,7 @@ class DirectTransferTest(unittest.TestCase):
         self.server = direct.DirectReceiver(("127.0.0.1", 0), tls_context=server_tls, secret=self.secret,
                                             target_device="eem", root_id="external-1", destination_root=self.dest,
                                             mount_anchor=anchor, allow_loopback=True)
+        self.server_tls = server_tls
         thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(self.server.server_close)
@@ -105,6 +106,44 @@ class DirectTransferTest(unittest.TestCase):
         with self.assertRaises(direct.DirectError):
             direct.send_file(**args)
         self.assertEqual(direct.file_sha(self.dest / relative), claims["sha256"])
+
+    def test_release_preserves_empty_directory_and_zero_file(self):
+        folder = self.source / "project"
+        folder.mkdir()
+        (folder / "empty").mkdir()
+        (folder / "zero.bin").touch()
+        (folder / "unreleased.bin").write_bytes(b"private")
+        approved = {"project/zero.bin":hashlib.sha256(b"").hexdigest()}
+        entries = direct.inspect_release(self.source, "project", approved, ["project/empty"])
+        self.assertEqual([e["path"] for e in entries], ["project", "project/empty", "project/zero.bin"])
+        for entry in entries:
+            claims = {"id":str(uuid4()), "source_device":"mac","target_device":"eem","root_id":"external-1",
+                      "relative_path":entry["path"],"entry_type":entry["type"],"size":entry["size"],
+                      "sha256":entry["sha256"],"expires":int(time.time())+600,"source_cert_sha256":self.client_sha}
+            direct.send_file(address=self.url,tls_context=self.client_tls,grant=direct.issue_grant(self.secret,claims),
+                             source_root=self.source,relative_path=entry["path"])
+        self.assertTrue((self.dest / "project/empty").is_dir())
+        self.assertEqual((self.dest / "project/zero.bin").read_bytes(),b"")
+        self.assertFalse((self.dest / "project/unreleased.bin").exists())
+        (folder / "zero.bin").write_bytes(b"new")
+        with self.assertRaisesRegex(direct.DirectError,"RELEASE_HASH_MISMATCH"):
+            direct.inspect_release(self.source,"project",approved,[])
+
+    def test_corruption_and_full_disk_do_not_publish(self):
+        path=self.source / "damaged.bin"
+        path.write_bytes(os.urandom(direct.CHUNK+1))
+        token,g=self.grant(path.name)
+        args=dict(address=self.url,tls_context=self.client_tls,grant=token,source_root=self.source,relative_path=path.name)
+        with patch.object(direct.shutil,"disk_usage",return_value=SimpleNamespace(free=1)):
+            with self.assertRaisesRegex(direct.DirectError,"INSUFFICIENT_SPACE"):
+                direct.send_file(**args)
+        direct.send_file(**args,stop_after_chunks=1)
+        partial=self.dest / ".rian-direct-incomplete" / (g["id"]+".part")
+        with partial.open("r+b") as f:
+            b=f.read(1); f.seek(0); f.write(bytes([b[0]^1]))
+        self.assertFalse((self.dest/path.name).exists())
+        self.assertEqual(direct.send_file(**args)["state"],"DELIVERED")
+        self.assertEqual(direct.file_sha(self.dest / path.name),g["sha256"])
 
     def test_existing_different_file_is_preserved(self):
         (self.source / "conflict.bin").write_bytes(b"approved-source")

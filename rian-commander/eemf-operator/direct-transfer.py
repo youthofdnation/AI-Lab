@@ -14,6 +14,7 @@ import http.client
 import ipaddress
 import json
 import os
+import re
 from pathlib import Path, PurePosixPath
 import shutil
 import ssl
@@ -28,11 +29,11 @@ import urllib.request
 from uuid import UUID, uuid4
 
 CHUNK = 4 * 1024 * 1024
-MAX_FILE = 64 * 1024**3
+MAX_FILE = 512 * 1024**3
 TAILNET = ipaddress.ip_network("100.64.0.0/10")
 
 
-class DirectError(Exception):
+class DirectError(RuntimeError):
     pass
 
 
@@ -81,7 +82,7 @@ class ControlClient:
         return result.get("state") == "DELIVERED"
 
 
-def run_source_once(control, source_roots, tls_context, *, tailscale_binary=None):
+def run_source_once(control, source_roots, tls_context, *, tailscale_binary=None, peers=None, bytes_per_second=0, releases=None):
     """Process one exact V2 direct task under separately configured local roots."""
     task = control.request("GET", "/v2/direct-requests/next")
     if task.get("kind") == "idle":
@@ -90,29 +91,64 @@ def run_source_once(control, source_roots, tls_context, *, tailscale_binary=None
     if not isinstance(source_roots, dict) or root_id not in source_roots:
         raise DirectError("SOURCE_ROOT_NOT_APPROVED")
     relative = task.get("source_path")
-    path = scoped_path(source_roots[root_id], relative, source=True)
     request_id = str(UUID(task["request_id"]))
+    if task.get("kind") == "direct_inspect_project":
+        release = (releases or {}).get(root_id, {}).get(task["project"], {}).get(task["version"])
+        if not isinstance(release, dict) or release.get("directory") != relative:
+            raise DirectError("RELEASE_NOT_APPROVED")
+        entries = inspect_release(source_roots[root_id], relative, release["files"], release.get("directories", []))
+        if len(json.dumps({"entries": entries}, separators=(",", ":"))) > 192*1024:
+            raise DirectError("RELEASE_SIZE_LIMIT")
+        return control.request("POST", "/v2/direct-requests/" + request_id + "/project-manifest", {"entries": entries})
+    path = scoped_path(source_roots[root_id], relative)
+
     if task.get("kind") == "direct_inspect":
         size = path.stat(follow_symlinks=False).st_size
-        if not 1 <= size <= MAX_FILE:
+        if not path.is_file() or not 1 <= size <= MAX_FILE:
             raise DirectError("SOURCE_FILE_INVALID")
         return control.request("POST", "/v2/direct-requests/" + request_id + "/manifest",
                                {"size_bytes": size, "sha256": file_sha(path)})
     if task.get("kind") != "direct_send":
         raise DirectError("UNEXPECTED_DIRECT_TASK")
+    if "release" in task:
+        tag = task["release"]
+        release = (releases or {}).get(root_id, {}).get(tag["project"], {}).get(tag["version"])
+        if not isinstance(release, dict):
+            raise DirectError("RELEASE_NOT_APPROVED")
+        claims = json.loads(_unb64(task["grant"].split(".", 1)[0]))
+        approved = safe_relative(release["directory"])
+        rel = safe_relative(relative)
+        if rel != approved and approved not in rel.parents:
+            raise DirectError("RELEASE_PATH_MISMATCH")
+        if claims.get("entry_type") == "file":
+            if release.get("files", {}).get(relative) != claims["sha256"]:
+                raise DirectError("RELEASE_HASH_MISMATCH")
+        elif rel != approved and relative not in release.get("directories", []) and not any(
+                rel in safe_relative(p).parents for p in [*release.get("files", {}), *release.get("directories", [])]):
+            raise DirectError("RELEASE_PATH_MISMATCH")
+    peer = None
+    if peers is not None:
+        peer = peers.get(task["target_endpoint"])
+        if not isinstance(peer,str) or len(peer)!=64:
+            raise DirectError("PEER_NOT_ENROLLED")
+    def renew(claims):
+        return control.request("POST", "/v2/direct-requests/"+request_id+"/renew",
+                               {"sha256":claims["sha256"]})["grant"]
     last_report = 0.0
 
     def progress(index, count, _seconds):
         nonlocal last_report
         now = time.monotonic()
         total = min((index + 1) * CHUNK, path.stat().st_size)
+        if total < task.get("progress_bytes", 0):
+            return
         if total == path.stat().st_size or total % (64 * 1024**2) == 0 or now - last_report >= 5:
             control.request("POST", "/v2/direct-requests/" + request_id + "/progress", {"bytes": total})
             last_report = now
 
     return send_file(address=task["target_endpoint"], tls_context=tls_context, grant=task["grant"],
                      source_root=source_roots[root_id], relative_path=relative, progress=progress,
-                     tailscale_binary=tailscale_binary)
+                     tailscale_binary=tailscale_binary, peer_certificate=peer, renew=renew, bytes_per_second=bytes_per_second)
 
 
 def tailnet_preflight(address, *, tailscale_binary=None):
@@ -133,6 +169,13 @@ def tailnet_preflight(address, *, tailscale_binary=None):
     lines = [line for line in result.stdout.splitlines() if "pong from " in line]
     if result.returncode != 0 or not lines or "via DERP" in lines[-1] or "direct connection not established" in result.stdout:
         raise DirectError("DIRECT_CONNECTIVITY_UNVERIFIED")
+    endpoint = re.search(r"\bvia (?:\[([0-9a-fA-F:]+)\]|([0-9.]+)):(\d+)(?:\s|$)",lines[-1])
+    if not endpoint or not 0 < int(endpoint.group(3)) < 65536:
+        raise DirectError("DIRECT_CONNECTIVITY_UNVERIFIED")
+    try:
+        ipaddress.ip_address(endpoint.group(1) or endpoint.group(2))
+    except ValueError:
+        raise DirectError("DIRECT_CONNECTIVITY_UNVERIFIED") from None
     return "DIRECT"
 
 
@@ -156,7 +199,7 @@ def safe_relative(value):
         base = part.split(".", 1)[0].upper()
         if base in {"CON", "PRN", "AUX", "NUL"} or (len(base) == 4 and base[:3] in ("COM", "LPT") and base[3] in "123456789"):
             raise DirectError("INVALID_RELATIVE_PATH")
-        if part.casefold() in {".ssh", ".aws", ".azure", ".kube", ".docker", ".git", "appdata", "credentials", "secrets"}:
+        if part.casefold() in {".rian-direct-incomplete", ".ssh", ".aws", ".azure", ".kube", ".docker", ".git", "appdata", "credentials", "secrets"}:
             raise DirectError("SENSITIVE_PATH_DENIED")
         if part.lower().endswith((".pem", ".pfx", ".p12", ".key", ".kdbx", ".ost", ".pst", ".eml", ".msg")) or part.lower().startswith(".env"):
             raise DirectError("SENSITIVE_PATH_DENIED")
@@ -165,7 +208,7 @@ def safe_relative(value):
 
 def scoped_path(root, relative, *, source=False):
     root = Path(root)
-    if not root.is_absolute() or not root.is_dir() or root.is_symlink():
+    if not root.is_absolute() or not root.is_dir() or root.is_symlink() or getattr(root, "is_junction", lambda: False)():
         raise DirectError("APPROVED_ROOT_NOT_DIRECTORY")
     root = root.resolve(strict=True)
     parts = safe_relative(relative).parts
@@ -216,6 +259,42 @@ def inspect_tree(source_root, relative_directory, *, max_files=10000):
     return manifest
 
 
+def inspect_release(root, folder, files, directories):
+    """Inventory only the paths and content hashes released by the data owner locally."""
+    approved = safe_relative(folder)
+    if not isinstance(files, dict) or not isinstance(directories, list) or len(files) + len(directories) > 256:
+        raise DirectError("RELEASE_SIZE_LIMIT")
+    dirs = {approved}
+    result = []
+    for name in [*directories, *files]:
+        rel = safe_relative(name)
+        if rel != approved and approved not in rel.parents:
+            raise DirectError("RELEASE_PATH_MISMATCH")
+        path = scoped_path(root, name)
+        if name in files:
+            if not path.is_file() or not stat.S_ISREG(path.stat().st_mode):
+                raise DirectError("SOURCE_FILE_INVALID")
+            size = path.stat().st_size
+            if size > MAX_FILE:
+                raise DirectError("RELEASE_SIZE_LIMIT")
+            digest = file_sha(path)
+            if digest != files[name]:
+                raise DirectError("RELEASE_HASH_MISMATCH")
+            result.append(dict(path=name, type="file", size=size, sha256=digest))
+        else:
+            dirs.add(rel)
+        dirs.update(p for p in rel.parents if p == approved or approved in p.parents)
+        if len(dirs) + len(result) > 256:
+            raise DirectError("RELEASE_SIZE_LIMIT")
+    if sum(e["size"] for e in result) > MAX_FILE:
+        raise DirectError("RELEASE_SIZE_LIMIT")
+    for p in dirs:
+        if not scoped_path(root, p.as_posix()).is_dir():
+            raise DirectError("SOURCE_DIRECTORY_INVALID")
+        result.append(dict(path=p.as_posix(), type="directory", size=0, sha256=hashlib.sha256(b"").hexdigest()))
+    return sorted(result, key=lambda e:e["path"])
+
+
 def issue_grant(secret, claims):
     """Control-plane helper; production callers must authorize before signing."""
     raw = json.dumps(claims, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -229,14 +308,25 @@ def verify_grant(secret, token, target_device, root_id, peer_cert_sha, revoked):
         if not hmac.compare_digest(mac, hmac.digest(secret, raw, "sha256")):
             raise ValueError
         g = json.loads(raw)
-        if set(g) != {"id", "source_device", "target_device", "root_id", "relative_path", "size", "sha256", "expires", "source_cert_sha256"}:
+        if set(g) - {"entry_type", "destination_path", "reuse_id"} != {"id", "source_device", "target_device", "root_id", "relative_path", "size", "sha256", "expires", "source_cert_sha256"}:
+            raise ValueError
+        entry = g.get("entry_type")
+        if "entry_type" in g and entry not in ("file", "directory"):
+            raise ValueError
+        if (entry == "directory" or g["size"] == 0) and (not entry or g["size"] != 0 or g["sha256"] != hashlib.sha256(b"").hexdigest()):
+            raise ValueError
+        if "destination_path" in g:
+            safe_relative(g["destination_path"])
+            if entry is None:
+                raise ValueError
+        if "reuse_id" in g and (entry != "file" or str(UUID(g["reuse_id"])) != g["reuse_id"]):
             raise ValueError
         UUID(g["id"])
         safe_relative(g["relative_path"])
         if g["target_device"] != target_device or g["root_id"] != root_id or g["source_cert_sha256"] != peer_cert_sha:
             raise ValueError
         if (not isinstance(g["source_device"], str) or not g["source_device"] or
-                type(g["size"]) is not int or not 1 <= g["size"] <= MAX_FILE or
+                type(g["size"]) is not int or not 0 <= g["size"] <= MAX_FILE or
                 type(g["expires"]) is not int or not time.time() < g["expires"] <= time.time() + 900):
             raise ValueError
         if not isinstance(g["sha256"], str) or len(g["sha256"]) != 64 or any(c not in "0123456789abcdef" for c in g["sha256"]):
@@ -324,17 +414,17 @@ class _Handler(BaseHTTPRequestHandler):
             raise DirectError("CONTROL_PLANE_UNAVAILABLE") from None
 
     def _paths(self, grant):
-        final = scoped_path(self.server.root, grant["relative_path"])
+        final = scoped_path(self.server.root, grant.get("destination_path", grant["relative_path"]))
         partdir = self.server.root / ".rian-direct-incomplete"
-        if partdir.is_symlink():
+        if partdir.is_symlink() or getattr(partdir,"is_junction",lambda:False)():
             raise DirectError("SYMLINK_NOT_ALLOWED")
         partdir.mkdir(mode=0o700, exist_ok=True)
         part, meta = partdir / (grant["id"] + ".part"), partdir / (grant["id"] + ".json")
-        if part.is_symlink() or meta.is_symlink():
+        if any(p.is_symlink() or getattr(p,"is_junction",lambda:False)() for p in (part, meta, meta.with_suffix(".hashes"))):
             raise DirectError("SYMLINK_NOT_ALLOWED")
         return final, part, meta
 
-    def _journal(self, grant, part, meta):
+    def _journal(self, grant, part, meta, *, verify_prefix=False):
         if not meta.exists():
             if part.exists():
                 # No chunk was committed to the journal yet. Discard only
@@ -348,10 +438,28 @@ class _Handler(BaseHTTPRequestHandler):
         if type(data.get("next")) is not int or not 0 <= data["next"] <= (grant["size"] + CHUNK - 1) // CHUNK:
             raise DirectError("RESUME_STATE_INVALID")
         expected = min(data["next"] * CHUNK, grant["size"])
-        if not part.is_file() or part.stat().st_size < expected:
+        if verify_prefix and data["next"]:
+            valid = 0
+            ledger = meta.with_suffix(".hashes")
+            if part.is_file() and ledger.is_file():
+                with part.open("rb") as payload, ledger.open("rb") as hashes:
+                    while valid < data["next"]:
+                        length = min(CHUNK, grant["size"] - valid * CHUNK)
+                        block = payload.read(length)
+                        if len(block) != length or hashlib.sha256(block).digest() != hashes.read(32):
+                            break
+                        valid += 1
+            if valid != data["next"]:
+                expected = min(valid * CHUNK, grant["size"])
+                if part.is_file():
+                    with part.open("r+b") as payload:
+                        payload.truncate(expected)
+                data["next"] = valid
+                self._save(meta, data)
+        if (expected and not part.is_file()) or (part.is_file() and part.stat().st_size < expected):
             raise DirectError("RESUME_STATE_INVALID")
         # A crash may leave an unjournaled tail; only journaled bytes are trusted.
-        if part.stat().st_size > expected:
+        if part.is_file() and part.stat().st_size > expected:
             with open(part, "r+b") as stream:
                 stream.truncate(expected)
         return data
@@ -363,6 +471,23 @@ class _Handler(BaseHTTPRequestHandler):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temp, meta)
+
+    def _receipt(self, grant, meta):
+        if grant.get("entry_type") == "file" and "destination_path" in grant:
+            self._save(meta.with_suffix(".receipt"), {"path":grant["destination_path"],"sha256":grant["sha256"]})
+
+    def _still_authorized(self, grant, token):
+        self.server.check_mount()
+        if time.time() >= grant["expires"] or grant["id"] in self.server.revoked:
+            raise DirectError("GRANT_DENIED")
+        if self.server.grant_active:
+            digest = hashlib.sha256(token.encode("ascii")).hexdigest()
+            try:
+                active = self.server.grant_active(grant["id"], digest)
+            except Exception:
+                raise DirectError("CONTROL_PLANE_UNAVAILABLE") from None
+            if active is not True:
+                raise DirectError("GRANT_REVOKED")
 
     def _serve(self):
         try:
@@ -379,26 +504,41 @@ class _Handler(BaseHTTPRequestHandler):
             token = self.headers.get("X-RIAN-Grant", "")
             g = verify_grant(self.server.secret, token, self.server.target_device, self.server.root_id,
                              hashlib.sha256(peer).hexdigest(), self.server.revoked)
-            if self.server.grant_active is not None:
-                try:
-                    if self.server.grant_active(g["id"], hashlib.sha256(token.encode("ascii")).hexdigest()) is not True:
-                        raise DirectError("GRANT_REVOKED")
-                except DirectError:
-                    raise
-                except Exception:
-                    raise DirectError("CONTROL_PLANE_UNAVAILABLE") from None
             if transfer_id != g["id"]:
                 raise DirectError("GRANT_DENIED")
-            self.server.check_mount()
-            final, part, meta = self._paths(g)
             with self.server.lock:
+                self._still_authorized(g, token)
+                final, part, meta = self._paths(g)
+                if g.get("entry_type") == "directory":
+                    if self.command != "GET" or operation != "status" or index != "0":
+                        raise DirectError("INVALID_DIRECTORY_OPERATION")
+                    final.mkdir(parents=True, exist_ok=True)
+                    if not scoped_path(self.server.root,g.get("destination_path",g["relative_path"])).is_dir():
+                        raise DirectError("DESTINATION_EXISTS")
+                    self._confirm_delivery(g)
+                    return self._reply(200, {"state": "ALREADY_PRESENT", "next": 0})
+                if operation == "status" and self.command == "GET" and not final.exists() and "reuse_id" in g:
+                    receipt = meta.with_name(g["reuse_id"]+".receipt")
+                    if receipt.is_file() and not receipt.is_symlink():
+                        prior = json.loads(receipt.read_text("utf-8"))
+                        if prior.get("sha256") == g["sha256"]:
+                            candidate = scoped_path(self.server.root,prior["path"])
+                            if candidate.is_file() and candidate.stat().st_size == g["size"] and file_sha(candidate) == g["sha256"]:
+                                self._still_authorized(g, token)
+                                final.parent.mkdir(parents=True, exist_ok=True)
+                                try:
+                                    os.link(candidate,final,follow_symlinks=False)
+                                except FileExistsError:
+                                    pass
                 if final.exists():
                     if final.is_file() and final.stat().st_size == g["size"] and file_sha(final) == g["sha256"]:
+                        self._still_authorized(g, token)
+                        self._receipt(g, meta)
                         self._confirm_delivery(g)
                         return self._reply(200, {"state": "ALREADY_PRESENT", "next": (g["size"] + CHUNK - 1) // CHUNK})
                     raise DirectError("DESTINATION_EXISTS")
                 if self.command == "GET" and operation == "status" and index == "0":
-                    j = self._journal(g, part, meta)
+                    j = self._journal(g, part, meta, verify_prefix=True)
                     remaining = g["size"] - min(j["next"] * CHUNK, g["size"])
                     if shutil.disk_usage(self.server.root).free < remaining + CHUNK:
                         raise DirectError("INSUFFICIENT_SPACE")
@@ -413,20 +553,31 @@ class _Handler(BaseHTTPRequestHandler):
                     block = self.rfile.read(length)
                     if len(block) != length or hashlib.sha256(block).hexdigest() != self.headers.get("X-Chunk-SHA256"):
                         raise DirectError("CHUNK_HASH_MISMATCH")
+                    self._still_authorized(g, token)
                     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
                     with os.fdopen(os.open(part, flags, 0o600), "ab") as stream:
                         stream.write(block)
                         stream.flush()
                         os.fsync(stream.fileno())
+                    ledger = meta.with_suffix(".hashes")
+                    with os.fdopen(os.open(ledger, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600), "r+b") as hashes:
+                        hashes.seek(n * 32)
+                        hashes.write(hashlib.sha256(block).digest())
+                        hashes.flush()
+                        os.fsync(hashes.fileno())
                     j["next"] += 1
                     self._save(meta, j)
                     return self._reply(200, {"state": "STORED", "next": j["next"]})
                 if self.command == "POST" and operation == "commit" and index == "0":
                     j = self._journal(g, part, meta)
+                    if g["size"] == 0 and not part.exists():
+                        with part.open("xb"):
+                            pass
                     if j["next"] != (g["size"] + CHUNK - 1) // CHUNK or file_sha(part) != g["sha256"]:
                         raise DirectError("FULL_FILE_HASH_MISMATCH")
+                    self._still_authorized(g, token)
                     final.parent.mkdir(parents=True, exist_ok=True)
-                    scoped_path(self.server.root, g["relative_path"])
+                    scoped_path(self.server.root, g.get("destination_path",g["relative_path"]))
                     # A hard link is an atomic exclusive commit on the same volume.
                     # It avoids copying tens of GB and never replaces an existing file.
                     try:
@@ -434,7 +585,9 @@ class _Handler(BaseHTTPRequestHandler):
                     except FileExistsError:
                         raise DirectError("DESTINATION_EXISTS") from None
                     part.unlink()
-                    meta.unlink()
+                    meta.unlink(missing_ok=True)
+                    meta.with_suffix(".hashes").unlink(missing_ok=True)
+                    self._receipt(g, meta)
                     self._confirm_delivery(g)
                     return self._reply(200, {"state": "DELIVERED", "sha256": g["sha256"]})
             raise DirectError("INVALID_ROUTE")
@@ -447,7 +600,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def send_file(*, address, tls_context, grant, source_root, relative_path, timeout=60,
-              stop_after_chunks=None, progress=None, tailscale_binary=None):
+              stop_after_chunks=None, progress=None, tailscale_binary=None, peer_certificate=None, renew=None, bytes_per_second=0):
     """Stream one scoped source through an already authorized mTLS/Tailnet route."""
     url = urlsplit(address)
     if url.scheme != "https" or not url.hostname or url.path or url.query or url.fragment or url.username:
@@ -455,19 +608,43 @@ def send_file(*, address, tls_context, grant, source_root, relative_path, timeou
     ip = ipaddress.ip_address(url.hostname)
     if ip not in TAILNET and not ip.is_loopback:
         raise DirectError("TAILNET_PEER_REQUIRED")
+    if tls_context.verify_mode != ssl.CERT_REQUIRED or not tls_context.check_hostname:
+        raise DirectError("VERIFIED_SERVER_TLS_REQUIRED")
+    if type(bytes_per_second) is not int or bytes_per_second < 0:
+        raise DirectError("INVALID_RATE_LIMIT")
     if not ip.is_loopback:
-        tailnet_preflight(address, tailscale_binary=tailscale_binary)
+        if not peer_certificate:
+            raise DirectError("PEER_CERTIFICATE_PIN_REQUIRED")
     raw = json.loads(_unb64(grant.split(".", 1)[0]))
     if raw["relative_path"] != relative_path:
         raise DirectError("SOURCE_SCOPE_MISMATCH")
-    path = scoped_path(source_root, relative_path, source=True)
+    directory = raw.get("entry_type") == "directory"
+    path = scoped_path(source_root, relative_path, source=not directory)
+    if directory and not path.is_dir():
+        raise DirectError("SOURCE_DIRECTORY_INVALID")
     before = path.stat(follow_symlinks=False)
-    if not stat.S_ISREG(before.st_mode) or before.st_size != raw["size"] or file_sha(path) != raw["sha256"]:
+    if not directory and (not stat.S_ISREG(before.st_mode) or before.st_size != raw["size"] or file_sha(path) != raw["sha256"]):
         raise DirectError("SOURCE_HASH_MISMATCH")
     conn = http.client.HTTPSConnection(url.hostname, url.port, context=tls_context, timeout=timeout)
     base = "/direct/v1/" + raw["id"]
 
+    last_route_probe = 0.0
+
     def call(method, route, data=None, digest=None):
+        nonlocal grant, raw, last_route_probe
+        if not ip.is_loopback and (conn.sock is None or time.monotonic() - last_route_probe >= 5):
+            tailnet_preflight(address, tailscale_binary=tailscale_binary)
+            last_route_probe = time.monotonic()
+        if renew and time.time() + 60 >= raw["expires"]:
+            refreshed = renew(raw)
+            new = json.loads(_unb64(refreshed.split(".",1)[0]))
+            if {k:v for k,v in new.items() if k!="expires"} != {k:v for k,v in raw.items() if k!="expires"}:
+                raise DirectError("RENEWAL_SCOPE_MISMATCH")
+            grant, raw = refreshed,new
+        if conn.sock is None:
+            conn.connect()
+            if peer_certificate and hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()!=peer_certificate:
+                raise DirectError("PEER_CERTIFICATE_MISMATCH")
         headers = {"X-RIAN-Grant": grant, "Content-Length": str(len(data) if data else 0)}
         if digest:
             headers["X-Chunk-SHA256"] = digest
@@ -495,6 +672,8 @@ def send_file(*, address, tls_context, grant, source_root, relative_path, timeou
                 block = src.read(min(CHUNK, raw["size"] - index * CHUNK))
                 if not block:
                     raise DirectError("SOURCE_CHANGED")
+                if bytes_per_second:
+                    time.sleep(len(block)/bytes_per_second)
                 started = time.monotonic()
                 status = call("PUT", "/chunk/" + str(index), block, hashlib.sha256(block).hexdigest())
                 if progress is not None:
