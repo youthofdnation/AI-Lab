@@ -1,0 +1,262 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createHash,randomBytes,generateKeyPairSync,sign} from 'node:crypto';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {TenantDirectory} from './tenant-artifact-core.mjs';
+import {StagingSqlite} from './staging-sqlite.mjs';
+import {LongJobQueue} from './durable-long-jobs.mjs';
+import {LongJobKinds} from './long-job-kinds.mjs';
+import {hashApprovalPassword} from './long-job-http.mjs';
+import {createOwnerCenter} from './owner-center.mjs';
+import {OwnerCenterStore} from './owner-center-store.mjs';
+import {createStagingService,stagingConfigFromEnv} from './staging-server.mjs';
+import {encodeCBOR} from '@levischuck/tiny-cbor';
+
+const origin='https://center.example.test';
+const sha=x=>createHash('sha256').update(x).digest('hex');
+const b64=x=>Buffer.from(x).toString('base64url');
+function syntheticPasskey(){
+  const {publicKey,privateKey}=generateKeyPairSync('ec',{namedCurve:'prime256v1'});
+  const jwk=publicKey.export({format:'jwk'}),id=randomBytes(32),rpHash=createHash('sha256').update('center.example.test').digest();
+  const cose=Buffer.from(encodeCBOR(new Map([[1,2],[3,-7],[-1,1],[-2,Buffer.from(jwk.x,'base64url')],[-3,Buffer.from(jwk.y,'base64url')]])));
+  const clientData=(type,challenge,clientOrigin=origin)=>Buffer.from(JSON.stringify({type,challenge,origin:clientOrigin,crossOrigin:false}));
+  return {
+    id:b64(id),
+    registration(challenge){
+      const length=Buffer.alloc(2);length.writeUInt16BE(id.length);
+      const authData=Buffer.concat([rpHash,Buffer.from([0x45]),Buffer.alloc(4),Buffer.alloc(16),length,id,cose]);
+      const attestation=encodeCBOR(new Map([['fmt','none'],['attStmt',new Map()],['authData',new Uint8Array(authData)]]));
+      return {id:b64(id),rawId:b64(id),type:'public-key',authenticatorAttachment:'platform',
+        response:{clientDataJSON:b64(clientData('webauthn.create',challenge)),attestationObject:b64(attestation),transports:['internal']},
+        clientExtensionResults:{}};
+    },
+    assertion(challenge,counter=1,{uv=true,clientOrigin=origin}={}){
+      const count=Buffer.alloc(4);count.writeUInt32BE(counter);
+      const authData=Buffer.concat([rpHash,Buffer.from([uv?0x05:0x01]),count]);
+      const client=clientData('webauthn.get',challenge,clientOrigin);
+      const signature=sign('sha256',Buffer.concat([authData,createHash('sha256').update(client).digest()]),privateKey);
+      return {id:b64(id),rawId:b64(id),type:'public-key',response:{authenticatorData:b64(authData),
+        clientDataJSON:b64(client),signature:b64(signature),userHandle:null},clientExtensionResults:{}};
+    }
+  };
+}
+function fixture(t,clock=()=>Date.now()){
+  const dir=mkdtempSync(join(tmpdir(),'rian-owner-center-'));
+  const filename=join(dir,'stage.db'),storageKey=randomBytes(32).toString('hex');
+  const tokens=['oa','ob','aa','ab'].map(()=>randomBytes(40).toString('base64url'));
+  const principals=['oa','ob','aa','ab'].map((id,i)=>({id,tenantId:i%2===0?'A':'B',
+    kind:i<2?'owner':'agent',...(i>=2?{deviceId:i===2?'pcA':'pcB'}:{}),tokenSha256:sha(tokens[i])}));
+  const devices=[{id:'pcA',tenantId:'A'},{id:'pcB',tenantId:'B'}];
+  const directory=new TenantDirectory({principals,devices});
+  const store=new StagingSqlite({filename,encryptionKeyHex:storageKey});
+  const queue=new LongJobQueue({directory,store,clock,kinds:new LongJobKinds({allowStorageInventory:true,allowDiagnostics:true}),
+    deviceKinds:{pcA:['storage.inventory','diag.wait'],pcB:['storage.inventory']}});
+  const pw='synthetic-center-owner-password-'+randomBytes(6).toString('hex');
+  const approvers=[{tenantId:'A',ownerId:'oa',...hashApprovalPassword(pw)},
+    {tenantId:'B',ownerId:'ob',...hashApprovalPassword('different-synthetic-owner-password')}];
+  const secret=randomBytes(48).toString('hex');
+  const center=createOwnerCenter({deviceId:'pcA',store,queue,directory,approvers,publicOrigin:origin,formSecret:secret,clock});
+  const oa=directory.authenticate('Bearer '+tokens[0]),ob=directory.authenticate('Bearer '+tokens[1]);
+  t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
+  const get=async(path,cookie='')=>center(new Request(origin+path,{headers:cookie?{cookie}:{}}));
+  const post=async(path,data,cookie='',extra={})=>center(new Request(origin+path,{method:'POST',
+    headers:{origin,'content-type':'application/json',...(cookie?{cookie}:{}),...extra},body:JSON.stringify(data)}));
+  const login=async()=>{
+    const response=await center(new Request(origin+'/v2/permissions/login',{method:'POST',
+      headers:{origin,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({password:pw})}));
+    assert.equal(response.status,303);
+    return response.headers.get('set-cookie').split(';')[0];
+  };
+  return {store,queue,directory,center,oa,ob,get,post,login,pw,secret,filename,storageKey,approvers,principals,devices,clock};
+}
+
+test('fixed permission center is opt-in, and only targets the designated storage device',async t=>{
+  const f=fixture(t);
+  const service=createStagingService({store:f.store,config:{artifactsEnabled:false,jobsEnabled:true,
+    allowDiagnostics:true,allowStorageInventory:true,principals:f.principals,devices:f.devices,
+    approvers:f.approvers,publicOrigin:origin,formSecret:f.secret,macOwnerCenterDevice:'pcA'},ownerCenterFactory:createOwnerCenter});
+  await new Promise(resolve=>service.server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>service.server.close(resolve)));
+  const root='http://127.0.0.1:'+service.server.address().port;
+  assert.equal((await fetch(root+'/v2/permissions?utm_source=chatgpt.com',{redirect:'manual'})).status,303);
+  assert.equal((await fetch(root+'/v2/permissions/api/state')).status,401);
+  assert.equal((await fetch(root+'/v2/permissions?utm_source=other',{redirect:'manual'})).status,404);
+  assert.match(await (await fetch(root+'/v2/permissions')).text(),/Mac 저장장치 권한 관리센터/);
+  assert.equal((await fetch(root+'/v2/permissions/vendor.js')).status,200);
+  const health=await (await fetch(root+'/health')).json();
+  assert.equal(health.macOwnerCenter,true);assert.equal(health.googleBootstrap,false);
+});
+
+test('real Google OAuth client starts only a code and PKCE identity flow',async t=>{
+  const f=fixture(t),googleOwner={tenantId:'A',ownerId:'oa',email:'owner@example.test',
+    clientId:'synthetic-client.apps.googleusercontent.com',clientSecret:'synthetic-client-secret-long-enough'};
+  const center=createOwnerCenter({deviceId:'pcA',store:f.store,queue:f.queue,directory:f.directory,approvers:f.approvers,
+    publicOrigin:origin,formSecret:f.secret,googleOwner});
+  const response=await center(new Request(origin+'/v2/permissions/google/start'));
+  assert.equal(response.status,303);
+  const destination=new URL(response.headers.get('location'));
+  assert.equal(destination.origin,'https://accounts.google.com');
+  assert.equal(destination.searchParams.get('response_type'),'code');
+  assert.equal(destination.searchParams.get('client_id'),googleOwner.clientId);
+  assert.equal(destination.searchParams.get('redirect_uri'),origin+'/v2/permissions/google/callback');
+  assert.equal(destination.searchParams.get('code_challenge_method'),'S256');
+  assert.deepEqual(destination.searchParams.get('scope').split(' ').sort(),['email','openid']);
+  assert.ok(destination.searchParams.get('nonce').length>=32);
+  assert.equal(destination.searchParams.has('access_type')&&destination.searchParams.get('access_type'),'online');
+});
+
+test('mobile Google identity can enroll a passkey but cannot approve work without that passkey',async t=>{
+  const f=fixture(t),passkey=syntheticPasskey();
+  const clientId='synthetic-client.apps.googleusercontent.com';
+  const googleOwner={tenantId:'A',ownerId:'oa',email:'owner@example.test',clientId,
+    clientSecret:'synthetic-client-secret-long-enough'};
+  let authorization,tokenExchange,subject='synthetic-google-sub',email='owner@example.test';
+  const googleClient={
+    generateAuthUrl(options){authorization=options;return 'https://accounts.google.com/o/oauth2/v2/auth?state='+encodeURIComponent(options.state);},
+    async getToken(options){tokenExchange=options;return {tokens:{id_token:'synthetic-id-token'}};},
+    async verifyIdToken({idToken,audience}){
+      assert.equal(idToken,'synthetic-id-token');assert.equal(audience,clientId);
+      return {getPayload:()=>({iss:'https://accounts.google.com',audience:clientId,aud:clientId,
+        nonce:authorization.nonce,email,email_verified:true,sub:subject})};
+    }
+  };
+  const center=createOwnerCenter({deviceId:'pcA',store:f.store,queue:f.queue,directory:f.directory,
+    approvers:f.approvers,publicOrigin:origin,formSecret:f.secret,googleOwner,googleClient});
+  const start=await center(new Request(origin+'/v2/permissions/google/start'));
+  assert.equal(start.status,303);
+  assert.equal(new URL(start.headers.get('location')).origin,'https://accounts.google.com');
+  assert.equal(authorization.code_challenge_method,'S256');
+  assert.deepEqual(authorization.scope,['openid','email']);
+  const callbackUrl=state=>origin+'/v2/permissions/google/callback?code=synthetic-code&state='+
+    encodeURIComponent(state)+'&iss=https%3A%2F%2Faccounts.google.com';
+  const state=authorization.state,flowCookie=start.headers.get('set-cookie').split(';')[0];
+  assert.equal((await center(new Request(callbackUrl(state).replace('accounts.google.com','attacker.example.test'),
+    {headers:{cookie:flowCookie}}))).status,401,'a wrong authorization-server issuer is denied');
+  const callback=await center(new Request(callbackUrl(state),
+    {headers:{cookie:flowCookie}}));
+  assert.equal(callback.status,303);
+  assert.equal(tokenExchange.redirect_uri,origin+'/v2/permissions/google/callback');
+  assert.ok(tokenExchange.codeVerifier.length>=43);
+  const sessionCookie=callback.headers.getSetCookie().find(x=>x.startsWith('__Host-rian_owner=')).split(';')[0];
+  const stateResponse=await center(new Request(origin+'/v2/permissions/api/state',{headers:{cookie:sessionCookie}}));
+  assert.equal((await stateResponse.json()).auth_method,'google');
+  assert.equal(f.store.db.prepare("SELECT COUNT(*) AS n FROM owner_identity_bindings WHERE tenant='A'").get().n,1);
+  assert.equal((await center(new Request(callbackUrl(state),
+    {headers:{cookie:flowCookie}}))).status,401,'the OAuth state is single-use');
+  const changed=await center(new Request(origin+'/v2/permissions/google/start'));
+  subject='different-google-account';
+  assert.equal((await center(new Request(callbackUrl(authorization.state),
+    {headers:{cookie:changed.headers.get('set-cookie').split(';')[0]}}))).status,401,
+    'a different Google subject cannot take over the same owner');
+  const wrongEmail=await center(new Request(origin+'/v2/permissions/google/start'));
+  subject='synthetic-google-sub';email='other@example.test';
+  assert.equal((await center(new Request(callbackUrl(authorization.state),
+    {headers:{cookie:wrongEmail.headers.get('set-cookie').split(';')[0]}}))).status,401,
+    'a different verified email cannot log in');
+  const post=(path,data)=>center(new Request(origin+path,{method:'POST',headers:{origin,
+    'content-type':'application/json',cookie:sessionCookie},body:JSON.stringify(data)}));
+  const pending=f.queue.request({actor:f.oa,deviceId:'pcA',kind:'storage.inventory',params:{},clientRef:'a'.repeat(32)});
+  assert.equal((await post('/v2/permissions/api/approve/options',{job_id:pending.job_id})).status,400,
+    'Google identity alone cannot approve a job');
+  assert.equal(f.queue.get({actor:f.oa,jobId:pending.job_id}).state,'AWAITING_APPROVAL');
+  const registration=await (await post('/v2/permissions/api/register/options',{})).json();
+  assert.equal((await post('/v2/permissions/api/register/verify',{challenge_id:registration.challenge_id,
+    response:passkey.registration(registration.optionsJSON.challenge)})).status,200);
+  assert.equal(f.store.db.prepare("SELECT COUNT(*) AS n FROM passkey_credentials WHERE tenant='A'").get().n,1);
+});
+
+test('owner authentication, other tenant isolation and no approval without a passkey',async t=>{
+  const f=fixture(t);
+  assert.equal((await f.get('/v2/permissions/api/state')).status,401);
+  const requested=f.queue.request({actor:f.oa,deviceId:'pcA',kind:'storage.inventory',params:{},clientRef:'a'.repeat(32)});
+  f.queue.request({actor:f.ob,deviceId:'pcB',kind:'storage.inventory',params:{}});
+  const cookie=await f.login(),data=await (await f.get('/v2/permissions/api/state',cookie)).json();
+  assert.equal(data.pending_jobs.length,1);assert.equal(data.pending_jobs[0].job_id,requested.job_id);
+  assert.equal(data.grants.length,0);assert.equal(data.owner,'oa');
+  assert.equal((await f.post('/v2/permissions/api/approve/options',{job_id:requested.job_id},cookie)).status,400);
+  assert.equal((await f.post('/v2/permissions/api/revoke',{grant_id:requested.job_id},cookie,{origin:'https://attacker.example.test'})).status,403);
+});
+
+test('registration challenge is single-use, session-bound and survives a handler restart',async t=>{
+  const f=fixture(t),cookie=await f.login();
+  const response=await f.post('/v2/permissions/api/register/options',{},cookie),options=await response.json();
+  assert.equal(response.status,200);
+  assert.equal(options.optionsJSON.rp.id,'center.example.test');
+  assert.equal(options.optionsJSON.authenticatorSelection.userVerification,'required');
+  const restarted=createOwnerCenter({deviceId:'pcA',store:f.store,queue:f.queue,directory:f.directory,approvers:f.approvers,
+    publicOrigin:origin,formSecret:f.secret,clock:f.clock});
+  const invalid=await restarted(new Request(origin+'/v2/permissions/api/register/verify',{method:'POST',
+    headers:{origin,cookie,'content-type':'application/json'},body:JSON.stringify({challenge_id:options.challenge_id,response:{id:'fake'}})}));
+  assert.equal(invalid.status,400);
+  const replay=await f.post('/v2/permissions/api/register/verify',{challenge_id:options.challenge_id,response:{id:'fake'}},cookie);
+  assert.equal(replay.status,409);assert.equal((await replay.json()).error,'CHALLENGE_NOT_FOUND');
+  const other=await f.login();
+  const next=await f.post('/v2/permissions/api/register/options',{},cookie),nextOptions=await next.json();
+  assert.equal((await f.post('/v2/permissions/api/register/verify',{challenge_id:nextOptions.challenge_id,response:{id:'fake'}},other)).status,409);
+});
+
+test('login password failures are rate limited without creating a center session',async t=>{
+  const f=fixture(t);
+  for(let i=0;i<5;i++){
+    const r=await f.center(new Request(origin+'/v2/permissions/login',{method:'POST',
+      headers:{origin,'content-type':'application/x-www-form-urlencoded'},
+      body:new URLSearchParams({password:'wrong-synthetic-password-long-enough'})}));
+    assert.equal(r.status,401);
+  }
+  const blocked=await f.center(new Request(origin+'/v2/permissions/login',{method:'POST',
+    headers:{origin,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({password:f.pw})}));
+  assert.equal(blocked.status,429);
+});
+
+test('real WebAuthn registration, login, exact scope approval, client-bound grants, replay and revocation',async t=>{
+  const f=fixture(t),passkey=syntheticPasskey(),passwordCookie=await f.login();
+  const registrationOptions=await (await f.post('/v2/permissions/api/register/options',{},passwordCookie)).json();
+  const registration=await f.post('/v2/permissions/api/register/verify',{
+    challenge_id:registrationOptions.challenge_id,response:passkey.registration(registrationOptions.optionsJSON.challenge)},passwordCookie);
+  assert.equal(registration.status,200,await registration.clone().text());
+  const loginResponse=await f.post('/v2/permissions/api/login/options',{});
+  const loginOptions=await loginResponse.json();
+  const loggedIn=await f.post('/v2/permissions/api/login/verify',{challenge_id:loginOptions.challenge_id,
+    response:passkey.assertion(loginOptions.optionsJSON.challenge,1)},loginResponse.headers.get('set-cookie').split(';')[0]);
+  assert.equal(loggedIn.status,200,await loggedIn.clone().text());
+  const cookie=loggedIn.headers.get('set-cookie').split(';')[0];
+  const other=f.queue.request({actor:f.ob,deviceId:'pcB',kind:'storage.inventory',params:{}});
+  const diag=f.queue.request({actor:f.oa,deviceId:'pcA',kind:'diag.wait',params:{seconds:1}});
+  assert.equal((await f.post('/v2/permissions/api/approve/options',{job_id:other.job_id},cookie)).status,409);
+  assert.equal((await f.post('/v2/permissions/api/approve/options',{job_id:diag.job_id},cookie)).status,409);
+  const noClient=f.queue.request({actor:f.oa,deviceId:'pcA',kind:'storage.inventory',params:{}});
+  assert.equal((await f.post('/v2/permissions/api/approve/options',{job_id:noClient.job_id,scope:{repeat_inventory:true}},cookie)).status,400);
+  f.queue.cancel({actor:f.oa,jobId:noClient.job_id});
+  const requested=f.queue.request({actor:f.oa,deviceId:'pcA',kind:'storage.inventory',params:{},clientRef:'a'.repeat(32)});
+  const scope={repeat_inventory:true};
+  const opts=async()=>{const r=await f.post('/v2/permissions/api/approve/options',{job_id:requested.job_id,scope},cookie);assert.equal(r.status,200,await r.clone().text());return r.json();};
+  const verify=(o,assertion)=>f.post('/v2/permissions/api/approve/verify',{challenge_id:o.challenge_id,kind:'approve_job',response:assertion},cookie);
+  const one=await opts();
+  assert.equal((await verify(one,passkey.assertion(one.optionsJSON.challenge,2,{uv:false}))).status,400);
+  assert.equal((await verify(one,passkey.assertion(one.optionsJSON.challenge,2))).status,409);
+  const two=await opts();
+  assert.equal((await verify(two,passkey.assertion(two.optionsJSON.challenge,2,{clientOrigin:'https://attacker.example.test'}))).status,400);
+  assert.equal(f.queue.listGrants(f.oa).length,0);
+  const final=await opts();
+  const approved=await verify(final,passkey.assertion(final.optionsJSON.challenge,2));
+  assert.equal(approved.status,200,await approved.clone().text());
+  assert.equal((await approved.json()).state,'QUEUED');
+  assert.equal(f.queue.get({actor:f.oa,jobId:requested.job_id}).state,'QUEUED');
+  const grant=f.queue.listGrants(f.oa)[0];
+  assert.equal(grant.runs_left,12);assert.equal(grant.expires_at-grant.created_at,86400);
+  assert.equal(f.queue.listGrants(f.ob).length,0);
+  assert.equal((await verify(final,passkey.assertion(final.optionsJSON.challenge,3))).status,409);
+  f.queue.cancel({actor:f.oa,jobId:requested.job_id});
+  const next=f.queue.request({actor:f.oa,deviceId:'pcA',kind:'storage.inventory',params:{},clientRef:'a'.repeat(32)});
+  assert.equal(next.via_standing_grant,true);
+  f.queue.cancel({actor:f.oa,jobId:next.job_id});
+  const different=f.queue.request({actor:f.oa,deviceId:'pcA',kind:'storage.inventory',params:{},clientRef:'b'.repeat(32)});
+  assert.equal(different.state,'AWAITING_APPROVAL');
+  assert.equal((await f.post('/v2/permissions/api/passkey/revoke',{id:passkey.id},passwordCookie)).status,200);
+  const later=await f.post('/v2/permissions/api/login/options',{}),laterOptions=await later.json();
+  assert.equal((await f.post('/v2/permissions/api/login/verify',{challenge_id:laterOptions.challenge_id,
+    response:passkey.assertion(laterOptions.optionsJSON.challenge,3)},later.headers.get('set-cookie').split(';')[0])).status,400);
+
+});

@@ -42,7 +42,14 @@ export class StagingSqlite {
         'CREATE TABLE IF NOT EXISTS agent_seen (tenant TEXT NOT NULL, device TEXT NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY(tenant,device))',
         // Fleet scheduling facts per long job (no params, no results): priority, reserved resources,
         // whether it needs a GPU slot, and the GPU memory hand-back verdict after it finished.
-        'CREATE TABLE IF NOT EXISTS fleet_jobs (job_id TEXT PRIMARY KEY REFERENCES long_jobs(id) ON DELETE CASCADE, priority INTEGER NOT NULL DEFAULT 0, needs_gpu INTEGER NOT NULL DEFAULT 0, cpu INTEGER NOT NULL DEFAULT 1, ram_mib INTEGER NOT NULL DEFAULT 0, vram_mib INTEGER NOT NULL DEFAULT 0, data_class TEXT NOT NULL, gpu_release TEXT, work_units INTEGER NOT NULL DEFAULT 1)'
+        'CREATE TABLE IF NOT EXISTS fleet_jobs (job_id TEXT PRIMARY KEY REFERENCES long_jobs(id) ON DELETE CASCADE, priority INTEGER NOT NULL DEFAULT 0, needs_gpu INTEGER NOT NULL DEFAULT 0, cpu INTEGER NOT NULL DEFAULT 1, ram_mib INTEGER NOT NULL DEFAULT 0, vram_mib INTEGER NOT NULL DEFAULT 0, data_class TEXT NOT NULL, gpu_release TEXT, work_units INTEGER NOT NULL DEFAULT 1)',
+        // Additive Mac owner authentication tables; existing v2 schema stays unchanged.
+        'CREATE TABLE IF NOT EXISTS owner_center_sessions (sha TEXT PRIMARY KEY, tenant TEXT NOT NULL, owner TEXT NOT NULL, method TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL)',
+        'CREATE TABLE IF NOT EXISTS owner_login_failures (key TEXT PRIMARY KEY, count INTEGER NOT NULL, until INTEGER NOT NULL)',
+        'CREATE TABLE IF NOT EXISTS passkey_credentials (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, owner TEXT NOT NULL, rp_id TEXT NOT NULL, public_key_cipher BLOB NOT NULL, public_key_iv BLOB NOT NULL, public_key_tag BLOB NOT NULL, counter INTEGER NOT NULL, transports TEXT NOT NULL, status TEXT NOT NULL, created INTEGER NOT NULL)',
+        'CREATE INDEX IF NOT EXISTS idx_passkeys_owner ON passkey_credentials(tenant,owner,status)',
+        'CREATE TABLE IF NOT EXISTS passkey_challenges (id TEXT PRIMARY KEY, kind TEXT NOT NULL, challenge TEXT NOT NULL, tenant TEXT, owner TEXT, session_sha TEXT, flow_sha TEXT, request_id TEXT, scope_hash TEXT, scope_json TEXT, created INTEGER NOT NULL, expires INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0)',
+        'CREATE TABLE IF NOT EXISTS owner_identity_bindings (tenant TEXT NOT NULL, owner TEXT NOT NULL, provider TEXT NOT NULL, subject_sha TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(tenant,owner,provider), UNIQUE(provider,subject_sha))'
       ];
       this.#db.exec(ddl.join(';')+';');
       // fleet_jobs gained work_units after its first version: add it to an older table in place.
@@ -92,6 +99,9 @@ export class StagingSqlite {
     this.transaction(()=>{
       this.db.prepare('DELETE FROM transfers WHERE expires <= ?').run(now);
       this.db.prepare('DELETE FROM approval_nonces WHERE expires <= ?').run(now);
+      this.db.prepare('DELETE FROM owner_center_sessions WHERE expires <= ?').run(now);
+      this.db.prepare('DELETE FROM owner_login_failures WHERE until <= ?').run(now);
+      this.db.prepare('DELETE FROM passkey_challenges WHERE expires <= ? OR (used=1 AND created < ?)').run(now,now-86400);
       this.db.prepare("DELETE FROM jobs WHERE deadline < ? AND state IN ('DONE','CANCELLED','EXPIRED','UNKNOWN_DO_NOT_RETRY')").run(now-86400);
       // Terminal V2 jobs keep their encrypted result for 7 days, then disappear.
       this.db.prepare("DELETE FROM long_jobs WHERE finished IS NOT NULL AND finished < ?").run(now-7*86400);

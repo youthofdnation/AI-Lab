@@ -46,6 +46,21 @@ export function stagingConfigFromEnv(env){
     }
     member.allowedKinds=[...new Set([...member.allowedKinds,'storage.inventory'])];
   }
+  if(env.RIAN_STAGE_MAC_OWNER_CENTER==='1'){
+    const deviceId=env.RIAN_STAGE_STORAGE_INVENTORY_DEVICE;
+    if(!cfg.jobsEnabled||!cfg.allowStorageInventory||deviceId!=='Oui-MacStudio.local')throw Error('INVALID_MAC_OWNER_CENTER_DEVICE');
+    const device=cfg.devices.find(d=>d.id===deviceId);
+    const owners=(cfg.approvers||[]).filter(a=>a.tenantId===device?.tenantId);
+    if(!device||owners.length!==1||!cfg.principals.some(p=>p.kind==='owner'&&p.tenantId===owners[0].tenantId&&p.id===owners[0].ownerId))
+      throw Error('AMBIGUOUS_OWNER_CENTER_OWNER');
+    cfg.macOwnerCenterDevice=deviceId;
+    if(env.RIAN_STAGE_GOOGLE_OWNER_JSON){
+      const g=parseJson(env.RIAN_STAGE_GOOGLE_OWNER_JSON,'GOOGLE_OWNER_CONFIGURATION');
+      if(!g||g.deviceId!==deviceId||typeof g.email!=='string'||typeof g.clientId!=='string'||typeof g.clientSecret!=='string')
+        throw Error('INVALID_GOOGLE_OWNER_CONFIGURATION');
+      cfg.googleOwner={email:g.email,clientId:g.clientId,clientSecret:g.clientSecret,deviceId,tenantId:owners[0].tenantId,ownerId:owners[0].ownerId};
+    }
+  }else if(env.RIAN_STAGE_GOOGLE_OWNER_JSON)throw Error('MAC_OWNER_CENTER_NOT_ENABLED');
   return cfg;
 }
 
@@ -59,9 +74,9 @@ export function ownerApprovalCoverage(principals,approvers){
   return {owners:owners.length,withApprover:owners.filter(p=>keys.has(p.tenantId+'|'+p.id)).length};
 }
 
-export function createStagingService({store,config,clock=()=>Date.now(),log=()=>{}}){
+export function createStagingService({store,config,ownerCenterFactory=null,clock=()=>Date.now(),log=()=>{}}){
   if(!(store instanceof StagingSqlite))throw Error('INVALID_STORE');
-  let artifactHandler=null,jobHandler=null,jobs=null,directory=null,ownerApprovals=null;
+  let artifactHandler=null,jobHandler=null,jobs=null,directory=null,ownerApprovals=null,ownerCenter=null;
   if(config.artifactsEnabled||config.jobsEnabled)directory=new TenantDirectory({principals:config.principals,devices:config.devices});
   if(config.artifactsEnabled){
     const approval=new OwnerTransferApproval(config.artifactApprovalSecret);
@@ -82,7 +97,12 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     }
     jobs=new LongJobQueue({directory,store,kinds,clock,deviceKinds:fleet?null:deviceKinds,fleet});
     recovery=jobs.recoverAfterRestart();
-    jobHandler=createLongJobHandler({directory,queue:jobs,approvers:config.approvers,publicOrigin:config.publicOrigin,formSecret:config.formSecret,clock});
+    if(config.macOwnerCenterDevice){
+      if(typeof ownerCenterFactory!=='function')throw Error('MAC_OWNER_CENTER_FACTORY_REQUIRED');
+      ownerCenter=ownerCenterFactory({store,queue:jobs,directory,approvers:config.approvers,publicOrigin:config.publicOrigin,
+        formSecret:config.formSecret,deviceId:config.macOwnerCenterDevice,googleOwner:config.googleOwner,clock});
+    }
+    jobHandler=createLongJobHandler({directory,queue:jobs,approvers:config.approvers,publicOrigin:config.publicOrigin,formSecret:config.formSecret,ownerCenterDevice:ownerCenter?config.macOwnerCenterDevice:null,clock});
     ownerApprovals=ownerApprovalCoverage(config.principals,config.approvers);
     if(ownerApprovals.withApprover<ownerApprovals.owners)log('RIAN_APPROVER_COVERAGE '+JSON.stringify(ownerApprovals));
   }
@@ -93,11 +113,11 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     res.setHeader('x-content-type-options','nosniff');
     if(req.method==='GET'&&req.url==='/health'){
       res.writeHead(200,{'content-type':'application/json'});
-      res.end(JSON.stringify({ok:true,app:'rian-commander-staging',durable:true,apiEnabled:!!artifactHandler,jobsEnabled:!!jobHandler,...(ownerApprovals?{ownerApprovals}:{})}));
+      res.end(JSON.stringify({ok:true,app:'rian-commander-staging',durable:true,apiEnabled:!!artifactHandler,jobsEnabled:!!jobHandler,...(ownerApprovals?{ownerApprovals}:{}),...(ownerCenter?{macOwnerCenter:true,googleBootstrap:!!config.googleOwner}:{})}));
       return;
     }
     const url=req.url||'';
-    const target=url.startsWith('/v2/mcp')||url.startsWith('/v2/agent/')||url.startsWith('/v2/approve/')?jobHandler:url.startsWith('/v2/')?artifactHandler:null;
+    const target=(url==='/v2/permissions'||url.startsWith('/v2/permissions?')||url.startsWith('/v2/permissions/'))?ownerCenter:url.startsWith('/v2/mcp')||url.startsWith('/v2/agent/')||url.startsWith('/v2/approve/')?jobHandler:url.startsWith('/v2/')?artifactHandler:null;
     if(!target){res.writeHead(404,{'content-type':'application/json'});res.end('{"error":"NOT_FOUND"}');return;}
     const chunks=[];let size=0;
     try{
@@ -106,7 +126,10 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
       for(const [name,value] of Object.entries(req.headers))if(typeof value==='string')headers.set(name,value);
       const request=new Request('http://staging.internal'+url,{method:req.method,headers,...(body.length?{body}:{})});
       const response=await target(request);
-      res.writeHead(response.status,Object.fromEntries(response.headers.entries()));
+      const responseHeaders=Object.fromEntries(response.headers.entries());
+      const cookies=response.headers.getSetCookie?.()||[];
+      if(cookies.length)responseHeaders['set-cookie']=cookies;
+      res.writeHead(response.status,responseHeaders);
       res.end(Buffer.from(await response.arrayBuffer()));
     }catch{
       if(!res.headersSent){res.writeHead(400,{'content-type':'application/json'});res.end('{"error":"INVALID_REQUEST"}');}
