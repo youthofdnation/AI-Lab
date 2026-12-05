@@ -74,6 +74,24 @@ export function stagingConfigFromEnv(env){
     member.allowedKinds=[...new Set([...member.allowedKinds,...AGENT_KIND_NAMES])];
     member.dataClasses=[...new Set([...member.dataClasses,AGENT_MAINTENANCE])];
   }else if(env.RIAN_STAGE_AGENT_RELEASES_JSON)throw Error('AGENT_MAINTENANCE_NOT_ENABLED');
+  // SALPION regression shards (dev.test_shard, repo form): only the device the permission center serves (each job
+  // needs a passkey there), only while the owner's end time has not passed. Off unless both variables are set.
+  if(env.RIAN_STAGE_DEV_TEST_DEVICES||env.RIAN_STAGE_DEV_TEST_UNTIL){
+    const devices=parseJson(env.RIAN_STAGE_DEV_TEST_DEVICES||'null','DEV_TEST_CONFIGURATION');
+    const until=Date.parse(env.RIAN_STAGE_DEV_TEST_UNTIL||'');
+    if(!Array.isArray(devices)||!devices.length||!devices.every(d=>typeof d==='string'))throw Error('INVALID_DEV_TEST_DEVICES');
+    if(!cfg.fleetPolicy||!cfg.macOwnerCenterDevice||devices.some(d=>d!==cfg.macOwnerCenterDevice))throw Error('DEV_TEST_REQUIRES_OWNER_CENTER_DEVICE');
+    const now=Date.now();
+    if(!/^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?Z$/.test(env.RIAN_STAGE_DEV_TEST_UNTIL||'')||!Number.isFinite(until)||until<=now||until>now+30*86400_000)
+      throw Error('INVALID_DEV_TEST_UNTIL');
+    for(const id of devices){
+      const member=cfg.fleetPolicy.devices?.find(d=>d.id===id);
+      if(!member||member.status!=='ACTIVE'||!Array.isArray(member.allowedKinds)||!Array.isArray(member.dataClasses))throw Error('DEV_TEST_DEVICE_NOT_ACTIVE');
+      member.allowedKinds=[...new Set([...member.allowedKinds,'dev.test_shard'])];
+      member.dataClasses=[...new Set([...member.dataClasses,'public'])];
+    }
+    cfg.devTest={devices,until:Math.floor(until/1000)};
+  }
   return cfg;
 }
 
@@ -101,7 +119,7 @@ export function createStagingService({store,config,ownerCenterFactory=null,clock
     const deviceKinds=new Map((config.devices||[]).filter(d=>d&&d.allowedKinds!==undefined).map(d=>[d.id,d.allowedKinds]));
     const allowFleet=config.fleetPolicy!==undefined;
     const kinds=new LongJobKinds({allowStorageInventory:config.allowStorageInventory===true,allowDiagnostics:config.allowDiagnostics===true,allowFleet,
-      agentReleases:config.agentReleases??null});
+      agentReleases:config.agentReleases??null,devTest:config.devTest??null,clock});
     let fleet=null;
     if(allowFleet){
       fleet=new FleetPolicy(config.fleetPolicy,{knownKinds:new Set(kinds.names())});

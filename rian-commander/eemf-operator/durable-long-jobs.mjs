@@ -103,7 +103,14 @@ export class LongJobQueue {
   #audit(j,actorId,event){this.#store.audit(j.tenant,actorId,j.id,event,this.#now());}
   #row(id){return this.#db().prepare('SELECT * FROM long_jobs WHERE id=?').get(id);}
   /** Storage inventory grants are bound to the requesting client (spec_sha includes client_ref). */
-  #grantAllowed(j,kind){return !!kind.grantable&&!(j.kind==='storage.inventory'&&!j.client_ref);}
+  #grantAllowed(j,kind,params){
+    const g=typeof kind.grantableFor==='function'?kind.grantableFor(params===undefined?this.#params(j):params)===true:!!kind.grantable;
+    return g&&!(j.kind==='storage.inventory'&&!j.client_ref);
+  }
+  // A kind may decide these from its params (dev.test_shard: SALPION's repo form needs a passkey every time).
+  #passkeyOnly(kind,params){return typeof kind.passkeyOnlyFor==='function'?kind.passkeyOnlyFor(params)===true:kind.passkeyOnly===true;}
+  #runtime(kind,params){return typeof kind.runtimeFor==='function'?Math.min(kind.maxRuntimeSeconds,kind.runtimeFor(params)):kind.maxRuntimeSeconds;}
+  #label(kind,params){return typeof kind.labelFor==='function'&&params?kind.labelFor(params):kind.label;}
   #ownedRow(actor,jobId){
     this.#directory.assertOwner(actor);
     if(typeof jobId!=='string'||!UUID.test(jobId))throw Error('JOB_NOT_FOUND');
@@ -126,7 +133,7 @@ export class LongJobQueue {
     const terminal=TERMINAL.has(j.state);
     let params=null;try{params=this.#params(j);}catch{params=null;}
     const kind=(()=>{try{return this.#kinds.get(j.kind);}catch{return null;}})();
-    return {job_id:j.id,device:j.device,kind:j.kind,label:kind?.label||j.kind,params,state:j.state,terminal,
+    return {job_id:j.id,device:j.device,kind:j.kind,label:(kind&&this.#label(kind,params))||j.kind,params,state:j.state,terminal,
       created_at:j.created,approval_expires_at:j.state==='AWAITING_APPROVAL'?j.approval_expires:null,
       approved_at:j.approved_at,started_at:j.started,heartbeat_at:j.heartbeat_at,finished_at:j.finished,
       run_deadline:j.run_deadline,via_standing_grant:!!j.grant_id,
@@ -151,7 +158,7 @@ export class LongJobQueue {
     // Work units: the kind knows its size (e.g. hash units); the caller may only state it for kinds that do not.
     const units=typeof spec.workUnits==='function'?spec.workUnits(params):n(r.workUnits,1,1,1_000_000);
     // Memory: the kind's own need is the floor, so a caller cannot squeeze heavy work onto a PC by understating it.
-    const ramMiB=Math.max(spec.ramMiB||0,n(r.ramMiB,0,0,1<<20));
+    const ramMiB=Math.max(spec.ramMiB||0,typeof spec.ramFor==='function'?spec.ramFor(params):0,n(r.ramMiB,0,0,1<<20));
     return {priority:n(r.priority,0,-100,100),needsGpu,cpu:n(r.cpu,1,1,256),ramMiB,vramMiB:n(r.vramMiB,needsGpu?512:0,0,1<<18),dataClass,workUnits:units};
   }
   /** Not-yet-terminal fleet jobs with what they reserve (for placement). */
@@ -246,7 +253,7 @@ export class LongJobQueue {
       const open=db.prepare(`SELECT COUNT(*) AS n FROM long_jobs WHERE tenant=? AND device=? AND state IN (${placeholder(ACTIVE.length)})`).get(actor.tenantId,deviceId,...ACTIVE).n;
       if(open>=this.#limits.maxOpenPerDevice)throw Error('QUEUE_FULL');
       const id=randomUUID();
-      const grant=spec.grantable?db.prepare("SELECT * FROM long_job_grants WHERE tenant=? AND owner=? AND device=? AND kind=? AND spec_sha=? AND state='ACTIVE' AND expires>? AND runs_left>0 ORDER BY expires LIMIT 1")
+      const grant=(typeof spec.grantableFor==='function'?spec.grantableFor(safe)===true:spec.grantable)?db.prepare("SELECT * FROM long_job_grants WHERE tenant=? AND owner=? AND device=? AND kind=? AND spec_sha=? AND state='ACTIVE' AND expires>? AND runs_left>0 ORDER BY expires LIMIT 1")
         .get(actor.tenantId,actor.id,deviceId,kind,specSha,now):null;
       const row={id,tenant:actor.tenantId};
       const enc=this.#store.encrypt(Buffer.from(JSON.stringify(safe),'utf8'),this.#aad('params',row));
@@ -275,9 +282,9 @@ export class LongJobQueue {
     const now=this.#now();
     if(j.state==='AWAITING_APPROVAL'&&j.approval_expires<=now){this.reap();return this.approvalPreview(jobId);}
     const kind=this.#kinds.get(j.kind),params=this.#params(j);
-    return {jobId:j.id,tenantId:j.tenant,ownerId:j.owner,device:j.device,kind:j.kind,label:kind.label,lines:kind.describe(params),params,
-      state:j.state,approvalExpiresAt:j.approval_expires,maxRuntimeSeconds:kind.maxRuntimeSeconds,grantable:this.#grantAllowed(j,kind),
-      passkeyOnly:kind.passkeyOnly===true,lockGroup:kind.lockGroup};
+    return {jobId:j.id,tenantId:j.tenant,ownerId:j.owner,device:j.device,kind:j.kind,label:this.#label(kind,params),lines:kind.describe(params),params,
+      state:j.state,approvalExpiresAt:j.approval_expires,maxRuntimeSeconds:this.#runtime(kind,params),grantable:this.#grantAllowed(j,kind,params),
+      passkeyOnly:this.#passkeyOnly(kind,params),lockGroup:kind.lockGroup};
   }
   /**
    * The approval HTTP handler calls this only after verifying the tenant owner's
@@ -294,7 +301,7 @@ export class LongJobQueue {
       if(!j||j.tenant!==approver.tenantId||j.owner!==approver.ownerId)throw Error('JOB_NOT_FOUND');
       if(j.state!=='AWAITING_APPROVAL')throw Error('APPROVAL_NOT_PENDING');
       const kind=this.#kinds.get(j.kind);
-      if(kind.passkeyOnly===true&&method!=='passkey')throw Error('PASSKEY_APPROVAL_REQUIRED');
+      if(this.#passkeyOnly(kind,this.#params(j))&&method!=='passkey')throw Error('PASSKEY_APPROVAL_REQUIRED');
       let grantId=null;
       if(grant!==null){
         if(!this.#grantAllowed(j,kind))throw Error('GRANT_NOT_ALLOWED_FOR_KIND');
@@ -401,11 +408,12 @@ export class LongJobQueue {
         }
       }
       const token=randomBytes(32).toString('base64url');
+      const params=this.#params(j),runtime=this.#runtime(kind,params);
       const changed=db.prepare("UPDATE long_jobs SET state='RUNNING',started=?,run_deadline=?,lease_sha=?,lease_until=?,heartbeat_at=? WHERE id=? AND state='QUEUED'")
-        .run(now,now+kind.maxRuntimeSeconds,sha(token),now+kind.leaseSeconds,now,j.id);
+        .run(now,now+runtime,sha(token),now+kind.leaseSeconds,now,j.id);
       if(changed.changes!==1)throw Error('JOB_CLAIM_CONFLICT');
       this.#audit(j,actor.id,'LONG_JOB_DISPATCHED');
-      return {job:{jobId:j.id,kind:j.kind,params:this.#params(j),leaseToken:token,leaseSeconds:kind.leaseSeconds,maxRuntimeSeconds:kind.maxRuntimeSeconds,runDeadline:now+kind.maxRuntimeSeconds}};
+      return {job:{jobId:j.id,kind:j.kind,params,leaseToken:token,leaseSeconds:kind.leaseSeconds,maxRuntimeSeconds:runtime,runDeadline:now+runtime}};
     });
   }
   heartbeat({actor,jobId,leaseToken,progress={}}){

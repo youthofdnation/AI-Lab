@@ -132,6 +132,8 @@ const FLEET_KINDS={
     label:'코드 테스트 1조각 실행 (PC 설정의 고정 명령, 지정 커밋의 깨끗한 체크아웃에서만)',
     lockGroup:null,maxRuntimeSeconds:1800,leaseSeconds:60,grantable:true,ramMiB:2048,gpu:false,dataClass:'public',
     validate(p){
+      // SALPION's repo form exists only where the owner enabled it (LongJobKinds devTest), never by default.
+      if(p&&typeof p==='object'&&!Array.isArray(p)&&Object.hasOwn(p,'repo'))throw Error('DEV_TEST_NOT_ENABLED');
       exactKeys(p,['suite','commit','shard','shards']);
       if(typeof p.suite!=='string'||!/^[a-z][a-z0-9-]{1,31}$/.test(p.suite))throw Error('INVALID_PARAMS');
       if(typeof p.commit!=='string'||!/^[0-9a-f]{40}$/.test(p.commit))throw Error('INVALID_PARAMS');
@@ -163,6 +165,98 @@ const FLEET_KINDS={
   }
 };
 export const FLEET_KIND_NAMES=Object.freeze(Object.keys(FLEET_KINDS));
+
+/**
+ * SALPION regression shards on the Mac: dev.test_shard in its "repo" form, as SALPION asked for it in
+ * rian-vision-reliability docs/handoff/DEV_TEST_SHARD_CONTRACT.md (9c1fc56). The PC fixes the repository, the
+ * workspace, the dependency allowlist and the environment; a job carries only a commit, a shard (test paths plus
+ * allowlisted pytest options) and limits. Same rules as rian_fleet_tasks.validate_salpion (dev-test-shard-cases.json).
+ */
+export const SALPION_REPO='https://github.com/youthofdnation/rian-vision-reliability';
+const SALPION_VENV='~/salpion-mac/qa-venv';
+const SALPION_EXTRAS=Object.freeze(['dev','video','road-map','api']);
+const SALPION_DEPS=Object.freeze(['imageio-ffmpeg','playwright==1.60.0']);
+const SALPION_ENV=Object.freeze({PYTHONPATH:'src',SALPION_QA_BROWSER_CHANNEL:'chromium'});
+const SALPION_LABEL='SALPION 회귀시험 분할 실행 (Mac 전용, 고정 저장소·커밋, 매회 패스키 승인)';
+const TEST_PATH=/^tests(\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}){0,8}$/;
+const PYTEST_EXPR=/^[A-Za-z0-9_ ()[\].:-]{1,200}$/;
+const PYTEST_FLAG=/^(-r[fEsxXpPaA]{1,10}|-q{1,2}|-v{1,2}|-x|--exitfirst|--strict-markers|--tb=(short|long|line|native|no|auto)|--durations=\d{1,3}|--maxfail=\d{1,4}|--color=(yes|no|auto))$/;
+function pytestArgsOk(a){
+  if(!Array.isArray(a)||a.length>80||!a.every(x=>typeof x==='string'&&x.length<=220))return false;
+  for(let i=0;i<a.length;){
+    const x=a[i],next=a[i+1];
+    if(x==='-p'&&typeof next==='string'&&/^no:[a-z][a-z0-9_.-]{0,40}$/.test(next))i+=2;
+    else if((x==='-k'||x==='-m')&&typeof next==='string'&&PYTEST_EXPR.test(next))i+=2;
+    else if(x.startsWith('--ignore=')&&TEST_PATH.test(x.slice('--ignore='.length)))i+=1;
+    else if(PYTEST_FLAG.test(x))i+=1;
+    else return false;
+  }
+  return true;
+}
+const isObj=x=>!!x&&typeof x==='object'&&!Array.isArray(x);
+/** Canonical params of one SALPION shard (defaults filled in, so the PC always gets all nine keys). */
+export function validateSalpionShard(p){
+  const fail=()=>{throw Error('INVALID_PARAMS');};
+  if(!isObj(p))fail();
+  exactKeys(p,['repo','commit','shard','python','venv','extras','test_only_deps','env','limits'],['repo','commit','shard']);
+  if(typeof p.repo!=='string'||p.repo.replace(/\.git$/,'')!==SALPION_REPO)fail();
+  if(typeof p.commit!=='string'||!/^[0-9a-f]{40}$/.test(p.commit))fail();
+  const s=p.shard;
+  if(!isObj(s))fail();
+  exactKeys(s,['id','paths','pytest_args'],['id','paths']);
+  if(typeof s.id!=='string'||!/^[a-z][a-z0-9-]{1,31}$/.test(s.id))fail();
+  if(!Array.isArray(s.paths)||s.paths.length<1||s.paths.length>64||!s.paths.every(x=>typeof x==='string'&&TEST_PATH.test(x))||new Set(s.paths).size!==s.paths.length)fail();
+  const args=s.pytest_args??[];
+  if(!pytestArgsOk(args))fail();
+  if((p.python??'3.12')!=='3.12'||(p.venv??SALPION_VENV)!==SALPION_VENV)fail();
+  const list=(v,allowed)=>{const x=v??[...allowed];if(!Array.isArray(x)||!x.every(y=>typeof y==='string'&&allowed.includes(y))||new Set(x).size!==x.length)fail();return [...x];};
+  const extras=list(p.extras,SALPION_EXTRAS),deps=list(p.test_only_deps,SALPION_DEPS);
+  if(!extras.includes('dev'))fail();  // pytest itself
+  const env=p.env??SALPION_ENV;
+  if(!isObj(env)||!Object.entries(env).every(([k,v])=>Object.hasOwn(SALPION_ENV,k)&&SALPION_ENV[k]===v))fail();
+  const l=p.limits??{};
+  if(!isObj(l))fail();
+  exactKeys(l,['timeout_s','max_threads','max_rss_mib','pause_on_memory_pressure'],[]);
+  const limits={timeout_s:intIn(l.timeout_s??3600,60,7200),max_threads:intIn(l.max_threads??4,1,8),max_rss_mib:intIn(l.max_rss_mib??8192,1024,16384),
+    pause_on_memory_pressure:l.pause_on_memory_pressure??'warn'};
+  if(!['warn','critical'].includes(limits.pause_on_memory_pressure))fail();
+  return {repo:SALPION_REPO,commit:p.commit,shard:{id:s.id,paths:[...s.paths],pytest_args:[...args]},python:'3.12',venv:SALPION_VENV,
+    extras,test_only_deps:deps,env:Object.fromEntries(Object.keys(SALPION_ENV).filter(k=>Object.hasOwn(env,k)).map(k=>[k,env[k]])),limits};
+}
+function salpionLines(p,until){
+  const s=p.shard,l=p.limits,ign=s.pytest_args.filter(a=>a.startsWith('--ignore=')),opts=s.pytest_args.filter(a=>!a.startsWith('--ignore='));
+  return ['SALPION 회귀시험 분할 "'+s.id+'" — 저장소 youthofdnation/rian-vision-reliability, 커밋 '+p.commit,
+    '시험 경로 '+s.paths.length+'개: '+s.paths.slice(0,6).join(', ')+(s.paths.length>6?' 외 '+(s.paths.length-6)+'개':'')+
+      (ign.length?' · 제외 '+ign.length+'개':'')+(opts.length?' · pytest 옵션 '+opts.join(' '):''),
+    '이 Mac에서만 실행 (1Q 등 운영 장치에는 배치하지 않음). ~/salpion-mac/ 아래 venv(Python 3.12)와 Chromium만 사용, 시스템 전역 설치 없음',
+    '코드: Mac에 이미 있는 GitHub 접근으로 이 저장소의 이 커밋만 받음 (experiments/의 이미지·영상과 모델 가중치는 받지 않음), git이 커밋 SHA 검증',
+    '의존성: pyproject 선택 묶음 '+p.extras.join(', ')+(p.test_only_deps.length?' + '+p.test_only_deps.join(', '):'')+' (PyPI 휠만)'+
+      (p.test_only_deps.includes('playwright==1.60.0')?', Playwright Chromium':'')+' — 준비 단계에만 네트워크, 시험 중에는 loopback만',
+    'Mac에 Python 3.12가 없으면 고정 빌드(python-build-standalone 3.12.16, SHA-256 고정)를 ~/salpion-mac/python에 받음',
+    '자원: 스레드 '+l.max_threads+'개·낮은 우선순위, RAM 예약 '+l.max_rss_mib+' MiB(넘으면 중단), 시작 시 여유 '+(l.max_rss_mib+8192)+' MiB 필요, 메모리 압력 '+
+      (l.pause_on_memory_pressure==='warn'?'경고':'위험')+' 이상이거나 여유 4 GiB 미만이면 일시정지 후 대기(최대 30분), 시험 최대 '+Math.round(l.timeout_s/60)+'분',
+    '결과: 시험별 결과(JUnit), 소요 시간, 실행 환경(env-manifest), 최대 RSS를 작업 결과로 반환, 전체 파일은 Mac ~/salpion-mac/runs/<작업 ID>/에 보관, 자동 재실행 없음',
+    '공공 CCTV·AI-Hub 데이터·운영 비밀은 보내지 않음, 시험 영상은 시험 코드가 만드는 합성 영상뿐',
+    '권한 기간: '+new Date(until*1000).toISOString().slice(0,16).replace('T',' ')+' UTC까지 · 매회 패스키 승인 (반복 승인 불가)'];
+}
+/** dev.test_shard with the SALPION repo form enabled for `devices` until `until` (epoch seconds). */
+function devTestKind(base,devices,until,clock){
+  const repoForm=p=>isObj(p)&&Object.hasOwn(p,'repo');
+  return {...base,maxRuntimeSeconds:14400,
+    validate(p,deviceId){
+      if(!repoForm(p))return base.validate(p);
+      if(!devices.includes(deviceId))throw Error('DEV_TEST_DEVICE_NOT_ALLOWED');
+      if(Math.floor(clock()/1000)>=until)throw Error('DEV_TEST_PERMISSION_EXPIRED');
+      return validateSalpionShard(p);
+    },
+    labelFor:p=>repoForm(p)?SALPION_LABEL:base.label,
+    describe:p=>repoForm(p)?salpionLines(p,until):base.describe(p),
+    // Setup (code, Python, packages, Chromium) up to ~1 h, memory waits up to 2 x 30 min, then the tests.
+    runtimeFor:p=>repoForm(p)?Math.min(14400,7200+p.limits.timeout_s):base.maxRuntimeSeconds,
+    ramFor:p=>repoForm(p)?p.limits.max_rss_mib:base.ramMiB,
+    passkeyOnlyFor:p=>repoForm(p),
+    grantableFor:p=>!repoForm(p)&&base.grantable===true};
+}
 
 /**
  * Self-maintenance of the RIAN agent (rian_maintenance.py on the PC). The server never sends a URL,
@@ -241,7 +335,7 @@ function agentKinds(releases){
 export class LongJobKinds {
   #kinds;
   #releases;
-  constructor({allowStorageInventory=false,allowDiagnostics=false,allowFleet=false,agentReleases=null}={}){
+  constructor({allowStorageInventory=false,allowDiagnostics=false,allowFleet=false,agentReleases=null,devTest=null,clock=()=>Date.now()}={}){
     this.#releases=agentReleases===null?null:validateAgentReleases(agentReleases);
     this.#kinds=new Map(Object.entries({...MAIL_KINDS,...(allowStorageInventory ? {
       'storage.inventory': {label:'저장장치 메타데이터 조회',lockGroup:'storage-inventory',maxRuntimeSeconds:180,dataClass:STORAGE_METADATA,
@@ -249,6 +343,13 @@ export class LongJobKinds {
         describe:()=>['물리 디스크, 파티션, 마운트된 볼륨의 식별자·파일시스템·용량·암호화 상태 조회']}
     }:{}),...(allowDiagnostics===true?DIAG_KINDS:{}),...(allowFleet===true?FLEET_KINDS:{}),
       ...(this.#releases?agentKinds(this.#releases):{})}));
+    if(devTest!==null){
+      // SALPION shards: only on the listed devices and only until the owner's end time.
+      if(allowFleet!==true)throw Error('DEV_TEST_REQUIRES_FLEET');
+      const devices=Array.isArray(devTest?.devices)?[...devTest.devices]:[];
+      if(!devices.length||!devices.every(d=>typeof d==='string'&&d)||!Number.isInteger(devTest.until))throw Error('INVALID_DEV_TEST_CONFIGURATION');
+      this.#kinds.set('dev.test_shard',devTestKind(FLEET_KINDS['dev.test_shard'],Object.freeze(devices),devTest.until,clock));
+    }
   }
   /** Releases the owner may approve for one device (configuration only). */
   releasesFor(deviceId){return this.#releases?this.#releases.filter(r=>r.device===deviceId):[];}

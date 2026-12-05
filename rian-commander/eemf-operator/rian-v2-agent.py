@@ -42,7 +42,7 @@ _artifact = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_artifact)
 Client, TransferError = _artifact.Client, _artifact.TransferError
 
-AGENT_VERSION = "2026.12.05-maint.2"
+AGENT_VERSION = "2026.12.06-testshard.1"
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 AI_WORKER_KINDS = {"salpion.worker.status", "salpion.worker.start", "salpion.worker.stop"}
 FLEET_KINDS = {"fleet.inventory", "fleet.cpu_bench", "fleet.blob_verify", "dev.test_shard", "fleet.gpu_probe", "youngmin.qlora_probe"} | AI_WORKER_KINDS
@@ -148,6 +148,15 @@ def validate_local(kind, params, cfg):
     elif kind == "mail.read":
         if keys != {"messageId"} or not mail.MESSAGE_ID.fullmatch(str(params["messageId"])):
             raise mail.MailError("INVALID_MESSAGE_ID")
+    elif kind == "dev.test_shard" and "repo" in params:
+        # SALPION's regression shard (repo form): Mac only, its own strict rules in rian_fleet_tasks.
+        import rian_fleet_tasks as fleet
+        if sys.platform != "darwin":
+            raise mail.MailError("SALPION_QA_MAC_ONLY")
+        try:
+            fleet.validate_salpion(params)
+        except fleet.FleetError:
+            raise mail.MailError("INVALID_PARAMS") from None
     elif kind in FLEET_KINDS:
         bounds = {"fleet.inventory": {}, "fleet.cpu_bench": {"chunk": (0, 9999), "units": (1, 200)},
                   "fleet.blob_verify": {"store": "STORE", "shard": (0, 63), "shards": (1, 64)},
@@ -206,10 +215,13 @@ def run_job(job_dir, cfg, config_path=None):
             if f.get("low_priority", True):
                 fleet.lower_priority()  # the PC's own services win over fleet work
             # Checked here, on the PC, at start: the relay's placement used an inventory that may be minutes old.
-            hold = fleet.memory_hold(job["kind"], int(f.get("min_available_mib", 1024))) if job["kind"] not in ("salpion.worker.status", "salpion.worker.stop") else None
+            salpion = job["kind"] == "dev.test_shard" and "repo" in params  # waits for memory itself, then pauses
+            hold = fleet.memory_hold(job["kind"], int(f.get("min_available_mib", 1024))) if job["kind"] not in ("salpion.worker.status", "salpion.worker.stop") and not salpion else None
             try:
                 if hold:
                     output = hold
+                elif salpion:
+                    output = fleet.salpion_shard(params, job["jobId"], progress, cancelled)
                 elif job["kind"] in AI_WORKER_KINDS:
                     if job["kind"] == "salpion.worker.status":
                         output = ai_worker.status(f)

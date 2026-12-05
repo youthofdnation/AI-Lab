@@ -103,9 +103,9 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
   const session=request=>{const s=auth.session(cookie(request,'__Host-rian_owner'));return s&&isOwner(s.tenant,s.owner)?s:null;};
   const actor=s=>directory.ownerFromVerifiedSession(s.tenant,s.owner);
   const passkeys=s=>auth.credentials(s.tenant,s.owner);
-  // Storage inventory and the RIAN agent's own maintenance (agent.*) on this one device only.
-  const centerKind=kind=>kind==='storage.inventory'||kind.startsWith('agent.');
-  const CENTER_KINDS="(kind='storage.inventory' OR kind LIKE 'agent.%')";
+  // Storage inventory, the RIAN agent's own maintenance (agent.*) and SALPION's test shards on this one device only.
+  const centerKind=kind=>kind==='storage.inventory'||kind.startsWith('agent.')||kind==='dev.test_shard';
+  const CENTER_KINDS="(kind='storage.inventory' OR kind LIKE 'agent.%' OR kind='dev.test_shard')";
   const centerJob=(id,tenant,ownerId)=>typeof id==='string'&&UUID.test(id)?
     store.db.prepare(`SELECT id,state,approved_at,approval_expires FROM long_jobs WHERE id=? AND tenant=? AND owner=? AND device=? AND ${CENTER_KINDS}`)
       .get(id,tenant,ownerId,deviceId)??null:null;

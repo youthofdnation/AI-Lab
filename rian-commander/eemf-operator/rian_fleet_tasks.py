@@ -581,6 +581,596 @@ def test_shard(suite, commit, shard, shards, cfg_fleet, progress, cancelled):
             "files": len(mine), "failed_files": failed[:20], "seconds": round(time.perf_counter() - start, 2),
             "failure_tail": tail, "host": socket.gethostname(), "commit": commit[:12]}
 
+# ------------------------------------------------------------------ SALPION QA shard (dev.test_shard, repo form)
+# SALPION's request: docs/handoff/DEV_TEST_SHARD_CONTRACT.md in rian-vision-reliability (9c1fc56). Fixed here and
+# never taken from the relay: the repository, the workspace ~/salpion-mac, the dependency allowlist, the test
+# environment and which pytest options may pass. The relay sends a commit, a shard (test paths and allowlisted
+# pytest options) and limits; validate_salpion() checks them again on this PC. Mac only (never 1Q).
+SALPION_REPO = "https://github.com/youthofdnation/rian-vision-reliability"
+SALPION_VENV = "~/salpion-mac/qa-venv"
+SALPION_EXTRAS = ("dev", "video", "road-map", "api")
+SALPION_DEPS = ("imageio-ffmpeg", "playwright==1.60.0")
+SALPION_ENV = {"PYTHONPATH": "src", "SALPION_QA_BROWSER_CHANNEL": "chromium"}
+SALPION_KEYS = {"repo", "commit", "shard", "python", "venv", "extras", "test_only_deps", "env", "limits"}
+SALPION_PLATFORMS = ("darwin",)
+# Python 3.12 when the Mac has none (nothing installed system-wide): python-build-standalone for Apple Silicon,
+# pinned by URL, size and the SHA-256 its release publishes in SHA256SUMS.
+PYTHON_312 = {"url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/"
+                     "cpython-3.12.16%2B20261201-aarch64-apple-darwin-install_only_stripped.tar.gz",
+              "bytes": 25272624, "sha256": "36a3944fac60849b70a557f7b3ae6bbe71ffd8776a903b836e9517067de83f65"}
+# Never fetched to the Mac: images and video under experiments/ (screens of road-CCTV sessions among them) and
+# model weights anywhere. The partial clone downloads only the files this sparse checkout keeps.
+_MEDIA = ("png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "mp4", "mkv", "avi", "mov", "webm",
+          "m4v", "m3u8", "h264", "h265", "flv", "wmv", "mpg", "mpeg", "wav", "mp3")
+_WEIGHTS = ("pt", "pth", "onnx", "safetensors", "ckpt", "tflite", "npz", "npy", "gguf")
+SALPION_SPARSE = ["/*"] + ["!/experiments/**/*." + e for e in _MEDIA] + ["!*." + e for e in _WEIGHTS]
+SALPION_START_FREE_MIB = 8192   # SALPION resource contract: >= 8 GiB left at start after the shard's own reservation,
+SALPION_RUN_FLOOR_MIB = 4096    # and never below 4 GiB while it runs (the shard is paused instead)
+SALPION_HOLD_SECONDS = 1800     # longest wait for memory, before the run and in one pause
+SALPION_MIN_DISK_GIB = 6
+SALPION_KEEP_RUNS = 10
+SALPION_RESULT_BUDGET = 80_000  # the agent reports at most ~90 KB per job
+_TEST_PATH = re.compile(r"tests(/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}){0,8}")
+_EXPR = re.compile(r"[A-Za-z0-9_ ()\[\].:-]{1,200}")
+_FLAG = re.compile(r"-r[fEsxXpPaA]{1,10}|-q{1,2}|-v{1,2}|-x|--exitfirst|--strict-markers|--tb=(short|long|line|native|no|auto)"
+                   r"|--durations=\d{1,3}|--maxfail=\d{1,4}|--color=(yes|no|auto)")
+_REQ_BAD = re.compile(r"[@/\\]|://|^\s*[-.]|\s-|file:", re.I)
+_READ_EXTRAS = ("import json,sys,tomllib;p=tomllib.load(open(sys.argv[1],'rb'))['project'];o=p.get('optional-dependencies',{});"
+                "print(json.dumps(list(p.get('dependencies',[]))+[r for e in sys.argv[2:] for r in o.get(e,[])]))")
+
+
+class _SalpionFail(Exception):
+    def __init__(self, stage, code, detail=""):
+        super().__init__(code)
+        self.stage, self.code, self.detail = stage, code, detail
+
+
+def _salpion_args_ok(args):
+    if not isinstance(args, list) or len(args) > 80 or not all(isinstance(a, str) and len(a) <= 220 for a in args):
+        return False
+    i = 0
+    while i < len(args):
+        a, nxt = args[i], (args[i + 1] if i + 1 < len(args) else None)
+        if a == "-p" and nxt is not None and re.fullmatch(r"no:[a-z][a-z0-9_.-]{0,40}", nxt):
+            i += 2
+        elif a in ("-k", "-m") and nxt is not None and _EXPR.fullmatch(nxt):
+            i += 2
+        elif a.startswith("--ignore=") and _TEST_PATH.fullmatch(a[len("--ignore="):]):
+            i += 1
+        elif _FLAG.fullmatch(a):
+            i += 1
+        else:
+            return False
+    return True
+
+
+def validate_salpion(params):
+    """The repo form of dev.test_shard, checked again on the PC whatever the relay accepted (same rules as the
+    server, dev-test-shard-cases.json). Returns the params."""
+    def need(ok):
+        if not ok:
+            raise FleetError("INVALID_PARAMS")
+    need(isinstance(params, dict) and set(params) == SALPION_KEYS)
+    need(params["repo"] == SALPION_REPO and params["python"] == "3.12" and params["venv"] == SALPION_VENV)
+    need(isinstance(params["commit"], str) and re.fullmatch(r"[0-9a-f]{40}", params["commit"]) is not None)
+    s = params["shard"]
+    need(isinstance(s, dict) and set(s) == {"id", "paths", "pytest_args"})
+    need(isinstance(s["id"], str) and re.fullmatch(r"[a-z][a-z0-9-]{1,31}", s["id"]) is not None)
+    need(isinstance(s["paths"], list) and 1 <= len(s["paths"]) <= 64
+         and all(isinstance(p, str) and _TEST_PATH.fullmatch(p) for p in s["paths"]) and len(set(s["paths"])) == len(s["paths"]))
+    need(_salpion_args_ok(s["pytest_args"]))
+    for key, allowed in (("extras", SALPION_EXTRAS), ("test_only_deps", SALPION_DEPS)):
+        v = params[key]
+        need(isinstance(v, list) and all(isinstance(x, str) and x in allowed for x in v) and len(set(v)) == len(v))
+    need("dev" in params["extras"])  # pytest itself comes from the dev extra
+    e = params["env"]
+    need(isinstance(e, dict) and all(SALPION_ENV.get(k) == v for k, v in e.items()))
+    lim = params["limits"]
+    need(isinstance(lim, dict) and set(lim) == {"timeout_s", "max_threads", "max_rss_mib", "pause_on_memory_pressure"})
+    for k, lo, hi in (("timeout_s", 60, 7200), ("max_threads", 1, 8), ("max_rss_mib", 1024, 16384)):
+        need(isinstance(lim[k], int) and not isinstance(lim[k], bool) and lo <= lim[k] <= hi)
+    need(lim["pause_on_memory_pressure"] in ("warn", "critical"))
+    return params
+
+
+def _clean_detail(text):
+    """Error output for the result: no credentials that a URL might carry, short."""
+    text = re.sub(r"(?i)(https?://)[^@\s/]+@", r"\1***@", str(text or ""))
+    return text[-1500:]
+
+
+def _stop_group(p):
+    """Stop a command with everything it started (it runs as its own process group); also run after a normal exit,
+    to stop what it left behind."""
+    import signal
+    for sig in (signal.SIGCONT, signal.SIGTERM):
+        try:
+            os.killpg(p.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            break
+    try:
+        p.wait(10)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        p.wait(10)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _salpion_step(argv, timeout, cancelled, cwd=None, env=None):
+    """One setup command (git, venv, pip, playwright): (exit code, last 2 KB of its output). Cancellable."""
+    import tempfile
+    with tempfile.TemporaryFile() as out:
+        p = subprocess.Popen([str(a) for a in argv], cwd=None if cwd is None else str(cwd), env=env, stdin=subprocess.DEVNULL,
+                             stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        end = time.monotonic() + timeout
+        stopped = None
+        while p.poll() is None:
+            if cancelled():
+                stopped = "CANCELLED"
+            elif time.monotonic() > end:
+                stopped = "TIMEOUT"
+            if stopped:
+                break
+            time.sleep(0.25)
+        _stop_group(p)
+        if stopped == "CANCELLED":
+            raise FleetCancelled()
+        out.seek(0, 2)
+        out.seek(max(0, out.tell() - 2048))
+        tail = out.read().decode("utf-8", "replace")
+        return (124, "TIMEOUT after %ds\n%s" % (timeout, tail)) if stopped else (p.returncode, tail)
+
+
+def _git_exe():
+    for c in ("/opt/homebrew/bin/git", "/usr/local/bin/git"):
+        if os.access(c, os.X_OK):
+            return c
+    if MAC and _run(["/usr/bin/xcode-select", "-p"]) is None:  # /usr/bin/git without the developer tools opens an installer
+        return None
+    return shutil.which("git")
+
+
+def _salpion_source(home, commit, paths, cancelled, progress, url=SALPION_REPO):
+    """A sparse, blob-filtered checkout of exactly `commit` in ~/salpion-mac/repo, with the Mac's own git access.
+    git's object hashes are the commit check. Returns (repo dir, tree hash)."""
+    g = _git_exe()
+    if not g:
+        raise _SalpionFail("source", "GIT_NOT_AVAILABLE")
+    repo = home / "repo"
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_LFS_SKIP_SMUDGE="1", GCM_INTERACTIVE="never", LC_ALL="C")
+
+    def git(*args, timeout=120):
+        return subprocess.run([g, "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=timeout, env=env, stdin=subprocess.DEVNULL)
+
+    progress(stage="source", percent=5)
+    if not (repo / ".git").is_dir():
+        repo.mkdir(parents=True, exist_ok=True)
+        if git("init", "-q").returncode:
+            raise _SalpionFail("source", "SOURCE_INIT_FAILED")
+    git("remote", "remove", "origin")
+    for args in (("remote", "add", "origin", url), ("config", "core.sparseCheckout", "true"),
+                 ("config", "core.sparseCheckoutCone", "false"), ("config", "core.hooksPath", "/dev/null")):
+        if git(*args).returncode:
+            raise _SalpionFail("source", "SOURCE_INIT_FAILED", " ".join(args[:2]))
+    (repo / ".git" / "info").mkdir(parents=True, exist_ok=True)
+    (repo / ".git" / "info" / "sparse-checkout").write_text("\n".join(SALPION_SPARSE) + "\n", "utf-8")
+    rc, tail = _salpion_step([g, "-C", repo, "-c", "protocol.version=2", "fetch", "--no-tags", "--depth=1", "--filter=blob:none",
+                              "origin", commit], 900, cancelled, env=env)
+    if rc:
+        raise _SalpionFail("source", "SOURCE_FETCH_FAILED", tail)
+    rc, tail = _salpion_step([g, "-C", repo, "-c", "advice.detachedHead=false", "checkout", "--detach", "--force", commit],
+                             900, cancelled, env=env)
+    if rc:
+        raise _SalpionFail("source", "SOURCE_CHECKOUT_FAILED", tail)
+    git("clean", "-ffdxq", timeout=300)  # leftovers of an earlier run (only inside this checkout)
+    if git("rev-parse", "HEAD").stdout.strip() != commit:
+        raise _SalpionFail("source", "SOURCE_NOT_AT_COMMIT")
+    if git("status", "--porcelain").stdout.strip():
+        raise _SalpionFail("source", "SOURCE_HAS_LOCAL_CHANGES")
+    for p in paths:
+        if git("cat-file", "-e", "%s:%s" % (commit, p)).returncode:
+            raise _SalpionFail("source", "TEST_PATH_NOT_IN_COMMIT", p)
+        if not (repo / p).exists():
+            raise _SalpionFail("source", "TEST_PATH_NOT_CHECKED_OUT", p)
+    return repo, git("rev-parse", commit + "^{tree}").stdout.strip()
+
+
+def _py_version(exe):
+    out = _run([str(exe), "-c", "import sys;print('%d.%d.%d' % sys.version_info[:3])"], timeout=30) if os.access(str(exe), os.X_OK) else None
+    return out.strip() if out else None
+
+
+def _fetch_url(url, max_bytes):
+    import urllib.request
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "rian-v2-agent"}), timeout=180) as r:
+        data = r.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise _SalpionFail("python", "DOWNLOAD_TOO_LARGE")
+    return data
+
+
+def _safe_extract(data, dest):
+    """Untar the pinned Python into `dest`: no absolute names, no '..', no links that leave `dest`."""
+    import io
+    import tarfile
+    root = os.path.realpath(dest)
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as t:
+        members = t.getmembers()
+        for m in members:
+            target = os.path.realpath(os.path.join(root, m.name))
+            link = os.path.realpath(os.path.join(os.path.dirname(target), m.linkname)) if m.issym() else \
+                os.path.realpath(os.path.join(root, m.linkname)) if m.islnk() else target
+            if m.name.startswith("/") or ".." in m.name.split("/") or os.path.commonpath([root, target]) != root \
+                    or os.path.commonpath([root, link]) != root or not (m.isfile() or m.isdir() or m.issym() or m.islnk()):
+                raise _SalpionFail("python", "PYTHON_ARCHIVE_REFUSED", m.name[:200])
+        try:
+            t.extractall(dest, members, filter="data")
+        except TypeError:  # Python without extraction filters: the members were checked above
+            t.extractall(dest, members)
+
+
+def _salpion_python(home, progress, fetch=_fetch_url):
+    """(path, how, version) of a Python 3.12; the pinned build goes to ~/salpion-mac/python when the Mac has none."""
+    cands = [home / "python" / "bin" / "python3.12", "/opt/homebrew/opt/python@3.12/bin/python3.12", "/opt/homebrew/bin/python3.12",
+             "/usr/local/opt/python@3.12/bin/python3.12", "/usr/local/bin/python3.12",
+             "/Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12",
+             *sorted(Path.home().glob(".pyenv/versions/3.12.*/bin/python3.12"), reverse=True)]
+    for c in cands:
+        v = _py_version(c)
+        if v and v.startswith("3.12."):
+            return str(c), ("provisioned" if str(c).startswith(str(home)) else "found"), v
+    if not (MAC and platform.machine() == "arm64"):
+        raise _SalpionFail("python", "PYTHON_3_12_NOT_FOUND")
+    progress(stage="python", percent=15)
+    data = fetch(PYTHON_312["url"], PYTHON_312["bytes"])
+    if len(data) != PYTHON_312["bytes"] or hashlib.sha256(data).hexdigest() != PYTHON_312["sha256"]:
+        raise _SalpionFail("python", "PYTHON_DOWNLOAD_HASH_MISMATCH")
+    part, target = home / "python.partial", home / "python"
+    shutil.rmtree(part, ignore_errors=True)
+    part.mkdir()
+    _safe_extract(data, part)
+    shutil.rmtree(target, ignore_errors=True)
+    (part / "python").rename(target)
+    shutil.rmtree(part, ignore_errors=True)
+    exe = target / "bin" / "python3.12"
+    v = _py_version(exe)
+    if not (v and v.startswith("3.12.")):
+        raise _SalpionFail("python", "PYTHON_PROVISION_FAILED")
+    return str(exe), "provisioned", v
+
+
+def _salpion_venv(home, py, repo, params, cancelled, progress):
+    """~/salpion-mac/qa-venv with the commit's pyproject extras and the allowlisted test-only packages, wheels only.
+    Reused while the Python and the requirement list are unchanged. Returns (venv python, requirements, how)."""
+    venv = home / "qa-venv"
+    vpy = venv / "bin" / "python"
+    if not (_py_version(vpy) or "").startswith("3.12."):
+        shutil.rmtree(venv, ignore_errors=True)
+        rc, tail = _salpion_step([py, "-m", "venv", venv], 600, cancelled)
+        if rc:
+            raise _SalpionFail("venv", "VENV_CREATE_FAILED", tail)
+    out = _run([str(vpy), "-c", _READ_EXTRAS, str(repo / "pyproject.toml"), *params["extras"]], timeout=60)
+    try:
+        reqs = json.loads(out or "null")
+    except ValueError:
+        reqs = None
+    if not isinstance(reqs, list) or any(not isinstance(r, str) or len(r) > 160 or _REQ_BAD.search(r) for r in reqs):
+        raise _SalpionFail("venv", "DEPENDENCY_SPEC_REFUSED")
+    reqs = sorted(set(reqs)) + [d for d in params["test_only_deps"] if d not in reqs]
+    stamp = hashlib.sha256(json.dumps([_py_version(vpy), reqs]).encode("utf-8")).hexdigest()
+    mark = venv / ".rian-deps.sha256"
+    if mark.is_file() and mark.read_text("utf-8").strip() == stamp and _run([str(vpy), "-m", "pip", "check"], timeout=120) is not None:
+        return vpy, reqs, "reused"
+    progress(stage="dependencies", percent=25)
+    rc, tail = _salpion_step([vpy, "-m", "pip", "install", "--disable-pip-version-check", "--no-input", "--only-binary=:all:", *reqs],
+                             2400, cancelled, env=dict(os.environ, PIP_NO_INPUT="1"))
+    if rc:
+        raise _SalpionFail("venv", "DEPENDENCY_INSTALL_FAILED", tail)
+    mark.write_text(stamp, "utf-8")
+    return vpy, reqs, "installed"
+
+
+def _salpion_browser(home, vpy, cancelled, progress):
+    progress(stage="browser", percent=40)
+    rc, tail = _salpion_step([vpy, "-m", "playwright", "install", "chromium"], 1800, cancelled,
+                             env=dict(os.environ, PLAYWRIGHT_BROWSERS_PATH=str(home / "ms-playwright")))
+    if rc:
+        raise _SalpionFail("browser", "BROWSER_INSTALL_FAILED", tail)
+
+
+def _salpion_short(st, level, floor_mib):
+    """Why memory is too short right now (None when it is fine or not measurable)."""
+    if not st.get("available_mib"):
+        return None
+    if st.get("os_level") is not None and st["os_level"] >= level:
+        return "OS_MEMORY_PRESSURE"
+    if st["available_mib"] < floor_mib:
+        return "LOW_AVAILABLE"
+    return None
+
+
+def _group_rss_mib(pgid):
+    """Resident memory of the whole test run: every process in its group (Chromium included), in MiB."""
+    total = 0
+    for line in (_run(["ps", "-A", "-o", "pgid=,rss="], timeout=10) or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == str(pgid) and parts[1].isdigit():
+            total += int(parts[1])
+    return total / 1024.0
+
+
+def _iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+def _salpion_pytest(home, repo, vpy, params, run_dir, cancelled, progress, memory, clock, sleep):
+    lim = params["limits"]
+    tmp = run_dir / "tmp"
+    tmp.mkdir(parents=True, exist_ok=True)
+    threads = str(lim["max_threads"])
+    env = {"PATH": "%s:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin" % Path(vpy).parent, "HOME": str(Path.home()),
+           "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8", "TMPDIR": str(tmp), "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8",
+           "PYTHONDONTWRITEBYTECODE": "1", "PLAYWRIGHT_BROWSERS_PATH": str(home / "ms-playwright"), "PIP_NO_INDEX": "1",
+           **{k: os.environ[k] for k in ("USER", "LOGNAME") if k in os.environ},
+           **{k: threads for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
+                                   "NUMEXPR_NUM_THREADS", "RAYON_NUM_THREADS")},
+           # Tests use loopback only: any other HTTP(S) goes to a closed local port (Python clients honour these).
+           **{k: "http://127.0.0.1:9" for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")},
+           "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1", **params["env"]}
+    argv = [str(vpy), "-m", "pytest", *params["shard"]["paths"], *params["shard"]["pytest_args"],
+            "--junitxml=" + str(run_dir / "junit.xml"), "-o", "junit_family=xunit2"]
+    import signal
+    level = 2 if lim["pause_on_memory_pressure"] == "warn" else 4
+    start = clock()
+    paused_at, paused_total, pauses, peak, stopped, last_mem = None, 0.0, [], 0.0, None, -1e9
+    with open(run_dir / "stdout.log", "wb") as log:
+        p = subprocess.Popen(argv, cwd=str(repo), env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                             start_new_session=True)
+        try:
+            while p.poll() is None:
+                now = clock()
+                running = now - start - paused_total - ((now - paused_at) if paused_at is not None else 0)
+                if cancelled():
+                    stopped = "CANCELLED"
+                elif running > lim["timeout_s"]:
+                    stopped = "TIMEOUT"
+                else:
+                    peak = max(peak, _group_rss_mib(p.pid))
+                    if peak > lim["max_rss_mib"]:
+                        stopped = "MAX_RSS_EXCEEDED"
+                if stopped:
+                    break
+                if now - last_mem >= 5:
+                    last_mem = now
+                    why = _salpion_short(memory(), level, SALPION_RUN_FLOOR_MIB)
+                    if why and paused_at is None:
+                        os.killpg(p.pid, signal.SIGSTOP)  # the Mac's research work wins; the shard waits
+                        paused_at = now
+                        pauses.append({"at": _iso(now), "reason": why})
+                    elif not why and paused_at is not None:
+                        os.killpg(p.pid, signal.SIGCONT)
+                        pauses[-1]["seconds"] = round(now - paused_at, 1)
+                        paused_total += now - paused_at
+                        paused_at = None
+                    if paused_at is not None and now - paused_at > SALPION_HOLD_SECONDS:
+                        stopped = "MEMORY_PRESSURE_TIMEOUT"
+                        break
+                progress(stage="paused" if paused_at is not None else "testing", percent=50 + min(49, int(49 * running / lim["timeout_s"])))
+                sleep(2)
+        finally:
+            if paused_at is not None:
+                pauses[-1]["seconds"] = round(clock() - paused_at, 1)
+            _stop_group(p)
+    shutil.rmtree(tmp, ignore_errors=True)
+    if stopped == "CANCELLED":
+        raise FleetCancelled()
+    return {"exit_code": p.returncode, "stopped": stopped, "seconds": round(clock() - start, 1), "max_rss_mib": round(peak),
+            "pauses": pauses, "paused_seconds": round(sum(x.get("seconds", 0) for x in pauses), 1)}
+
+
+def _junit_rows(path):
+    """(counts, rows 'outcome<TAB>seconds<TAB>classname::name', failures) from pytest's JUnit XML."""
+    import xml.etree.ElementTree as ET
+    counts = {"tests": 0, "passed": 0, "failed": 0, "error": 0, "skipped": 0}
+    rows, fails = [], []
+    for c in ET.parse(str(path)).getroot().iter("testcase"):
+        tid = "%s::%s" % (c.get("classname") or "", c.get("name") or "")
+        outcome, msg = "passed", ""
+        for tag, name in (("failure", "failed"), ("error", "error"), ("skipped", "skipped")):
+            el = c.find(tag)
+            if el is not None:
+                outcome, msg = name, (el.get("message") or el.text or "")
+                break
+        counts["tests"] += 1
+        counts[outcome] += 1
+        rows.append("%s\t%s\t%s" % (outcome, c.get("time") or "", tid))
+        if outcome in ("failed", "error"):
+            fails.append({"id": tid[:200], "outcome": outcome, "message": msg.strip()[:200]})
+    return counts, rows, fails
+
+
+def _browser_info(browsers):
+    import plistlib
+    for plist in sorted(Path(browsers).glob("chromium-*/*/*.app/Contents/Info.plist")):
+        try:
+            d = plistlib.loads(plist.read_bytes())
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            continue
+        return {"name": "chromium", "build": plist.parents[3].name, "version": d.get("CFBundleShortVersionString"),
+                "executable": str(plist.parent / "MacOS" / str(d.get("CFBundleExecutable") or ""))}
+    return None
+
+
+def _gzb64(data):
+    import base64
+    import gzip
+    return base64.b64encode(gzip.compress(data, 9)).decode("ascii")
+
+
+def _salpion_files(result, run_dir, rows, manifest):
+    """Put the run's files into the result, most useful first, within the agent's report size."""
+    files = {}
+    result["files"] = files
+
+    def size():
+        return len(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+
+    def entry(name, data):
+        files[name] = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+        return files[name]
+
+    tsv = ("\n".join(["outcome\tseconds\tid"] + rows) + "\n").encode("utf-8")
+    e = entry("results.tsv", tsv)
+    e["gzip_base64"] = _gzb64(tsv)
+    if size() > SALPION_RESULT_BUDGET:
+        keep = [r for r in rows if not r.startswith("passed\t")]
+        tsv = ("\n".join(["outcome\tseconds\tid"] + keep) + "\n").encode("utf-8")
+        e["gzip_base64"], e["only"] = _gzb64(tsv), "not passed"
+    man = json.dumps(manifest, ensure_ascii=False, indent=1).encode("utf-8")
+    (run_dir / "env-manifest.json").write_bytes(man)
+    entry("env-manifest.json", man)["gzip_base64"] = _gzb64(man)
+    dur = (run_dir / "durations.txt").read_bytes() if (run_dir / "durations.txt").exists() else b""
+    entry("durations.txt", dur)["text"] = dur.decode("utf-8", "replace")[:6000]
+    junit = (run_dir / "junit.xml").read_bytes() if (run_dir / "junit.xml").exists() else b""
+    e = entry("junit.xml", junit)
+    if junit:
+        e["gzip_base64"] = _gzb64(junit)
+        if size() > SALPION_RESULT_BUDGET:
+            del e["gzip_base64"]
+            e["kept_on_mac"] = True
+    log = (run_dir / "stdout.log").read_bytes() if (run_dir / "stdout.log").exists() else b""
+    e = entry("stdout.log", log)
+    for n in (65536, 32768, 16384, 8192, 4096, 1024):
+        e["tail_gzip_base64"], e["tail_bytes"] = _gzb64(log[-n:]), min(n, len(log))
+        if size() <= SALPION_RESULT_BUDGET:
+            break
+    else:
+        del e["tail_gzip_base64"], e["tail_bytes"]
+    # Still too large (thousands of failures): counts, the first failures and file hashes; the files stay on the Mac.
+    for name in ("results.tsv", "env-manifest.json"):
+        if size() > SALPION_RESULT_BUDGET:
+            files[name].pop("gzip_base64", None)
+            files[name]["kept_on_mac"] = True
+    while size() > SALPION_RESULT_BUDGET and result.get("failures"):
+        result["failures"] = result["failures"][:len(result["failures"]) // 2]
+
+
+def salpion_shard(params, job_id, progress, cancelled, home=None, platforms=SALPION_PLATFORMS, source_url=SALPION_REPO,
+                  python=None, setup=None, memory=None, clock=time.time, sleep=time.sleep):
+    """One SALPION regression shard in ~/salpion-mac (SALPION-QA-SHARD.md). Infrastructure failures come back as
+    {"ok": false, "error", "stage", "detail"}; a shard that ran reports its test results with "ok": true."""
+    validate_salpion(params)
+    if sys.platform not in platforms:
+        return {"ok": False, "error": "SALPION_QA_MAC_ONLY"}
+    import fcntl
+    memory = memory or memory_state
+    home = Path(home) if home else Path.home() / "salpion-mac"
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    shard, lim, commit = params["shard"], params["limits"], params["commit"]
+    run_id = job_id if re.fullmatch(r"[0-9a-f-]{8,64}", str(job_id)) else "manual-%d" % int(clock())
+    lock = open(home / ".lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock.close()
+        return {"ok": False, "error": "SALPION_QA_BUSY"}
+    t0, sec, how = clock(), {}, {}
+    base = {"shard": shard["id"], "commit": commit, "repo": SALPION_REPO, "host": socket.gethostname()}
+    try:
+        free_gib = shutil.disk_usage(str(home)).free / 2**30
+        if free_gib < SALPION_MIN_DISK_GIB:
+            return {"ok": False, "error": "DISK_SPACE_LOW", "stage": "start", "free_gib": round(free_gib, 1), **base}
+        # Memory first: the shard's own reservation plus 8 GiB must be free, and no OS memory pressure.
+        level = 2 if lim["pause_on_memory_pressure"] == "warn" else 4
+        need, end = lim["max_rss_mib"] + SALPION_START_FREE_MIB, clock() + SALPION_HOLD_SECONDS
+        while True:
+            st = memory()
+            why = ("LOCAL_MEMORY_UNKNOWN" if not st.get("available_mib") else
+                   "OS_MEMORY_PRESSURE" if (st.get("os_level") or 0) >= level else
+                   "LOCAL_MEMORY_HOLD" if st["available_mib"] < need else None)
+            if why is None:
+                break
+            if cancelled():
+                raise FleetCancelled()
+            if clock() >= end:
+                return {"ok": False, "error": why, "stage": "start", "memory": {k: st.get(k) for k in ("available_mib", "total_mib", "os_level")},
+                        "needed_mib": need, **base}
+            progress(stage="waiting_for_memory", percent=1)
+            sleep(15)
+        sec["wait"] = round(clock() - t0, 1)
+        ignores = [a[len("--ignore="):] for a in shard["pytest_args"] if a.startswith("--ignore=")]
+        t = clock()
+        repo, tree = _salpion_source(home, commit, list(shard["paths"]) + ignores, cancelled, progress, url=source_url)
+        sec["source"] = round(clock() - t, 1)
+        t = clock()
+        if python:
+            py, how["python"], pyver = python, "given", _py_version(python)
+        else:
+            py, how["python"], pyver = _salpion_python(home, progress)
+        if setup:   # tests: a prepared venv instead of PyPI and the Playwright CDN
+            vpy, reqs, how["venv"] = setup(home, py, repo, params)
+        else:
+            vpy, reqs, how["venv"] = _salpion_venv(home, py, repo, params, cancelled, progress)
+            if "playwright==1.60.0" in params["test_only_deps"]:
+                _salpion_browser(home, vpy, cancelled, progress)
+        sec["setup"] = round(clock() - t, 1)
+        run_dir = home / "runs" / run_id
+        shutil.rmtree(run_dir, ignore_errors=True)
+        run_dir.mkdir(parents=True)
+        started = clock()
+        run = _salpion_pytest(home, repo, vpy, params, run_dir, cancelled, progress, memory, clock, sleep)
+        sec["tests"] = run.pop("seconds")
+        sec["total"] = round(clock() - t0, 1)
+        text = (run_dir / "stdout.log").read_text("utf-8", "replace") if (run_dir / "stdout.log").exists() else ""
+        hit = re.search(r"^=+ slowest[^\n]*durations[^\n]*=+$.*?(?=^=+ |\Z)", text, re.M | re.S)
+        (run_dir / "durations.txt").write_text(hit.group(0) if hit else "", "utf-8")
+        try:
+            counts, rows, fails = _junit_rows(run_dir / "junit.xml")
+        except (OSError, ValueError, SyntaxError):
+            counts, rows, fails = None, [], []
+        pk = _run([str(vpy), "-m", "pip", "list", "--format=json", "--disable-pip-version-check"], timeout=120)
+        try:
+            packages = [{"name": x["name"], "version": x["version"]} for x in json.loads(pk)] if pk else None
+        except (ValueError, KeyError, TypeError):
+            packages = None
+        versions = {x["name"].lower(): x["version"] for x in packages or []}
+        browser = _browser_info(home / "ms-playwright")
+        mem = memory()
+        manifest = {"schema": "rian-salpion-qa-env/1", "repo": SALPION_REPO, "commit": commit, "tree": tree, "shard": shard,
+                    "host": socket.gethostname(), "os": platform.platform(), "macos": platform.mac_ver()[0] or None,
+                    "machine": platform.machine(), "cpu_count": os.cpu_count(), "memory_total_mib": mem.get("total_mib"),
+                    "python": {"version": _py_version(vpy), "source": how.get("python"), "base_version": pyver},
+                    "requirements": reqs, "packages": packages, "browser": browser, "playwright": versions.get("playwright"),
+                    "limits": lim, "env": params["env"], "threads": lim["max_threads"], "priority": "nice 10 (below normal)",
+                    "network": "package index and GitHub during setup only; tests get a closed proxy except loopback",
+                    "not_fetched": SALPION_SPARSE[1:], "started_at": _iso(started), "finished_at": _iso(clock()),
+                    "seconds": sec, "max_rss_mib": run["max_rss_mib"], "max_rss_method": "sum of the run's process group, sampled every 2 s",
+                    "pauses": run["pauses"], "exit_code": run["exit_code"], "stopped": run["stopped"]}
+        result = {"ok": run["stopped"] is None, **({"error": run["stopped"]} if run["stopped"] else {}), **base, "tree": tree,
+                  "exit_code": run["exit_code"], "counts": counts,
+                  "passed": bool(counts) and run["stopped"] is None and run["exit_code"] == 0 and not counts["failed"] and not counts["error"],
+                  "failures": fails[:50], "seconds": sec, "max_rss_mib": run["max_rss_mib"], "paused_seconds": run["paused_seconds"],
+                  "env": {"python": _py_version(vpy), "playwright": versions.get("playwright"), "imageio_ffmpeg": versions.get("imageio-ffmpeg"),
+                          "chromium": (browser or {}).get("version"), "os": platform.platform(), "setup": how},
+                  "kept_on_mac": "~/salpion-mac/runs/" + run_id}
+        _salpion_files(result, run_dir, rows, manifest)
+        return result
+    except _SalpionFail as err:
+        return {"ok": False, "error": err.code, "stage": err.stage, "detail": _clean_detail(err.detail), "seconds": sec, **base}
+    finally:
+        runs = sorted((p for p in (home / "runs").glob("*") if p.is_dir()), key=lambda p: p.stat().st_mtime) if (home / "runs").is_dir() else []
+        for old in runs[:-SALPION_KEEP_RUNS]:
+            shutil.rmtree(old, ignore_errors=True)
+        lock.close()
+
+
 # ------------------------------------------------------------------ owner-run read-only CLI
 SECURITY_PS = r"""
 $o = [ordered]@{}
