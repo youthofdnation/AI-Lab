@@ -232,11 +232,11 @@ class Runner(unittest.TestCase):
         self.assertTrue((repo / "experiments" / "road-cctv" / "probe.json").is_file())
         self.assertFalse((repo / "experiments" / "road-cctv" / "screen.png").exists())
         self.assertFalse((repo / "weights" / "detector.pt").exists())
+        # Listing what the object store holds never triggers a lazy fetch (cat-file -e on a missing blob would).
+        local = git(repo, "cat-file", "--batch-check", "--batch-all-objects").split()
         for name in ("experiments/road-cctv/screen.png", "weights/detector.pt"):
-            blob = git(self.origin, "rev-parse", "HEAD:" + name)
-            have = subprocess.run(["git", "-C", str(repo), "cat-file", "-e", blob], capture_output=True,
-                                  env=dict(os.environ, GIT_NO_LAZY_FETCH="1")).returncode
-            self.assertNotEqual(have, 0, name + " must not be in the Mac's object store")
+            self.assertNotIn(git(self.origin, "rev-parse", "HEAD:" + name), local, name + " must not be in the Mac's object store")
+        self.assertIn(git(self.origin, "rev-parse", "HEAD:experiments/road-cctv/probe.json"), local)
         files = r["files"]
         rows = unpack(files["results.tsv"]).splitlines()
         self.assertEqual(rows[0], "outcome\tseconds\tid")
@@ -254,7 +254,7 @@ class Runner(unittest.TestCase):
         for name in ("junit.xml", "stdout.log", "durations.txt", "env-manifest.json"):
             self.assertTrue((run_dir / name).is_file(), name)
         self.assertFalse((run_dir / "tmp").exists(), "the run's temporary folder is removed")
-        self.assertLess(len(json.dumps(r)), F.SALPION_RESULT_BUDGET + 1)
+        self.assertLessEqual(len(json.dumps(json.dumps(r, ensure_ascii=False))), F.SALPION_RESULT_BUDGET)
         self.assertIn("testing", [p.get("stage") for p in self.progress])
 
     def test_core_style_shard_with_ignores_and_a_second_run_reuses_the_checkout(self):
@@ -302,11 +302,13 @@ class Runner(unittest.TestCase):
         self.assertIn("paused", [p.get("stage") for p in self.progress])
 
     def test_rss_limit_stops_the_whole_group(self):
-        with mock.patch.object(F, "_group_rss_mib", lambda pgid: 99999.0):
-            r = self.run_shard(paths=("tests/test_spawn.py",), sleep=lambda s: time.sleep(1.5))
+        pidfile = self.home / "repo" / ".child_pid"
+        # Over the limit only once the run has started its child process, so the child is part of what gets stopped.
+        with mock.patch.object(F, "_group_rss_mib", lambda pgid: 99999.0 if pidfile.exists() else 10.0):
+            r = self.run_shard(paths=("tests/test_spawn.py",), sleep=lambda s: time.sleep(0.5))
         self.assertEqual((r["ok"], r["error"]), (False, "MAX_RSS_EXCEEDED"))
         self.assertEqual(r["max_rss_mib"], 99999)
-        pid = int((self.home / "repo" / ".child_pid").read_text())
+        pid = int(pidfile.read_text())
         time.sleep(0.5)
         with self.assertRaises(ProcessLookupError, msg="the test run's child process is stopped too"):
             os.kill(pid, 0)
@@ -338,12 +340,22 @@ class ResultBudget(unittest.TestCase):
                     for i in range(20000)]
             (run / "junit.xml").write_bytes(b"<testsuites>" + b"<testcase/>" * 200000 + b"</testsuites>")
             (run / "stdout.log").write_bytes(os.urandom(300000))
-            result = {"ok": True, "failures": [{"id": "x" * 200, "outcome": "failed", "message": "m" * 200}] * 50}
+            # Korean assertion messages: each character costs 6 in the agent's check (JSON string of the JSON text).
+            result = {"ok": True, "failures": [{"id": "x" * 200, "outcome": "failed", "message": "기대값과 다름 " * 25}] * 50}
             F._salpion_files(result, run, rows, {"packages": [{"name": "p%d" % i, "version": "1.0"} for i in range(300)]})
-            self.assertLessEqual(len(json.dumps(result)), F.SALPION_RESULT_BUDGET)
+            text = json.dumps(result, ensure_ascii=False)
+            self.assertLessEqual(len(json.dumps(text)), 90_000, "the agent's MAX_WIRE check")
+            self.assertLessEqual(len(text.encode("utf-8")), 96 * 1024, "the agent's MAX_OUTPUT check")
+            self.assertTrue(result["failures"], "some failures are kept")
             for name in ("results.tsv", "junit.xml", "env-manifest.json", "stdout.log", "durations.txt"):
                 self.assertRegex(result["files"][name]["sha256"], r"^[0-9a-f]{64}$", name)
 
 
 if __name__ == "__main__":
-    unittest.main()
+    outcome = unittest.main(exit=False, verbosity=2).result
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        # Failures as annotations: readable through the public checks API without the (login-only) job log.
+        for case, trace in (outcome.failures + outcome.errors)[:10]:
+            lines = [x.replace("%", "%25").replace("\r", "") for x in trace.strip().splitlines()[-14:]]
+            print("::error title=%s::%s" % (case.id().replace("::", ": "), "%0A".join(lines)), flush=True)
+    sys.exit(0 if outcome.wasSuccessful() else 1)

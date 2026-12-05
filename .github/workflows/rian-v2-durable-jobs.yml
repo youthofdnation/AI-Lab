@@ -49,7 +49,10 @@ jobs:
           python tenant-artifact-agent.test.py -v
           python rian_maintenance.test.py -v
           python install-maintenance-macos.test.py -v
-          python rian_salpion_qa.test.py -v
+      - name: SALPION QA shard runner with a synthetic repository (POSIX runs the real runner)
+        if: always()
+        working-directory: rian-commander/eemf-operator
+        run: python rian_salpion_qa.test.py -v
 
   process-e2e:
     strategy:

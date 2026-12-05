@@ -609,7 +609,7 @@ SALPION_RUN_FLOOR_MIB = 4096    # and never below 4 GiB while it runs (the shard
 SALPION_HOLD_SECONDS = 1800     # longest wait for memory, before the run and in one pause
 SALPION_MIN_DISK_GIB = 6
 SALPION_KEEP_RUNS = 10
-SALPION_RESULT_BUDGET = 80_000  # the agent reports at most ~90 KB per job
+SALPION_RESULT_BUDGET = 86_000  # the agent refuses a result whose JSON, re-encoded as a JSON string, is over 90,000 chars
 _TEST_PATH = re.compile(r"tests(/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}){0,8}")
 _EXPR = re.compile(r"[A-Za-z0-9_ ()\[\].:-]{1,200}")
 _FLAG = re.compile(r"-r[fEsxXpPaA]{1,10}|-q{1,2}|-v{1,2}|-x|--exitfirst|--strict-markers|--tb=(short|long|line|native|no|auto)"
@@ -1020,7 +1020,10 @@ def _salpion_files(result, run_dir, rows, manifest):
     result["files"] = files
 
     def size():
-        return len(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+        # Measured exactly as rian-v2-agent.py run_job does: the UTF-8 bytes (MAX_OUTPUT) and the JSON text re-encoded
+        # as a JSON string (MAX_WIRE), where every quote doubles and each non-ASCII character (Korean messages) costs 6.
+        text = json.dumps(result, ensure_ascii=False)
+        return max(len(text.encode("utf-8")), len(json.dumps(text)))
 
     def entry(name, data):
         files[name] = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
