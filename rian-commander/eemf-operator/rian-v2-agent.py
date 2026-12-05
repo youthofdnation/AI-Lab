@@ -41,7 +41,7 @@ _spec.loader.exec_module(_artifact)
 Client, TransferError = _artifact.Client, _artifact.TransferError
 
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-KNOWN_KINDS = {"mail.sync", "mail.search", "mail.read", "mail.status", "mail.recent", "mail.review_pending", "diag.wait"}
+KNOWN_KINDS = {"storage.inventory", "mail.sync", "mail.search", "mail.read", "mail.status", "mail.recent", "mail.review_pending", "diag.wait"}
 MAX_OUTPUT = 96 * 1024
 # The result travels as an ASCII-escaped JSON string (Korean = 6 bytes/char) inside a
 # request the relay caps at 110,000 bytes, so bound the *wire* size, not the UTF-8 size.
@@ -126,7 +126,10 @@ def validate_local(kind, params, cfg):
         if not re.fullmatch(r"[a-f0-9]{64}", str(mcfg.get("account_fingerprint", ""))):
             raise mail.MailError("MAIL_ACCOUNT_PIN_REQUIRED")
     keys = set(params)
-    if kind == "diag.wait":
+    if kind == "storage.inventory":
+        if keys:
+            raise mail.MailError("INVALID_PARAMS")
+    elif kind == "diag.wait":
         if keys != {"seconds"} or not isinstance(params["seconds"], int) or not 1 <= params["seconds"] <= 900:
             raise mail.MailError("INVALID_PARAMS")
     elif kind == "mail.sync":
@@ -205,7 +208,10 @@ def run_job(job_dir, cfg):
     try:
         validate_local(job["kind"], job["params"], cfg)
         params = job["params"]
-        if job["kind"] == "diag.wait":
+        if job["kind"] == "storage.inventory":
+            from storage_inventory import inventory
+            output = inventory()
+        elif job["kind"] == "diag.wait":
             total = params["seconds"]
             start = time.time()
             for i in range(total):

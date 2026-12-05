@@ -66,7 +66,7 @@ function render(state){
       '<p>대기 중인 읽기 전용 정책이 없습니다. ChatGPT의 기존 MCP에서 최초 정책 요청을 준비하면 이곳에 자동 표시됩니다.</p>')+
     (state.pending_jobs.length?'<h3>작업별 승인 대기</h3>'+state.pending_jobs.map(j=>'<article><p>'+esc(j.device)+' · '+esc(j.label)+
       ' · '+esc(j.state)+'</p><ul>'+j.lines.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul><p><code>'+esc(JSON.stringify(j.params))+
-      '</code></p><button data-action="approve-job" data-id="'+esc(j.job_id)+'">패스키로 이번 작업만 승인</button></article>').join(''):'')+
+      '</code></p><button data-action="approve-job" data-id="'+esc(j.job_id)+'">패스키로 이번 작업만 승인</button>'+(j.kind==='storage.inventory'?'<button data-action="repeat-inventory" data-id="'+esc(j.job_id)+'">동일 장치 저장장치 조회를 24시간 동안 추가 12회 승인</button>':'')+'</article>').join(''):'')+
     '</section><section><h2>활성 권한</h2>'+(state.grants.length?state.grants.map(g=>{
       const p=state.requests.find(x=>x.request_id===g.grant_id);
       return '<article><h3>'+esc(g.device)+' · '+esc(g.account||accountFor(g.grant_id))+'</h3><p>'+esc(g.kind)+' · '+esc(g.state)+
@@ -117,10 +117,10 @@ async function approvePolicy(form){
   notify('정책 등록 완료 · '+result.state+' · grant_id '+result.grant_id+' · 만료 '+when(result.expires_at));
   await refresh(true);
 }
-async function approveJob(id){
+async function approveJob(id,repeat=false){
   if(!available())return;
-  notify('이 작업 하나에 대한 패스키 인증을 시작합니다.');
-  const options=await post('approve/options',{job_id:id});
+  notify(repeat?'동일 장치의 저장장치 조회를 24시간 동안 추가 12회 승인합니다.':'이 작업 하나에 대한 패스키 인증을 시작합니다.');
+  const options=await post('approve/options',{job_id:id,...(repeat?{scope:{repeat_inventory:true}}:{})});
   const response=await webauthn.startAuthentication({optionsJSON:options.optionsJSON});
   const result=await post('approve/verify',{challenge_id:options.challenge_id,response,kind:'approve_job'});
   notify('작업 승인 완료 · '+result.state+' · 작업 ID '+result.jobId);
@@ -145,6 +145,7 @@ center?.addEventListener('click',async event=>{
   button.disabled=true;
   try{
     if(button.dataset.action==='register')await enroll();
+    else if(button.dataset.action==='repeat-inventory')await approveJob(button.dataset.id,true);
     else if(button.dataset.action==='approve-job')await approveJob(button.dataset.id);
     else if(button.dataset.action==='revoke'){
       if(confirm('이 권한을 즉시 철회하시겠습니까?')){

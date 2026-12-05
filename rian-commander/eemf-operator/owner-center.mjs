@@ -94,8 +94,8 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
     device:p.device,client_ref:p.client_ref,account:p.account,account_type:p.account_type,
     requested:p.features,duration:p.duration,max_days:p.max_days,max_messages:p.max_messages,
     replace_policy_id:p.replace_policy_id,scope}));
-  const jobDigest=p=>sha(JSON.stringify({id:p.jobId,tenant:p.tenantId,owner:p.ownerId,device:p.device,
-    kind:p.kind,params:p.params,state:p.state,renewable:p.renewable}));
+  const jobDigest=(p,grant)=>sha(JSON.stringify({id:p.jobId,tenant:p.tenantId,owner:p.ownerId,device:p.device,
+    kind:p.kind,params:p.params,state:p.state,renewable:p.renewable,grant}));
   const authenticationOptions=async credentials=>generateAuthenticationOptions({rpID,userVerification:'required',
     allowCredentials:credentials.map(k=>({id:k.id,transports:k.transports}))});
   const verifyAssertion=async(response,challenge,tenant=null,owner=null)=>{
@@ -181,7 +181,14 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
         const p=queue.approvalPreview(x.job_id);
         if(p.tenantId!==s.tenant||p.ownerId!==s.owner||!(p.state==='AWAITING_APPROVAL'||p.renewable))
           throw Error('APPROVAL_NOT_PENDING');
-        kind='approve_job';requestId=p.jobId;scopeHash=jobDigest(p);
+        let grant;
+        if(x.scope!==undefined){
+          exact(x.scope,['repeat_inventory'],['repeat_inventory']);
+          if(p.kind!=='storage.inventory'||x.scope.repeat_inventory!==true)throw Error('INVALID_APPROVAL_SCOPE');
+          grant={minutes:1440,maxRuns:12};
+          scopeJson=JSON.stringify(grant);
+        }
+        kind='approve_job';requestId=p.jobId;scopeHash=jobDigest(p,grant);
       }
       const options=await authenticationOptions(keys);
       const c=auth.createChallenge({kind,challenge:options.challenge,tenant:s.tenant,owner:s.owner,
@@ -202,8 +209,9 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
         return json(result);
       }
       const p=queue.approvalPreview(c.request_id);
-      if(p.tenantId!==s.tenant||p.ownerId!==s.owner||jobDigest(p)!==c.scope_hash)throw Error('JOB_SCOPE_CHANGED');
-      const result=queue.approve({approver:{tenantId:s.tenant,ownerId:s.owner},jobId:c.request_id});
+      const grant=c.scope_json?JSON.parse(c.scope_json):undefined;
+      if(p.tenantId!==s.tenant||p.ownerId!==s.owner||jobDigest(p,grant)!==c.scope_hash)throw Error('JOB_SCOPE_CHANGED');
+      const result=queue.approve({approver:{tenantId:s.tenant,ownerId:s.owner},jobId:c.request_id,grant:grant??null});
       store.audit(s.tenant,s.owner,c.request_id,'LONG_JOB_APPROVED_WITH_PASSKEY',now());
       return json(result);
     }

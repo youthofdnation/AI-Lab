@@ -97,7 +97,7 @@ function tools(kinds){
     {name:'mail_review_pending',description:'Compare recent Inbox subjects with indexed Sent subjects. Returns review candidates only; an absent Sent index is reported as unknown.',inputSchema:{type:'object',properties:{device:{type:'string'},days:{type:'integer'},limit:{type:'integer'},offset:{type:'integer'},request_key:{type:'string'}},required:['device','days'],additionalProperties:false}}
   ];
   const kindForTool={mail_status:'mail.status',mail_sync:'mail.sync',mail_archive_sync:'mail.sync',mail_search:'mail.search',mail_read:'mail.read',mail_attachment_open:'mail.read',mail_recent:'mail.recent',mail_review_pending:'mail.review_pending'};
-  return [...mailTools.filter(t=>kindNames.includes(kindForTool[t.name])),
+  return [...(kindNames.includes('storage.inventory')?[{name:'rian_v2_storage_inventory',description:'Read disk, partition, mount and volume metadata using the device inventory grant.',inputSchema:{type:'object',properties:{device:{type:'string'},request_key:{type:'string'}},required:['device'],additionalProperties:false}}]:[]),...mailTools.filter(t=>kindNames.includes(kindForTool[t.name])),
     {name:'rian_v2_devices',description:'List this tenant\'s registered PCs and whether each V2 agent is online. Read only.',inputSchema:{type:'object',properties:{},additionalProperties:false}},
     {name:'rian_v2_start_job',description:'Start a bounded remote job and return job_id immediately. mail.sync {days,maxMessages} syncs recent mail; {mode:"full",maxMessages} resumes a separately approved full archive. mail.search returns metadata; mail.read {messageId} returns one selected body; mail.read {messageId,attachmentIndex} returns one selected attachment up to 48KiB only under separately approved attachment policy. Never sends, deletes or moves mail. Duplicate requests return the same job.',
       inputSchema:{type:'object',properties:{device:{type:'string'},kind:{type:'string',enum:kindNames},params:{type:'object'},request_key:{type:'string',pattern:'^[A-Za-z0-9_-]{16,80}$'}},required:['device','kind','params'],additionalProperties:false}},
@@ -158,6 +158,10 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
       const params=Object.fromEntries(fields.filter(k=>args[k]!==undefined).map(k=>[k==='max_messages'?'maxMessages':k==='message_id'?'messageId':k==='attachment_index'?'attachmentIndex':k==='coverage_offset'?'coverageOffset':k==='coverage_limit'?'coverageLimit':k,args[k]]));
       if(name==='mail_archive_sync')params.mode='full';
       return withApproval(queue.request({actor,deviceId:args.device,kind,params,requestKey:args.request_key,clientRef}));
+    }
+    if(name==='rian_v2_storage_inventory' && queue.kinds.names().includes('storage.inventory')){
+      exact(args,['device','request_key'],['device']);
+      return withApproval(queue.request({actor,deviceId:args.device,kind:'storage.inventory',params:{},requestKey:args.request_key,clientRef}));
     }
     if(name==='rian_v2_start_job'){
       exact(args,['device','kind','params','request_key'],['device','kind','params']);
