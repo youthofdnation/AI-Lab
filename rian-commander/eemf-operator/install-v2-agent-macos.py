@@ -133,6 +133,8 @@ def validate_config(config_path, pp, allow_mail=False):
         existing = json.loads(pp["config"].read_text("utf-8"))
         if existing.get("device_id") != device or existing.get("relay_url") != address:
             raise RuntimeError("EXISTING_AGENT_IDENTITY_MISMATCH")
+        if (cfg.get("direct_transfer") or "storage.inventory" in kinds) and not set(existing["allowed_kinds"]).issubset(kinds):
+            raise RuntimeError("EXISTING_AGENT_CAPABILITIES_DIFFER")
     return cfg
 
 

@@ -183,6 +183,10 @@ test('MCP and agent endpoints expose direct control metadata but no file bytes',
   assert.equal((await (await call(f.tokens.source,'GET','/v2/direct-requests/next')).json()).kind,'direct_send');
   const progress=await call(f.tokens.source,'POST','/v2/direct-requests/'+id+'/progress',{bytes:2});
   assert.equal((await progress.json()).progress_bytes,2);
+  const rejectedBody=await call(f.tokens.source,'POST','/v2/direct-requests/'+id+'/progress',{bytes:3,payload:'sample-file-bytes'});
+  assert.notEqual(rejectedBody.status,200);
+  assert.notEqual((await call(f.tokens.source,'POST','/v2/direct-requests/'+id+'/chunk',{payload:'sample-file-bytes'})).status,200);
+  assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM transfers').get().n,0);
   const denied=await call(f.tokens.source,'GET','/v2/direct-requests/'+id+'/active');
   assert.equal(denied.status,404);
   await rpc('rian_v2_cancel_transfer',{request_id:id});
