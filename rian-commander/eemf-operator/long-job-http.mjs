@@ -56,12 +56,25 @@ export function hashApprovalPassword(password,saltHex=randomBytes(16).toString('
   return {salt:saltHex,hash:scryptSync(password,Buffer.from(saltHex,'hex'),32).toString('hex')};
 }
 
+const MAINTENANCE_ACTIONS={status:'agent.status',health:'agent.health',check:'agent.update.check',plan:'agent.update.plan',
+  apply:'agent.update.apply',update_status:'agent.update.status',rollback:'agent.update.rollback'};
+function maintenanceTools(kindNames){
+  if(!kindNames.includes('agent.status'))return [];
+  return [
+    {name:'rian_v2_agent_releases',description:'List the pinned RIAN agent releases (commit, files with SHA-256, kinds to add) the owner may approve for one PC. Read only.',
+      inputSchema:{type:'object',properties:{device:{type:'string'}},required:['device'],additionalProperties:false}},
+    {name:'rian_v2_agent_maintenance',description:'Maintain the RIAN agent on one PC with RIAN Commander itself. action: status | health (read-only reports), check | plan (compare with a pinned release_id, read-only), apply (install that pinned release: back up, verify SHA-256, validate, restart only this agent, wait for reconnection, roll back on failure), update_status | rollback (by update_id). Every job needs one owner approval with a registered passkey in the permission center; none can be pre-approved. No command, path or URL is accepted.',
+      inputSchema:{type:'object',properties:{device:{type:'string'},action:{type:'string',enum:Object.keys(MAINTENANCE_ACTIONS)},
+        release_id:{type:'string'},update_id:{type:'string'},request_key:{type:'string',pattern:'^[A-Za-z0-9_-]{16,80}$'}},
+        required:['device','action'],additionalProperties:false}}
+  ];
+}
 function tools(kinds){
-  const kindNames=kinds.names();
-  return [...(kindNames.includes('storage.inventory')?[{name:'rian_v2_storage_inventory',description:'Read disk, partition, mount and volume metadata using the device inventory grant.',inputSchema:{type:'object',properties:{device:{type:'string'},request_key:{type:'string'}},required:['device'],additionalProperties:false}}]:[]),
+  const kindNames=kinds.names(),workKinds=kindNames.filter(k=>!k.startsWith('agent.'));
+  return [...maintenanceTools(kindNames),...(kindNames.includes('storage.inventory')?[{name:'rian_v2_storage_inventory',description:'Read disk, partition, mount and volume metadata using the device inventory grant.',inputSchema:{type:'object',properties:{device:{type:'string'},request_key:{type:'string'}},required:['device'],additionalProperties:false}}]:[]),
     {name:'rian_v2_devices',description:'List this tenant\'s registered PCs and whether each V2 agent is online. Read only.',inputSchema:{type:'object',properties:{},additionalProperties:false}},
     {name:'rian_v2_start_job',description:'Start a long-running remote job and return job_id IMMEDIATELY (no 28 s limit). If no exact-scope standing grant exists, the result contains approval_url for the owner to approve once in a browser. Kinds: mail.sync {days 1-14, maxMessages 1-1000} merges new mail into the local index with automatic backup; mail.search {query, limit 1-20} returns metadata only; mail.read {messageId} returns ONE selected message body and always needs its own approval'+(kindNames.includes('diag.wait')?'; diag.wait {seconds 1-900} is a synthetic progress-only test job':'')+(kindNames.includes('salpion.worker.start')?'; salpion.worker.status/start/stop {} checks or controls only the locally pinned Mac Nano worker, with separate owner approval for every start/stop':'')+'. Never sends, deletes or moves mail. Re-sending the same request returns the same job (duplicate prevention).',
-      inputSchema:{type:'object',properties:{device:{type:'string'},kind:{type:'string',enum:kindNames},params:{type:'object'},request_key:{type:'string',pattern:'^[A-Za-z0-9_-]{16,80}$'}},required:['device','kind','params'],additionalProperties:false}},
+      inputSchema:{type:'object',properties:{device:{type:'string'},kind:{type:'string',enum:workKinds},params:{type:'object'},request_key:{type:'string',pattern:'^[A-Za-z0-9_-]{16,80}$'}},required:['device','kind','params'],additionalProperties:false}},
     {name:'rian_v2_job_status',description:'Get state, progress and (when finished) the result of a job. wait_seconds (0-20) waits for a change. Never retry a job whose state is RUNNING or UNKNOWN_DO_NOT_RETRY.',
       inputSchema:{type:'object',properties:{job_id:{type:'string'},wait_seconds:{type:'integer',minimum:0,maximum:20}},required:['job_id'],additionalProperties:false}},
     {name:'rian_v2_list_jobs',description:'List recent jobs of this tenant (no results).',inputSchema:{type:'object',properties:{limit:{type:'integer',minimum:1,maximum:50}},additionalProperties:false}},
@@ -100,7 +113,13 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
     // approval form POST (Fetch spec), so the Origin check below rejected every real browser.
     {status,headers:{'content-type':'text/html; charset=utf-8','cache-control':'no-store','referrer-policy':'same-origin','x-content-type-options':'nosniff','content-security-policy':"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}});
   const approvalUrl=id=>publicOrigin+'/v2/approve/'+id;
-  const withApproval=s=>s.state==='AWAITING_APPROVAL'?{...s,approval_url:ownerCenterDevice&&s.device===ownerCenterDevice&&s.kind==='storage.inventory'?publicOrigin+'/v2/permissions':approvalUrl(s.job_id)}:s;
+  // Storage inventory and agent maintenance on the owner-center device are approved there, with a passkey.
+  const centerKind=kind=>kind==='storage.inventory'||kind.startsWith('agent.');
+  const withApproval=s=>s.state==='AWAITING_APPROVAL'?{...s,approval_url:ownerCenterDevice&&s.device===ownerCenterDevice&&centerKind(s.kind)?publicOrigin+'/v2/permissions':approvalUrl(s.job_id)}:s;
+  const passkeyOnlyPage=preview=>page('<h1>권한 관리센터에서 패스키로만 승인할 수 있는 작업입니다</h1>'+
+    '<p>대상 PC: <strong>'+escapeHtml(preview.device)+'</strong><br>작업: <strong>'+escapeHtml(preview.label)+'</strong></p>'+
+    '<p>에이전트 유지보수는 암호로 승인할 수 없습니다. 등록된 패스키로 권한 관리센터에서 1회 승인하세요. 이 화면에서는 아무것도 승인되지 않았습니다.</p>'+
+    (ownerCenterDevice&&preview.device===ownerCenterDevice?'<p><a style="color:#9fcaff" href="/v2/permissions">Google 인증·패스키 권한 관리센터</a></p>':''),403);
   const serviceHost=new URL(publicOrigin).host;
   const approverFor=preview=>approverMap.get(preview.tenantId+'|'+preview.ownerId);
 
@@ -117,9 +136,26 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
       exact(args,['device','request_key'],['device']);
       return withApproval(queue.request({actor,deviceId:args.device,kind:'storage.inventory',params:{},requestKey:args.request_key,clientRef}));
     }
+    if(name==='rian_v2_agent_releases' && queue.kinds.names().includes('agent.status')){
+      exact(args,['device'],['device']);
+      if(typeof args.device!=='string')throw Error('INVALID_ARGUMENTS');
+      directory.assertDevice(actor.tenantId,args.device);  // another tenant's PC reads as NOT_FOUND
+      return {device:args.device,releases:queue.kinds.releasesFor(args.device)};
+    }
+    if(name==='rian_v2_agent_maintenance' && queue.kinds.names().includes('agent.status')){
+      exact(args,['device','action','release_id','update_id','request_key'],['device','action']);
+      const kind=MAINTENANCE_ACTIONS[args.action];
+      if(typeof args.device!=='string'||!kind)throw Error('INVALID_ARGUMENTS');
+      const params=['check','plan','apply'].includes(args.action)?{release_id:args.release_id}:
+        ['update_status','rollback'].includes(args.action)?{update_id:args.update_id}:{};
+      const extra=Object.keys(args).filter(k=>!['device','action','request_key'].includes(k));
+      if(extra.some(k=>!Object.hasOwn(params,k))||Object.keys(params).some(k=>params[k]===undefined))throw Error('INVALID_ARGUMENTS');
+      return withApproval(queue.request({actor,deviceId:args.device,kind,params,requestKey:args.request_key,clientRef}));
+    }
     if(name==='rian_v2_start_job'){
       exact(args,['device','kind','params','request_key',...(queue.fleet?['fleet']:[])],['device','kind','params']);
       if(typeof args.device!=='string')throw Error('INVALID_ARGUMENTS');
+      if(typeof args.kind==='string'&&args.kind.startsWith('agent.'))throw Error('USE_RIAN_V2_AGENT_MAINTENANCE');
       let device=args.device,placement;
       if(queue.fleet&&device==='auto')({device,placement}=placeAuto(queue,actor,args.kind,args.fleet,Math.floor(clock()/1000),args.params));
       const r=withApproval(queue.request({actor,deviceId:device,kind:args.kind,params:args.params,requestKey:args.request_key,clientRef,fleet:queue.fleet?args.fleet??null:null}));
@@ -207,6 +243,7 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
     let form;try{form=new URLSearchParams(new TextDecoder('utf-8',{fatal:true}).decode(await readBody(request,8000)));}catch{return page('<h1>잘못된 승인 양식</h1>',400);}
     let preview;try{preview=queue.approvalPreview(jobId);}catch{return page('<h1>작업을 찾을 수 없습니다.</h1>',404);}
     if(preview.state!=='AWAITING_APPROVAL')return page('<h1>이미 처리되었거나 만료된 승인 요청입니다.</h1><p>현재 상태: '+escapeHtml(preview.state)+'</p>',409);
+    if(preview.passkeyOnly)return passkeyOnlyPage(preview);
     const approver=approverFor(preview);
     if(!approver)return approverMissingPage(preview);
     if(!ticketOK(form.get('ticket'),jobId)){approvalRejected(jobId,'FORM_TICKET_INVALID_OR_EXPIRED');return approvalPage(preview,'승인 양식이 유효하지 않거나 만료되었습니다. 새 양식이 표시되었습니다.',409,form);}
@@ -261,6 +298,7 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
         if(method==='GET'){
           let preview;try{preview=queue.approvalPreview(approveMatch[1]);}catch{return page('<h1>작업을 찾을 수 없습니다.</h1>',404);}
           if(preview.state!=='AWAITING_APPROVAL')return page('<h1>이미 처리되었거나 만료된 승인 요청입니다.</h1><p>현재 상태: '+escapeHtml(preview.state)+'</p>',409);
+          if(preview.passkeyOnly)return passkeyOnlyPage(preview);
           if(!approverFor(preview))return approverMissingPage(preview);
           return approvalPage(preview);
         }

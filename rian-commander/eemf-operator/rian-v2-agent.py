@@ -20,6 +20,7 @@ Durability
   running and retries heartbeats/results with backoff.
 """
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -41,10 +42,14 @@ _artifact = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_artifact)
 Client, TransferError = _artifact.Client, _artifact.TransferError
 
+AGENT_VERSION = "2026.12.05-maint.1"
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 AI_WORKER_KINDS = {"salpion.worker.status", "salpion.worker.start", "salpion.worker.stop"}
 FLEET_KINDS = {"fleet.inventory", "fleet.cpu_bench", "fleet.blob_verify", "dev.test_shard", "fleet.gpu_probe", "youngmin.qlora_probe"} | AI_WORKER_KINDS
-KNOWN_KINDS = {"storage.inventory", "mail.sync", "mail.search", "mail.read", "diag.wait"} | FLEET_KINDS
+# Self-maintenance of this agent (rian_maintenance.py): pinned releases only, never argv or paths.
+MAINT_KINDS = {"agent.status", "agent.health", "agent.update.check", "agent.update.plan",
+               "agent.update.apply", "agent.update.status", "agent.update.rollback"}
+KNOWN_KINDS = {"storage.inventory", "mail.sync", "mail.search", "mail.read", "diag.wait"} | FLEET_KINDS | MAINT_KINDS
 MAX_OUTPUT = 96 * 1024
 # The result travels as an ASCII-escaped JSON string (Korean = 6 bytes/char) inside a
 # request the relay caps at 110,000 bytes, so bound the *wire* size, not the UTF-8 size.
@@ -123,6 +128,12 @@ def validate_local(kind, params, cfg):
     if kind == "storage.inventory":
         if keys:
             raise mail.MailError("INVALID_PARAMS")
+    elif kind in MAINT_KINDS:
+        import rian_maintenance as maint
+        try:
+            maint.validate_params(kind, params, cfg)
+        except maint.MaintenanceError as err:
+            raise mail.MailError(str(err))
     elif kind == "diag.wait":
         if keys != {"seconds"} or not isinstance(params["seconds"], int) or not 1 <= params["seconds"] <= 900:
             raise mail.MailError("INVALID_PARAMS")
@@ -161,7 +172,7 @@ def validate_local(kind, params, cfg):
 
 
 # ------------------------------------------------------------------ runner
-def run_job(job_dir, cfg):
+def run_job(job_dir, cfg, config_path=None):
     job_dir = Path(job_dir)
     job = read_json(job_dir / "job.json")
     stop = threading.Event()
@@ -238,6 +249,17 @@ def run_job(job_dir, cfg):
         elif job["kind"] == "storage.inventory":
             from storage_inventory import inventory
             output = inventory()
+        elif job["kind"] in MAINT_KINDS:
+            import rian_maintenance as maint
+            if not config_path:
+                raise mail.MailError("CONFIG_PATH_REQUIRED")
+            try:
+                # An update restarts the supervisor; this detached runner keeps going and the
+                # restarted supervisor reports the result from the journal.
+                output = maint.run(job["kind"], params, cfg, config_path, Path(__file__).resolve(), job["jobId"],
+                                   KNOWN_KINDS, progress, version=AGENT_VERSION)
+            except maint.MaintenanceError as err:
+                raise mail.MailError(str(err))
         elif job["kind"] == "diag.wait":
             total = params["seconds"]
             start = time.time()
@@ -339,6 +361,14 @@ def single_instance(state_dir):
     return handle
 
 
+def maintenance_marker(state_dir, name, value):
+    """agent-started / agent-online: how an update runner sees the restarted agent reach the server."""
+    try:
+        write_json(private_dir(Path(state_dir) / "maintenance") / (name + ".json"), value)
+    except OSError:
+        pass  # a marker must never stop the supervisor
+
+
 class Supervisor:
     def __init__(self, cfg, config_path, client):
         # Absolute: the detached runner starts in the job directory, where a relative path breaks.
@@ -352,6 +382,12 @@ class Supervisor:
         # Runners started by THIS supervisor are its children: they must be reaped, or a runner that
         # died without a result stays a zombie that pid_running() reports as alive forever.
         self.children, self.exited = {}, set()
+        self.online_marked = 0.0
+
+    def online(self):
+        if time.time() - self.online_marked >= 5:
+            self.online_marked = time.time()
+            maintenance_marker(self.state, "agent-online", {"pid": os.getpid(), "at": self.online_marked})
 
     def reap(self):
         for job_id, proc in list(self.children.items()):
@@ -382,6 +418,7 @@ class Supervisor:
 
     def claim(self):
         reply = self.client.request("POST", "/v2/agent/claim", {"deviceId": self.cfg["device_id"]})
+        self.online()
         job = reply.get("job")
         if not job:
             return None
@@ -447,6 +484,7 @@ class Supervisor:
         progress = read_json(job_dir / "progress.json") or {}
         try:
             reply = self.client.request("POST", path + "/heartbeat", {"leaseToken": job["leaseToken"], "progress": progress})
+            self.online()
             if reply.get("cancel"):
                 (job_dir / "cancel").write_text(str(reply.get("reason") or "CANCEL"))
         except TransferError as err:
@@ -468,6 +506,8 @@ class Supervisor:
 
     def loop(self, poll_seconds=5, max_seconds=None):
         started = time.time()
+        maintenance_marker(self.state, "agent-started", {"pid": os.getpid(), "at": started, "version": AGENT_VERSION,
+                                                         "agent_sha256": hashlib.sha256(Path(__file__).resolve().read_bytes().replace(b"\r\n", b"\n")).hexdigest()})
         log("AGENT_STARTED", device=self.cfg["device_id"], recovered=len(self.active()))
         while max_seconds is None or time.time() - started < max_seconds:
             try:
@@ -508,7 +548,7 @@ def main(argv=None):
     a = p.parse_args(argv)
     cfg = load_config(a.config)
     if a.command == "run-job":
-        return run_job(a.job_dir, cfg)
+        return run_job(a.job_dir, cfg, str(Path(a.config).resolve()))
     if a.command == "status":
         return status(cfg)
     lock = single_instance(cfg["state_dir"])

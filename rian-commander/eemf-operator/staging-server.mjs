@@ -10,9 +10,9 @@ import {TenantDirectory,OwnerTransferApproval} from './tenant-artifact-core.mjs'
 import {DurableTenantArtifactBroker} from './durable-tenant-artifacts.mjs';
 import {createStagingArtifactHandler} from './tenant-artifact-http.mjs';
 import {LongJobQueue} from './durable-long-jobs.mjs';
-import {LongJobKinds} from './long-job-kinds.mjs';
+import {LongJobKinds,AGENT_KIND_NAMES,validateAgentReleases} from './long-job-kinds.mjs';
 import {createLongJobHandler} from './long-job-http.mjs';
-import {FleetPolicy,STORAGE_METADATA} from './fleet-policy.mjs';
+import {FleetPolicy,STORAGE_METADATA,AGENT_MAINTENANCE} from './fleet-policy.mjs';
 
 const LIMIT=110000;
 function parseJson(text,label){
@@ -61,6 +61,19 @@ export function stagingConfigFromEnv(env){
       cfg.googleOwner={email:g.email,clientId:g.clientId,clientSecret:g.clientSecret,deviceId,tenantId:owners[0].tenantId,ownerId:owners[0].ownerId};
     }
   }else if(env.RIAN_STAGE_GOOGLE_OWNER_JSON)throw Error('MAC_OWNER_CENTER_NOT_ENABLED');
+  // RIAN agent self-maintenance: pinned releases only, approved with a passkey in the permission
+  // center, so it is enabled only for the device that center serves.
+  if(env.RIAN_STAGE_AGENT_MAINTENANCE==='1'){
+    const deviceId=env.RIAN_STAGE_AGENT_MAINTENANCE_DEVICE;
+    if(!cfg.fleetPolicy||!deviceId||cfg.macOwnerCenterDevice!==deviceId)throw Error('AGENT_MAINTENANCE_REQUIRES_OWNER_CENTER');
+    const member=cfg.fleetPolicy.devices?.find(d=>d.id===deviceId);
+    if(!member||member.status!=='ACTIVE'||!Array.isArray(member.allowedKinds)||!Array.isArray(member.dataClasses))
+      throw Error('AGENT_MAINTENANCE_DEVICE_NOT_ACTIVE');
+    cfg.agentReleases=validateAgentReleases(parseJson(env.RIAN_STAGE_AGENT_RELEASES_JSON||'[]','AGENT_RELEASES'));
+    if(cfg.agentReleases.some(r=>r.device!==deviceId))throw Error('AGENT_RELEASE_DEVICE_MISMATCH');
+    member.allowedKinds=[...new Set([...member.allowedKinds,...AGENT_KIND_NAMES])];
+    member.dataClasses=[...new Set([...member.dataClasses,AGENT_MAINTENANCE])];
+  }else if(env.RIAN_STAGE_AGENT_RELEASES_JSON)throw Error('AGENT_MAINTENANCE_NOT_ENABLED');
   return cfg;
 }
 
@@ -87,7 +100,8 @@ export function createStagingService({store,config,ownerCenterFactory=null,clock
     // Optional per-device allowlist: RIAN_STAGE_DEVICES_JSON [{id,tenantId,allowedKinds:["diag.wait"]}]
     const deviceKinds=new Map((config.devices||[]).filter(d=>d&&d.allowedKinds!==undefined).map(d=>[d.id,d.allowedKinds]));
     const allowFleet=config.fleetPolicy!==undefined;
-    const kinds=new LongJobKinds({allowStorageInventory:config.allowStorageInventory===true,allowDiagnostics:config.allowDiagnostics===true,allowFleet});
+    const kinds=new LongJobKinds({allowStorageInventory:config.allowStorageInventory===true,allowDiagnostics:config.allowDiagnostics===true,allowFleet,
+      agentReleases:config.agentReleases??null});
     let fleet=null;
     if(allowFleet){
       fleet=new FleetPolicy(config.fleetPolicy,{knownKinds:new Set(kinds.names())});

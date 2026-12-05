@@ -73,22 +73,37 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
   const session=request=>{const s=auth.session(cookie(request,'__Host-rian_owner'));return s&&isOwner(s.tenant,s.owner)?s:null;};
   const actor=s=>directory.ownerFromVerifiedSession(s.tenant,s.owner);
   const passkeys=s=>auth.credentials(s.tenant,s.owner);
+  // Storage inventory and the RIAN agent's own maintenance (agent.*) on this one device only.
+  const centerKind=kind=>kind==='storage.inventory'||kind.startsWith('agent.');
+  const CENTER_KINDS="(kind='storage.inventory' OR kind LIKE 'agent.%')";
   const storagePreview=(jobId,s)=>{
     const p=queue.approvalPreview(jobId);
     if(p.tenantId!==s.tenant||p.ownerId!==s.owner||p.device!==deviceId||
-       p.kind!=='storage.inventory'||p.state!=='AWAITING_APPROVAL')throw Error('APPROVAL_NOT_PENDING');
+       !centerKind(p.kind)||p.state!=='AWAITING_APPROVAL')throw Error('APPROVAL_NOT_PENDING');
     return p;
+  };
+  /** "Current version" for a release approval: the newest agent.status/check result of this device. */
+  const currentLines=(a,p)=>{
+    if(!p.params?.release)return [];
+    const latest=['agent.status','agent.update.check','agent.update.plan'].map(kind=>queue.latestSucceeded({actor:a,deviceId,kind}))
+      .filter(Boolean).sort((x,y)=>y.finished-x.finished)[0];
+    if(!latest)return ['현재 설치본: 아직 조회 결과 없음 (agent.status 또는 agent.update.check를 먼저 실행하면 여기에 표시)'];
+    const files=latest.result?.files||latest.result?.installed||{};
+    const when=new Date(latest.finished*1000).toLocaleString('ko-KR',{timeZone:'Asia/Seoul'});
+    return ['현재 설치본 (최근 조회 '+when+' 한국시간)',...Object.entries(p.params.release.files).map(([n,h])=>
+      '현재 '+n+' · '+(files[n]?'SHA-256 '+files[n]+(files[n]===h?' (대상과 같음)':' → 위 대상으로 교체'):'없음 → 새로 설치'))];
   };
   const summary=s=>{
     const a=actor(s);
-    const pendingJobs=store.db.prepare("SELECT id FROM long_jobs WHERE tenant=? AND owner=? AND device=? AND kind='storage.inventory' AND state='AWAITING_APPROVAL' ORDER BY created DESC LIMIT 50")
+    const pendingJobs=store.db.prepare(`SELECT id FROM long_jobs WHERE tenant=? AND owner=? AND device=? AND ${CENTER_KINDS} AND state='AWAITING_APPROVAL' ORDER BY created DESC LIMIT 50`)
       .all(s.tenant,s.owner,deviceId).map(x=>queue.approvalPreview(x.id)).filter(p=>p.state==='AWAITING_APPROVAL');
     const audit=store.db.prepare('SELECT object_id,action,ts FROM audit WHERE tenant=? AND actor=? ORDER BY id DESC LIMIT 80').all(s.tenant,s.owner);
-    const jobs=store.db.prepare("SELECT id AS job_id,device,kind,state,created AS created_at,finished AS finished_at,outcome FROM long_jobs WHERE tenant=? AND owner=? AND device=? AND kind='storage.inventory' ORDER BY created DESC LIMIT 30").all(s.tenant,s.owner,deviceId);
+    const jobs=store.db.prepare(`SELECT id AS job_id,device,kind,state,created AS created_at,finished AS finished_at,outcome FROM long_jobs WHERE tenant=? AND owner=? AND device=? AND ${CENTER_KINDS} ORDER BY created DESC LIMIT 30`).all(s.tenant,s.owner,deviceId);
     return {owner:s.owner,tenant:s.tenant,device:deviceId,session_expires_at:s.expires_at,auth_method:s.method,
       passkeys:passkeys(s).map(k=>({id:k.id,id_suffix:k.id.slice(-8),created_at:k.created})),
       grants:queue.listGrants(a).filter(g=>g.device===deviceId&&g.kind==='storage.inventory'),
-      pending_jobs:pendingJobs.map(p=>({job_id:p.jobId,device:p.device,kind:p.kind,label:p.label,lines:p.lines,params:p.params,state:p.state,grantable:p.grantable,expires_at:p.approvalExpiresAt})),
+      pending_jobs:pendingJobs.map(p=>({job_id:p.jobId,device:p.device,kind:p.kind,label:p.label,lines:[...currentLines(a,p),...p.lines],
+        params:p.params,state:p.state,grantable:p.grantable,expires_at:p.approvalExpiresAt})),
       jobs,audit};
   };
   const jobDigest=(p,grant)=>{
@@ -174,7 +189,7 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       let grant=null;
       if(x.scope!==undefined){
         exact(x.scope,['repeat_inventory'],['repeat_inventory']);
-        if(!p.grantable||x.scope.repeat_inventory!==true)throw Error('INVALID_APPROVAL_SCOPE');
+        if(p.kind!=='storage.inventory'||!p.grantable||x.scope.repeat_inventory!==true)throw Error('INVALID_APPROVAL_SCOPE');
         grant={minutes:1440,maxRuns:12};
       }
       const options=await authenticationOptions(keys);
@@ -189,7 +204,7 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       await verifyAssertion(x.response,c.challenge,s.tenant,s.owner);
       const p=storagePreview(c.request_id,s),grant=JSON.parse(c.scope_json);
       if(jobDigest(p,grant)!==c.scope_hash)throw Error('JOB_SCOPE_CHANGED');
-      const result=queue.approve({approver:{tenantId:s.tenant,ownerId:s.owner},jobId:c.request_id,grant});
+      const result=queue.approve({approver:{tenantId:s.tenant,ownerId:s.owner},jobId:c.request_id,grant,method:'passkey'});
       store.audit(s.tenant,s.owner,c.request_id,'LONG_JOB_APPROVED_WITH_PASSKEY',now());
       return json(result);
     }
@@ -257,8 +272,8 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
     if(method==='GET'&&path==='/v2/permissions/app.js')return new Response(CLIENT,{headers:{'content-type':'text/javascript; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'}});
     const s=session(request);
     if(method==='GET'&&path==='/v2/permissions'){
-      return html(s?'<main><h1>RIAN Commander Mac 저장장치 권한 관리센터</h1><p class="muted">지정된 장치의 저장장치 메타데이터 조회만 승인합니다. 파일 전송 또는 다른 작업의 권한은 변경하지 않습니다.</p><div id="notice" role="status"></div><div id="center"></div></main>':
-        '<main><h1>RIAN Commander Mac 저장장치 권한 관리센터</h1><section><p>최초 소유자 인증 후 패스키를 등록할 수 있습니다. 이후 Windows Hello, Touch ID 또는 호환 모바일 인증으로 로그인하고 승인합니다.</p>'+
+      return html(s?'<main><h1>RIAN Commander Mac 권한 관리센터</h1><p class="muted">지정된 장치의 저장장치 메타데이터 조회와 RIAN 에이전트 유지보수(고정 커밋·SHA-256 업데이트, 매회 패스키 1회 승인)만 승인합니다. 파일 전송 또는 다른 작업의 권한은 변경하지 않습니다.</p><div id="notice" role="status"></div><div id="center"></div></main>':
+        '<main><h1>RIAN Commander Mac 권한 관리센터</h1><section><p>최초 소유자 인증 후 패스키를 등록할 수 있습니다. 이후 Windows Hello, Touch ID 또는 호환 모바일 인증으로 로그인하고 승인합니다.</p>'+
         (googleOwner?'<p><a href="/v2/permissions/google/start">휴대폰 Google 계정으로 소유자 확인</a></p>':'')+
         '<form method="POST" action="/v2/permissions/login"><label for="password">소유자 복구 암호</label><input id="password" name="password" type="password" minlength="16" autocomplete="current-password" required><button type="submit">암호로 최초 인증 또는 복구</button></form><p>등록된 패스키가 있다면 아래 버튼을 사용하세요.</p><button id="passkey-login" type="button">패스키로 로그인</button><p id="notice" role="status"></p></section></main>');
     }

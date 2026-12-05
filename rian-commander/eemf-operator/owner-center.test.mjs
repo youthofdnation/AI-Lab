@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os';
 import {TenantDirectory} from './tenant-artifact-core.mjs';
 import {StagingSqlite} from './staging-sqlite.mjs';
 import {LongJobQueue} from './durable-long-jobs.mjs';
-import {LongJobKinds} from './long-job-kinds.mjs';
+import {LongJobKinds,AGENT_KIND_NAMES} from './long-job-kinds.mjs';
 import {hashApprovalPassword} from './long-job-http.mjs';
 import {createOwnerCenter} from './owner-center.mjs';
 import {OwnerCenterStore} from './owner-center-store.mjs';
@@ -42,7 +42,7 @@ function syntheticPasskey(){
     }
   };
 }
-function fixture(t,clock=()=>Date.now()){
+function fixture(t,clock=()=>Date.now(),{agentReleases=null}={}){
   const dir=mkdtempSync(join(tmpdir(),'rian-owner-center-'));
   const filename=join(dir,'stage.db'),storageKey=randomBytes(32).toString('hex');
   const tokens=['oa','ob','aa','ab'].map(()=>randomBytes(40).toString('base64url'));
@@ -51,8 +51,8 @@ function fixture(t,clock=()=>Date.now()){
   const devices=[{id:'pcA',tenantId:'A'},{id:'pcB',tenantId:'B'}];
   const directory=new TenantDirectory({principals,devices});
   const store=new StagingSqlite({filename,encryptionKeyHex:storageKey});
-  const queue=new LongJobQueue({directory,store,clock,kinds:new LongJobKinds({allowStorageInventory:true,allowDiagnostics:true}),
-    deviceKinds:{pcA:['storage.inventory','diag.wait'],pcB:['storage.inventory']}});
+  const queue=new LongJobQueue({directory,store,clock,kinds:new LongJobKinds({allowStorageInventory:true,allowDiagnostics:true,agentReleases}),
+    deviceKinds:{pcA:['storage.inventory','diag.wait',...(agentReleases?AGENT_KIND_NAMES:[])],pcB:['storage.inventory']}});
   const pw='synthetic-center-owner-password-'+randomBytes(6).toString('hex');
   const approvers=[{tenantId:'A',ownerId:'oa',...hashApprovalPassword(pw)},
     {tenantId:'B',ownerId:'ob',...hashApprovalPassword('different-synthetic-owner-password')}];
@@ -69,8 +69,59 @@ function fixture(t,clock=()=>Date.now()){
     assert.equal(response.status,303);
     return response.headers.get('set-cookie').split(';')[0];
   };
-  return {store,queue,directory,center,oa,ob,get,post,login,pw,secret,filename,storageKey,approvers,principals,devices,clock};
+  return {store,queue,directory,center,oa,ob,get,post,login,pw,secret,filename,storageKey,approvers,principals,devices,clock,tokens};
 }
+async function passkeySession(f,passkey){
+  const passwordCookie=await f.login();
+  const options=await (await f.post('/v2/permissions/api/register/options',{},passwordCookie)).json();
+  const registered=await f.post('/v2/permissions/api/register/verify',{challenge_id:options.challenge_id,
+    response:passkey.registration(options.optionsJSON.challenge)},passwordCookie);
+  assert.equal(registered.status,200,await registered.clone().text());
+  const login=await f.post('/v2/permissions/api/login/options',{}),loginOptions=await login.json();
+  const loggedIn=await f.post('/v2/permissions/api/login/verify',{challenge_id:loginOptions.challenge_id,
+    response:passkey.assertion(loginOptions.optionsJSON.challenge,1)},login.headers.get('set-cookie').split(';')[0]);
+  assert.equal(loggedIn.status,200,await loggedIn.clone().text());
+  return loggedIn.headers.get('set-cookie').split(';')[0];
+}
+
+test('agent maintenance: one fresh passkey approval per job, current and target files shown, no repeat scope',async t=>{
+  const release={id:'mac-agent-test',device:'pcA',platform:'darwin',repo:'youthofdnation/AI-Lab',commit:'c'.repeat(40),
+    base_path:'rian-commander/eemf-operator',files:{'rian-v2-agent.py':'1'.repeat(64),'rian_maintenance.py':'2'.repeat(64)},add_kinds:['storage.inventory']};
+  const f=fixture(t,()=>Date.now(),{agentReleases:[release]}),passkey=syntheticPasskey();
+  const cookie=await passkeySession(f,passkey);
+  // A finished agent.status is what the approval screen shows as the current version.
+  const status=f.queue.request({actor:f.oa,deviceId:'pcA',kind:'agent.status',params:{}});
+  f.queue.approve({approver:{tenantId:'A',ownerId:'oa'},jobId:status.job_id,method:'passkey'});
+  const agent=f.directory.authenticate('Bearer '+f.tokens[2]);
+  const claimed=f.queue.claim({actor:agent,deviceId:'pcA'}).job;
+  f.queue.complete({actor:agent,jobId:claimed.jobId,leaseToken:claimed.leaseToken,outcome:'SUCCEEDED',exitCode:0,
+    output:JSON.stringify({ok:true,files:{'rian-v2-agent.py':'9'.repeat(64),'rian_mail_index.py':'8'.repeat(64)}})});
+  const apply=f.queue.request({actor:f.oa,deviceId:'pcA',kind:'agent.update.apply',params:{release_id:'mac-agent-test'}});
+  const state=await (await f.get('/v2/permissions/api/state',cookie)).json();
+  const pending=state.pending_jobs.find(j=>j.job_id===apply.job_id);
+  assert.ok(pending,'maintenance jobs of this device are listed for approval');
+  assert.equal(pending.grantable,false);
+  assert.ok(pending.lines.some(l=>l.startsWith('현재 설치본 (최근 조회')));
+  assert.ok(pending.lines.includes('현재 rian-v2-agent.py · SHA-256 '+'9'.repeat(64)+' → 위 대상으로 교체'));
+  assert.ok(pending.lines.includes('현재 rian_maintenance.py · 없음 → 새로 설치'));
+  assert.ok(pending.lines.includes('파일 rian-v2-agent.py · SHA-256 '+'1'.repeat(64)));
+  assert.ok(pending.lines.some(l=>l.startsWith('롤백:'))&&pending.lines.some(l=>l.startsWith('영향 범위:')));
+  assert.equal((await f.post('/v2/permissions/api/approve/options',{job_id:apply.job_id,scope:{repeat_inventory:true}},cookie)).status,400);
+  const options=await (await f.post('/v2/permissions/api/approve/options',{job_id:apply.job_id},cookie)).json();
+  const verify=assertion=>f.post('/v2/permissions/api/approve/verify',{challenge_id:options.challenge_id,kind:'approve_job',response:assertion},cookie);
+  assert.equal((await verify(passkey.assertion(options.optionsJSON.challenge,2,{uv:false}))).status,400,'user verification required');
+  const fresh=await (await f.post('/v2/permissions/api/approve/options',{job_id:apply.job_id},cookie)).json();
+  const approved=await f.post('/v2/permissions/api/approve/verify',{challenge_id:fresh.challenge_id,kind:'approve_job',
+    response:passkey.assertion(fresh.optionsJSON.challenge,2)},cookie);
+  assert.equal(approved.status,200,await approved.clone().text());
+  assert.equal((await approved.json()).state,'QUEUED');
+  assert.equal(f.queue.listGrants(f.oa).length,0,'never a standing grant for maintenance');
+  const again=await f.post('/v2/permissions/api/approve/verify',{challenge_id:fresh.challenge_id,kind:'approve_job',
+    response:passkey.assertion(fresh.optionsJSON.challenge,3)},cookie);
+  assert.equal(again.status,409,'the same approval cannot be replayed');
+  const audit=(await (await f.get('/v2/permissions/api/state',cookie)).json()).audit;
+  assert.ok(audit.some(a=>a.object_id===apply.job_id&&a.action==='LONG_JOB_APPROVED_WITH_PASSKEY'));
+});
 
 test('fixed permission center is opt-in, and only targets the designated storage device',async t=>{
   const f=fixture(t);
@@ -83,7 +134,7 @@ test('fixed permission center is opt-in, and only targets the designated storage
   assert.equal((await fetch(root+'/v2/permissions?utm_source=chatgpt.com',{redirect:'manual'})).status,303);
   assert.equal((await fetch(root+'/v2/permissions/api/state')).status,401);
   assert.equal((await fetch(root+'/v2/permissions?utm_source=other',{redirect:'manual'})).status,404);
-  assert.match(await (await fetch(root+'/v2/permissions')).text(),/Mac 저장장치 권한 관리센터/);
+  assert.match(await (await fetch(root+'/v2/permissions')).text(),/Mac 권한 관리센터/);
   assert.equal((await fetch(root+'/v2/permissions/vendor.js')).status,200);
   const health=await (await fetch(root+'/health')).json();
   assert.equal(health.macOwnerCenter,true);assert.equal(health.googleBootstrap,false);

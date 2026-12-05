@@ -18,7 +18,9 @@
  * reserved by that device's active jobs. Stale or missing inventory means "do not place here".
  */
 export const STORAGE_METADATA = 'storage_metadata';
-export const DATA_CLASSES = Object.freeze(['public', 'synthetic', 'private', STORAGE_METADATA]);
+// Self-maintenance of the RIAN agent itself (agent.* kinds): never pooled with workload data.
+export const AGENT_MAINTENANCE = 'agent_maintenance';
+export const DATA_CLASSES = Object.freeze(['public', 'synthetic', 'private', STORAGE_METADATA, AGENT_MAINTENANCE]);
 export const DEFAULT_RAM_RESERVE_MIB = 2048;
 const STATUS = new Set(['ACTIVE', 'QUARANTINED']);
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
@@ -100,6 +102,7 @@ export class FleetPolicy {
     if (d.status === 'QUARANTINED' && !this.#quarantineKinds.has(kind)) throw Error('DEVICE_QUARANTINED');
     if (!d.allowedKinds.includes(kind)) throw Error('KIND_NOT_ALLOWED_FOR_DEVICE');
     if ((kind === 'storage.inventory') !== (dataClass === STORAGE_METADATA)) throw Error('DATA_CLASS_NOT_ALLOWED');
+    if (kind.startsWith('agent.') !== (dataClass === AGENT_MAINTENANCE)) throw Error('DATA_CLASS_NOT_ALLOWED');
     if (!d.dataClasses.includes(dataClass) || (dataClass === 'private' && !d.privateDataApproved)) throw Error('DATA_CLASS_NOT_ALLOWED');
     if (needsGpu && d.gpuSlots < 1) throw Error('NO_GPU_SLOT');
     return d;

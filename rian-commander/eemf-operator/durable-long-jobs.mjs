@@ -146,7 +146,7 @@ export class LongJobQueue {
     // A kind's own data class is the floor: a caller cannot relabel private work as synthetic.
     const declaredClass=spec.dataClass??'private';
     const dataClass=r.dataClass===undefined?declaredClass:r.dataClass;
-    if((kind==='storage.inventory'||spec.dataClass==='private') && dataClass!==declaredClass)throw Error('INVALID_FLEET_REQUEST');
+    if((kind==='storage.inventory'||kind.startsWith('agent.')||spec.dataClass==='private') && dataClass!==declaredClass)throw Error('INVALID_FLEET_REQUEST');
     this.#fleet.assertDispatchable(deviceId,kind,{needsGpu,dataClass});
     // Work units: the kind knows its size (e.g. hash units); the caller may only state it for kinds that do not.
     const units=typeof spec.workUnits==='function'?spec.workUnits(params):n(r.workUnits,1,1,1_000_000);
@@ -276,13 +276,16 @@ export class LongJobQueue {
     if(j.state==='AWAITING_APPROVAL'&&j.approval_expires<=now){this.reap();return this.approvalPreview(jobId);}
     const kind=this.#kinds.get(j.kind),params=this.#params(j);
     return {jobId:j.id,tenantId:j.tenant,ownerId:j.owner,device:j.device,kind:j.kind,label:kind.label,lines:kind.describe(params),params,
-      state:j.state,approvalExpiresAt:j.approval_expires,maxRuntimeSeconds:kind.maxRuntimeSeconds,grantable:this.#grantAllowed(j,kind),lockGroup:kind.lockGroup};
+      state:j.state,approvalExpiresAt:j.approval_expires,maxRuntimeSeconds:kind.maxRuntimeSeconds,grantable:this.#grantAllowed(j,kind),
+      passkeyOnly:kind.passkeyOnly===true,lockGroup:kind.lockGroup};
   }
   /**
    * The approval HTTP handler calls this only after verifying the tenant owner's
-   * password. `approver` is {tenantId, ownerId} from that verification, never from the request body.
+   * password, the permission center only after a fresh passkey assertion (method 'passkey').
+   * `approver` is {tenantId, ownerId} from that verification, never from the request body.
+   * Kinds marked passkeyOnly (agent self-maintenance) refuse every other approval method.
    */
-  approve({approver,jobId,grant=null}){
+  approve({approver,jobId,grant=null,method=null}){
     if(!approver||typeof approver.tenantId!=='string'||typeof approver.ownerId!=='string')throw Error('ACCESS_DENIED');
     const now=this.#now(),db=this.#db();
     return this.#store.transaction(()=>{
@@ -291,6 +294,7 @@ export class LongJobQueue {
       if(!j||j.tenant!==approver.tenantId||j.owner!==approver.ownerId)throw Error('JOB_NOT_FOUND');
       if(j.state!=='AWAITING_APPROVAL')throw Error('APPROVAL_NOT_PENDING');
       const kind=this.#kinds.get(j.kind);
+      if(kind.passkeyOnly===true&&method!=='passkey')throw Error('PASSKEY_APPROVAL_REQUIRED');
       let grantId=null;
       if(grant!==null){
         if(!this.#grantAllowed(j,kind))throw Error('GRANT_NOT_ALLOWED_FOR_KIND');

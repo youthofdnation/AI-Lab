@@ -11,7 +11,7 @@
  * ID per read, metadata-only search). No kind can send, delete or move mail.
  */
 import {createHash} from 'node:crypto';
-import {STORAGE_METADATA} from './fleet-policy.mjs';
+import {STORAGE_METADATA,AGENT_MAINTENANCE} from './fleet-policy.mjs';
 import {planOutlookOperation} from './outlook-ops-scope.mjs';
 
 const sha=x=>createHash('sha256').update(x).digest('hex');
@@ -164,15 +164,94 @@ const FLEET_KINDS={
 };
 export const FLEET_KIND_NAMES=Object.freeze(Object.keys(FLEET_KINDS));
 
+/**
+ * Self-maintenance of the RIAN agent (rian_maintenance.py on the PC). The server never sends a URL,
+ * path or command: only a pinned release from staging configuration (repository, 40-hex commit, agent
+ * file names with SHA-256, kinds to add) or an update id. Every one needs the owner's passkey in the
+ * permission center, once per job: none is grantable and the password approval page refuses them.
+ */
+export const AGENT_KIND_NAMES=Object.freeze(['agent.status','agent.health','agent.update.check','agent.update.plan',
+  'agent.update.apply','agent.update.status','agent.update.rollback']);
+const AGENT_FILES=new Set(['rian-v2-agent.py','rian_maintenance.py','rian_mail_index.py','tenant-artifact-agent.py',
+  'storage_inventory.py','rian_fleet_tasks.py','rian_ai_worker.py','youngmin_qlora_measure.py']);
+const RELEASE_KEYS='add_kinds,base_path,commit,device,files,id,platform,repo';
+const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** Pinned agent releases from configuration, rebuilt in a fixed key order (they become job params). */
+export function validateAgentReleases(raw){
+  if(!Array.isArray(raw)||raw.length>20)throw Error('INVALID_AGENT_RELEASES');
+  const ids=new Set();
+  return Object.freeze(raw.map(r=>{
+    if(!r||typeof r!=='object'||Array.isArray(r)||Object.keys(r).sort().join(',')!==RELEASE_KEYS)throw Error('INVALID_AGENT_RELEASES');
+    if(typeof r.id!=='string'||!/^[a-z0-9][a-z0-9.-]{2,63}$/.test(r.id)||ids.has(r.id))throw Error('INVALID_AGENT_RELEASES');
+    ids.add(r.id);
+    if(typeof r.device!=='string'||!/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(r.device)||!['darwin','win32'].includes(r.platform))throw Error('INVALID_AGENT_RELEASES');
+    if(r.repo!=='youthofdnation/AI-Lab'||r.base_path!=='rian-commander/eemf-operator')throw Error('AGENT_RELEASE_SOURCE_NOT_ALLOWED');
+    if(typeof r.commit!=='string'||!/^[0-9a-f]{40}$/.test(r.commit))throw Error('INVALID_AGENT_RELEASES');
+    const names=r.files&&typeof r.files==='object'&&!Array.isArray(r.files)?Object.keys(r.files).sort():[];
+    if(!names.length||names.length>AGENT_FILES.size||names.some(n=>!AGENT_FILES.has(n)||typeof r.files[n]!=='string'||!/^[0-9a-f]{64}$/.test(r.files[n])))
+      throw Error('AGENT_RELEASE_FILES_NOT_ALLOWED');
+    if(!Array.isArray(r.add_kinds)||r.add_kinds.length>32||new Set(r.add_kinds).size!==r.add_kinds.length||
+      r.add_kinds.some(k=>typeof k!=='string'||!/^[a-z][a-z0-9_.]{2,63}$/.test(k)))throw Error('INVALID_AGENT_RELEASES');
+    return Object.freeze({id:r.id,device:r.device,platform:r.platform,repo:r.repo,commit:r.commit,base_path:r.base_path,
+      files:Object.freeze(Object.fromEntries(names.map(n=>[n,r.files[n]]))),add_kinds:Object.freeze([...r.add_kinds])});
+  }));
+}
+
+function agentKinds(releases){
+  const release=(p,deviceId)=>{
+    exactKeys(p,['release_id']);
+    const r=releases.find(x=>x.id===p.release_id&&x.device===deviceId);
+    if(!r)throw Error('AGENT_RELEASE_NOT_ALLOWED');
+    return {release:r};
+  };
+  const updateId=p=>{exactKeys(p,['update_id']);if(typeof p.update_id!=='string'||!UUID.test(p.update_id))throw Error('INVALID_PARAMS');return {update_id:p.update_id};};
+  const none=p=>{exactKeys(p,[]);return {};};
+  const base={lockGroup:'agent-maintenance',dataClass:AGENT_MAINTENANCE,grantable:false,passkeyOnly:true,ramMiB:64,gpu:false,maxRuntimeSeconds:180,leaseSeconds:60};
+  const restartTarget=r=>r.platform==='darwin'?'이 PC의 RIAN 에이전트 LaunchAgent(company.rian.commander.v2.agent)만':'Windows 예약 작업 재시작은 아직 지원하지 않음 (PC가 거부)';
+  const releaseLines=r=>['대상 PC: '+r.device+' ('+r.platform+')','릴리스: '+r.id+' · 고정 커밋 '+r.commit+' ('+r.repo+')',
+    ...Object.entries(r.files).map(([n,h])=>'파일 '+n+' · SHA-256 '+h),
+    'PC 허용 작업 추가: '+(r.add_kinds.length?r.add_kinds.join(', '):'없음')];
+  return {
+    'agent.status':{...base,label:'RIAN 에이전트 상태 조회 (설치 파일 SHA-256·지원 작업·실행 상태, 읽기 전용)',validate:none,
+      describe:()=>['설치된 에이전트 파일의 SHA-256, 지원·허용 작업, LaunchAgent 상태, 최근 업데이트 기록만 조회','장치 토큰·메일·설정 값은 반환하지 않으며 아무것도 바꾸지 않음']},
+    'agent.health':{...base,label:'RIAN 에이전트 정상 여부 점검 (읽기 전용)',validate:none,
+      describe:()=>['에이전트 자체 status 검사(설정·모듈·메일 색인 개수), LaunchAgent 상태, 마지막 서버 연결 시각만 확인','아무것도 바꾸지 않음']},
+    'agent.update.check':{...base,label:'RIAN 에이전트 업데이트 확인 (설치본과 고정 릴리스 해시 비교, 읽기 전용)',validate:release,
+      describe:p=>[...releaseLines(p.release),'설치본 파일 해시와 비교만 하며 아무것도 바꾸지 않음']},
+    'agent.update.plan':{...base,label:'RIAN 에이전트 업데이트 계획 (변경 파일·재시작·백업·롤백 확인, 읽기 전용)',validate:release,
+      describe:p=>[...releaseLines(p.release),'재시작 대상: '+restartTarget(p.release),'바뀌는 파일·추가 작업·실행 중 작업 수만 보고하며 아무것도 바꾸지 않음']},
+    'agent.update.apply':{...base,label:'RIAN 에이전트 업데이트 적용 (고정 커밋·SHA-256, 매회 패스키 1회 승인)',maxRuntimeSeconds:900,leaseSeconds:240,validate:release,
+      describe:p=>[...releaseLines(p.release),
+        '재시작 대상: '+restartTarget(p.release),
+        '사전 검증: 다운로드한 파일의 SHA-256 일치와 새 에이전트 자체 status 검사를 통과해야만 교체, 다른 작업이 실행 중이면 시작하지 않음',
+        '백업: 기존 에이전트 파일과 agent.json을 PC 안 state/maintenance/backups/<이 작업 ID>에 저장',
+        '롤백: 재시작 후 새 에이전트가 서버에 다시 연결되지 않거나 검사에 실패하면 자동 복구, 성공 후에도 agent.update.rollback(별도 패스키 승인)으로 복구',
+        '영향 범위: agent.json은 허용 작업 추가 외에 그대로. 장치 토큰·OAuth·패스키·메일 색인·승인 정책은 변경하지 않고 SALPION 워커·Ollama·MLX·학습 프로세스는 종료하지 않음',
+        '1회 승인 전용 (반복 승인 불가)']},
+    'agent.update.status':{...base,label:'RIAN 에이전트 업데이트 진행 기록 조회 (읽기 전용)',validate:updateId,
+      describe:p=>['업데이트 '+p.update_id+'의 단계별 기록과 결과만 조회']},
+    'agent.update.rollback':{...base,label:'RIAN 에이전트 이전 버전 복구 (매회 패스키 1회 승인)',maxRuntimeSeconds:900,leaseSeconds:240,validate:updateId,
+      describe:p=>['업데이트 '+p.update_id+' 직전에 PC 안에 저장한 에이전트 파일과 agent.json으로 복구',
+        '현재 파일이 그 업데이트 직후와 다르면 복구하지 않음 (더 나중 변경을 덮어쓰지 않음)',
+        '복구 전 현재 상태도 다시 백업하고, 재시작 후 재연결·검사에 실패하면 자동으로 되돌림','재시작 대상: 이 PC의 RIAN 에이전트만','1회 승인 전용 (반복 승인 불가)']}
+  };
+}
+
 export class LongJobKinds {
   #kinds;
-  constructor({allowStorageInventory=false,allowDiagnostics=false,allowFleet=false}={}){
+  #releases;
+  constructor({allowStorageInventory=false,allowDiagnostics=false,allowFleet=false,agentReleases=null}={}){
+    this.#releases=agentReleases===null?null:validateAgentReleases(agentReleases);
     this.#kinds=new Map(Object.entries({...MAIL_KINDS,...(allowStorageInventory ? {
       'storage.inventory': {label:'저장장치 메타데이터 조회',lockGroup:'storage-inventory',maxRuntimeSeconds:180,dataClass:STORAGE_METADATA,
         leaseSeconds:60,grantable:true,validate(params){exactKeys(params,[]);return {};},
         describe:()=>['물리 디스크, 파티션, 마운트된 볼륨의 식별자·파일시스템·용량·암호화 상태 조회']}
-    }:{}),...(allowDiagnostics===true?DIAG_KINDS:{}),...(allowFleet===true?FLEET_KINDS:{})}));
+    }:{}),...(allowDiagnostics===true?DIAG_KINDS:{}),...(allowFleet===true?FLEET_KINDS:{}),
+      ...(this.#releases?agentKinds(this.#releases):{})}));
   }
+  /** Releases the owner may approve for one device (configuration only). */
+  releasesFor(deviceId){return this.#releases?this.#releases.filter(r=>r.device===deviceId):[];}
   names(){return [...this.#kinds.keys()];}
   get(kind){
     const k=typeof kind==='string'?this.#kinds.get(kind):undefined;
@@ -182,7 +261,7 @@ export class LongJobKinds {
   /** Returns the canonical (re-built, never caller-owned) params and their exact spec hash. */
   canonical(deviceId,kind,params){
     const k=this.get(kind);
-    const safe=k.validate(params);
+    const safe=k.validate(params,deviceId);
     const ordered=Object.fromEntries(Object.keys(safe).sort().map(x=>[x,safe[x]]));
     return {kind:k,params:ordered,specSha:sha(JSON.stringify(['rian-long-job-v1',deviceId,kind,ordered]))};
   }

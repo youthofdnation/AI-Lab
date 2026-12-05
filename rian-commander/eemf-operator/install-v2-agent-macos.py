@@ -20,9 +20,11 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 LABEL = "company.rian.commander.v2.agent"
-FILES = ("storage_inventory.py", "rian-v2-agent.py", "rian_mail_index.py", "tenant-artifact-agent.py", "rian_fleet_tasks.py", "rian_ai_worker.py", "youngmin_qlora_measure.py")
+FILES = ("storage_inventory.py", "rian-v2-agent.py", "rian_mail_index.py", "tenant-artifact-agent.py", "rian_fleet_tasks.py", "rian_ai_worker.py", "youngmin_qlora_measure.py", "rian_maintenance.py")
 AI_KINDS = {"salpion.worker.status", "salpion.worker.start", "salpion.worker.stop"}
-KINDS = {"storage.inventory", "diag.wait", "mail.sync", "mail.search", "mail.read", "fleet.inventory"} | AI_KINDS
+MAINT_KINDS = {"agent.status", "agent.health", "agent.update.check", "agent.update.plan",
+               "agent.update.apply", "agent.update.status", "agent.update.rollback"}
+KINDS = {"storage.inventory", "diag.wait", "mail.sync", "mail.search", "mail.read", "fleet.inventory"} | AI_KINDS | MAINT_KINDS
 # launchd respawn delay. The agent heartbeats every <=15 s against a 45 s lease, so a
 # double restart costs at most ~15 s + THROTTLE_SECONDS; 30 s left almost no margin.
 THROTTLE_SECONDS = 10
