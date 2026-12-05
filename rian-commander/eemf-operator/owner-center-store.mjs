@@ -71,6 +71,11 @@ export class OwnerCenterStore {
       return row;
     });
   }
+  /** True when this browser flow started a passkey login within the last 15 minutes (diagnostics only). */
+  loginFlowSeen(flowSha){
+    return !!this.#db().prepare("SELECT 1 FROM passkey_challenges WHERE kind='login' AND flow_sha=? AND created>?")
+      .get(flowSha,this.#now()-900);
+  }
   credentials(tenant,owner){
     return this.#db().prepare("SELECT * FROM passkey_credentials WHERE tenant=? AND owner=? AND rp_id=? AND status='ACTIVE' ORDER BY created")
       .all(tenant,owner,this.#rpID).map(row=>this.#credential(row));

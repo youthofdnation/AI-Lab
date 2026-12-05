@@ -114,7 +114,7 @@ export function createStagingService({store,config,ownerCenterFactory=null,clock
     if(config.macOwnerCenterDevice){
       if(typeof ownerCenterFactory!=='function')throw Error('MAC_OWNER_CENTER_FACTORY_REQUIRED');
       ownerCenter=ownerCenterFactory({store,queue:jobs,directory,approvers:config.approvers,publicOrigin:config.publicOrigin,
-        formSecret:config.formSecret,deviceId:config.macOwnerCenterDevice,googleOwner:config.googleOwner,clock});
+        formSecret:config.formSecret,deviceId:config.macOwnerCenterDevice,googleOwner:config.googleOwner,clock,log});
     }
     jobHandler=createLongJobHandler({directory,queue:jobs,approvers:config.approvers,publicOrigin:config.publicOrigin,formSecret:config.formSecret,ownerCenterDevice:ownerCenter?config.macOwnerCenterDevice:null,clock});
     ownerApprovals=ownerApprovalCoverage(config.principals,config.approvers);

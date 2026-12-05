@@ -311,3 +311,73 @@ test('real WebAuthn registration, login, exact scope approval, client-bound gran
     response:passkey.assertion(laterOptions.optionsJSON.challenge,3)},later.headers.get('set-cookie').split(';')[0])).status,400);
 
 });
+
+test('passkey ceremonies wait four minutes and every option says how long its challenge lives',async t=>{
+  const f=fixture(t),passkey=syntheticPasskey(),passwordCookie=await f.login();
+  const register=await (await f.post('/v2/permissions/api/register/options',{},passwordCookie)).json();
+  const login=await (await f.post('/v2/permissions/api/login/options',{})).json();
+  const cookie=await passkeySession(f,passkey);
+  const job=f.queue.request({actor:f.oa,deviceId:'pcA',kind:'storage.inventory',params:{}});
+  const approve=await (await f.post('/v2/permissions/api/approve/options',{job_id:job.job_id},cookie)).json();
+  for(const options of [register,login,approve]){
+    assert.equal(options.optionsJSON.timeout,240000,'SimpleWebAuthn would otherwise default to 60 s');
+    assert.ok(options.expires_in>=299&&options.expires_in<=300,'the browser timeout stays inside the challenge lifetime');
+  }
+  assert.equal(approve.optionsJSON.userVerification,'required');
+  assert.match(await (await f.get('/v2/permissions',cookie)).text(),/<p id="poll" class="muted" aria-live="polite"><\/p>/);
+});
+
+test('approval status lets the page recheck a failed, cancelled or timed-out ceremony',async t=>{
+  const f=fixture(t),passkey=syntheticPasskey(),cookie=await passkeySession(f,passkey);
+  const job=f.queue.request({actor:f.oa,deviceId:'pcA',kind:'storage.inventory',params:{}});
+  const status=(id=job.job_id,c=cookie)=>f.post('/v2/permissions/api/approve/status',{job_id:id},c);
+  const before=await (await status()).json();
+  assert.deepEqual([before.state,before.awaiting,before.approved,before.approved_with_passkey],['AWAITING_APPROVAL',true,false,false]);
+  const options=await (await f.post('/v2/permissions/api/approve/options',{job_id:job.job_id},cookie)).json();
+  const approved=await f.post('/v2/permissions/api/approve/verify',{challenge_id:options.challenge_id,kind:'approve_job',
+    response:passkey.assertion(options.optionsJSON.challenge,2)},cookie);
+  assert.equal(approved.status,200,await approved.clone().text());
+  const after=await (await status()).json();
+  assert.deepEqual([after.state,after.awaiting,after.approved,after.approved_with_passkey],['QUEUED',false,true,true]);
+  assert.equal(typeof after.approved_at,'number');
+  const foreign=f.queue.request({actor:f.ob,deviceId:'pcB',kind:'storage.inventory',params:{}});
+  assert.equal((await (await status(foreign.job_id)).json()).error,'JOB_NOT_FOUND','another owner\'s job is not even confirmed to exist');
+  const diag=f.queue.request({actor:f.oa,deviceId:'pcA',kind:'diag.wait',params:{seconds:1}});
+  assert.equal((await (await status(diag.job_id)).json()).error,'JOB_NOT_FOUND','only jobs this center approves');
+  assert.equal((await status('not-a-job')).status,400);
+  assert.equal((await status(job.job_id,'')).status,401);
+  assert.equal((await f.post('/v2/permissions/api/approve/status',{job_id:job.job_id,extra:1},cookie)).status,400);
+});
+
+test('browser diagnostics are strict enumerations, owner-bound, readable by the owner and rate limited',async t=>{
+  const logged=[];
+  const f=fixture(t),cookie=await f.login();
+  const center=createOwnerCenter({deviceId:'pcA',store:f.store,queue:f.queue,directory:f.directory,approvers:f.approvers,
+    publicOrigin:origin,formSecret:f.secret,log:x=>logged.push(x)});
+  const job=f.queue.request({actor:f.oa,deviceId:'pcA',kind:'storage.inventory',params:{}});
+  const good={phase:'approve',outcome:'failed',step:'ceremony',class:'not_allowed',error:'NotAllowedError',
+    code:'ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY',attachment:'unknown',ms:61234,hidden:1,os:'android',browser:'chrome',
+    mobile:true,inapp:false,uvpa:true,hybrid:null,job_id:job.job_id};
+  const diag=(body,c=cookie)=>center(new Request(origin+'/v2/permissions/api/diag',{method:'POST',
+    headers:{origin,'content-type':'application/json',...(c?{cookie:c}:{})},body:JSON.stringify(body)}));
+  assert.equal((await diag(good)).status,200);
+  const entry=(await (await f.get('/v2/permissions/api/state',cookie)).json()).passkey_log[0];
+  assert.equal(entry.action,'PASSKEY_CLIENT_APPROVE_FAILED');
+  assert.equal(entry.detail,'job='+job.job_id.slice(0,8)+';class=not_allowed;error=NotAllowedError;code=ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY;'+
+    'step=ceremony;ms=61234;hidden=1;device=android/chrome/mobile;attach=unknown;uvpa=1;hybrid=?');
+  assert.deepEqual(logged,['RIAN_PASSKEY_CLIENT '+JSON.stringify({action:entry.action,detail:entry.detail})]);
+  for(const bad of [{...good,os:'Mozilla/5.0 (Linux; Android 14)'},{...good,ms:-1},{...good,hidden:51},{...good,outcome:'succeeded'},
+    {...good,code:'free text'},{...good,class:'none',error:'None',code:''},{...good,uvpa:'yes'},{...good,job_id:'x'}])
+    assert.equal((await (await diag(bad)).json()).error,'INVALID_DIAG',JSON.stringify(bad));
+  assert.equal((await (await diag({...good,user_agent:'Mozilla/5.0'})).json()).error,'INVALID_BODY');
+  const foreign=f.queue.request({actor:f.ob,deviceId:'pcB',kind:'storage.inventory',params:{}});
+  assert.equal((await (await diag({...good,job_id:foreign.job_id})).json()).error,'JOB_NOT_FOUND');
+  assert.equal((await diag(good,'')).status,401,'an approval report needs the owner session');
+  const {job_id,...loginReport}={...good,phase:'login'};
+  assert.equal((await diag(loginReport,'')).status,403,'a login report needs a login this browser started');
+  const started=await f.post('/v2/permissions/api/login/options',{});
+  assert.equal((await diag(loginReport,started.headers.get('set-cookie').split(';')[0])).status,200);
+  let limited=0;
+  for(let i=0;i<25;i++)if((await diag(good)).status===429)limited++;
+  assert.equal(limited,6,'20 reports per session in 10 minutes');
+});
