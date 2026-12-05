@@ -30,6 +30,30 @@ test('releases come only from configuration, pinned to the repository, commit, a
   assert.throws(()=>validateAgentReleases([release(),release()]),/INVALID_AGENT_RELEASES/,'duplicate ids');
 });
 
+test('a release may carry the PC\'s local exec policy: checked like on the PC and shown on the approval screen',()=>{
+  const policy={roots:['/Users/o/work','/Volumes/Samsung2TB/projects'],shells:['zsh','bash'],max_timeout_seconds:3600,allow_stdin:true,max_parallel:4};
+  const enable=release({id:'mac-agent-exec-b',files:{'rian_exec.py':'3'.repeat(64)},add_kinds:['exec.run','file.read'],exec_policy:policy});
+  const [r]=validateAgentReleases([enable]);
+  assert.deepEqual(Object.keys(r),['id','device','platform','repo','commit','base_path','files','add_kinds','exec_policy']);
+  assert.deepEqual(r.exec_policy,policy);
+  for(const [p,code] of [[{...policy,roots:['/']},/EXEC_POLICY_ROOT_TOO_BROAD/],[{...policy,roots:['/Users']},/EXEC_POLICY_ROOT_TOO_BROAD/],
+    [{...policy,roots:['/System/Library/x']},/EXEC_POLICY_ROOT_TOO_BROAD/],[{...policy,roots:['/Volumes/']},/EXEC_POLICY_ROOT_TOO_BROAD/],
+    [{...policy,roots:['work']},/INVALID_EXEC_POLICY/],[{...policy,roots:['/Users/o/work/../..']},/INVALID_EXEC_POLICY/],
+    [{...policy,shells:['powershell']},/INVALID_EXEC_POLICY/],[{...policy,max_timeout_seconds:0},/INVALID_EXEC_POLICY/],
+    [{...policy,network:true},/INVALID_EXEC_POLICY/],[{roots:policy.roots},/INVALID_EXEC_POLICY/]])
+    assert.throws(()=>validateAgentReleases([{...enable,exec_policy:p}]),code,JSON.stringify(p));
+  const {exec_policy,...noPolicy}=enable;
+  assert.throws(()=>validateAgentReleases([noPolicy]),/EXEC_POLICY_REQUIRED_FOR_EXEC_KINDS/);
+  const win={...policy,roots:['D:\\work'],shells:['powershell','cmd']};
+  assert.deepEqual(validateAgentReleases([release({platform:'win32',add_kinds:['exec.run'],exec_policy:win})])[0].exec_policy.shells,['powershell','cmd']);
+  for(const root of ['C:\\','c:/','C:\\Program Files\\x','C:\\Users\\'])
+    assert.throws(()=>validateAgentReleases([release({platform:'win32',add_kinds:['exec.run'],exec_policy:{...win,roots:[root]}})]),/EXEC_POLICY_ROOT_TOO_BROAD/,root);
+  const kinds=new LongJobKinds({agentReleases:[enable]});
+  const lines=kinds.get('agent.update.apply').describe(kinds.canonical('pcA','agent.update.apply',{release_id:'mac-agent-exec-b'}).params).join('\n');
+  for(const s of ['⚠ 이 PC의 원격 실행을 켬','/Users/o/work, /Volumes/Samsung2TB/projects','셸 zsh, bash','명령 최대 60분','실행 중 입력 허용','동시 실행 4개','토큰 폴더는 파일 도구로 열 수 없음'])
+    assert.ok(lines.includes(s),s);
+});
+
 test('maintenance kinds expand a release id for their own device only, are never grantable and need a passkey',()=>{
   const kinds=new LongJobKinds({agentReleases:[release(),release({id:'other-pc-release',device:'pcB'})]});
   for(const k of AGENT_KIND_NAMES){

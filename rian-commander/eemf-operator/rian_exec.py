@@ -76,6 +76,7 @@ RULES = (
     ("dangerous", "SYSTEM_PACKAGE_CHANGE", r"\bbrew\s+(?:install|uninstall|upgrade|remove|reinstall)\b|\bnpm\s+(?:i|install|uninstall|update)\b[^\n]*\s(?:-g|--global)\b|\b(?:winget|choco|scoop)\s+(?:install|uninstall|upgrade)\b|\b(?:apt|apt-get|dnf|yum|pacman|zypper)\s+(?:install|remove|purge|upgrade|-s)\b|\bsoftwareupdate\b"),
     ("dangerous", "NETWORK_CONFIG_CHANGE", r"\bnetsh\b|\bpfctl\b|\biptables\b|\bufw\b|\broute\s+(?:add|delete|change)\b|\bnetworksetup\s+-set|\bscutil\s+--set\b|\bset-netfirewall\w*\b|\bnew-netfirewallrule\b"),
     ("dangerous", "PERSISTENT_ENVIRONMENT", r"\bsetx\b|>>?\s*[^\s]*\.(?:zshrc|bashrc|bash_profile|zprofile|profile)\b|\[environment\]::setenvironmentvariable"),
+    ("dangerous", "AGENT_STATE_ACCESS", r"rian-commander-v2|\bagent\.json\b|\bdevice[-_]?token\b|\.rian[-_]?token"),
 )
 _COMPILED = tuple((level, code, re.compile(rx, re.IGNORECASE)) for level, code, rx in RULES)
 
@@ -106,6 +107,41 @@ def default_shells():
     return list(WINDOWS_SHELLS) if os.name == "nt" else ["zsh", "bash", "sh"]
 
 
+BROAD_EXACT = {"posix": ("/", "/users", "/volumes", "/applications", "/opt", "/home"), "nt": ("c:\\users",)}
+SYSTEM_UNDER = {"posix": ("/system", "/library", "/usr", "/bin", "/sbin", "/etc", "/private", "/var", "/dev", "/cores", "/proc", "/sys", "/boot", "/root"),
+                "nt": ("c:\\windows", "c:\\program files", "c:\\program files (x86)", "c:\\programdata")}
+
+
+def root_too_broad(root):
+    """A filesystem root, a system folder or the all-users folder would make the directory rules meaningless."""
+    family = "nt" if os.name == "nt" else "posix"
+    r = root.rstrip("\\/")
+    sep = "\\" if family == "nt" else "/"
+    if family == "nt":
+        r = r.replace("/", "\\")
+        if re.fullmatch(r"[A-Za-z]:", r):
+            return True
+    elif not r:
+        return True
+    low = r.lower()
+    return low in BROAD_EXACT[family] or any(low == s or low.startswith(s + sep) for s in SYSTEM_UNDER[family])
+
+
+def protected(cfg):
+    """What the file tools and working directories never reach, whatever the roots: this agent's code,
+    its state and configuration, and its device token. Returns (directories, files)."""
+    dirs, files = {_real(str(Path(__file__).resolve().parent))}, set()
+    if cfg.get("state_dir"):
+        state = _real(cfg["state_dir"])
+        dirs.add(state)
+        base = os.path.dirname(state)
+        if os.path.exists(os.path.join(base, "agent.json")):
+            dirs.add(base)
+    if cfg.get("token_file"):
+        files.add(_real(cfg["token_file"]))
+    return sorted(dirs), sorted(files)
+
+
 def local_policy(cfg):
     """The device owner's local policy: required for any exec kind (fail closed)."""
     p = cfg.get("exec")
@@ -115,6 +151,8 @@ def local_policy(cfg):
     if not isinstance(roots, list) or not 1 <= len(roots) <= 16 or not all(
             isinstance(r, str) and 0 < len(r) <= MAX_PATH and "\x00" not in r and os.path.isabs(r) for r in roots):
         raise ExecError("EXEC_POLICY_INVALID")
+    if any(root_too_broad(r) for r in roots):
+        raise ExecError("EXEC_POLICY_ROOT_TOO_BROAD")
     shells = p.get("shells", default_shells())
     supported = set(default_shells())
     if not isinstance(shells, list) or not shells or not set(shells) <= supported:
@@ -157,7 +195,9 @@ def effective_roots(policy, scope):
     return narrowed
 
 
-def confine(path, roots, must_exist=True):
+def confine(path, roots, must_exist=True, guard=((), ()), ancestors=False):
+    """`guard` is protected(cfg). With ancestors=True (listing, searching, moving a folder) a folder that
+    contains the protected locations is refused too, since the operation would reach into them."""
     if not isinstance(path, str) or not path or len(path) > MAX_PATH or "\x00" in path or "\n" in path:
         raise ExecError("INVALID_PATH")
     if not os.path.isabs(path):
@@ -165,6 +205,10 @@ def confine(path, roots, must_exist=True):
     real = os.path.realpath(path)
     if not any(_within(real, root) for root in roots):
         raise ExecError("PATH_OUTSIDE_ALLOWED_ROOTS")
+    dirs, files = guard
+    if any(_within(real, d) or (ancestors and _within(d, real)) for d in dirs) or \
+            any(os.path.normcase(real) == os.path.normcase(f) or (ancestors and _within(f, real)) for f in files):
+        raise ExecError("PATH_PROTECTED")  # the agent's own code, state, configuration or device token
     if must_exist and not os.path.exists(real):
         raise ExecError("PATH_NOT_FOUND")
     return real
@@ -328,7 +372,7 @@ def run_command(params, cfg, scope, approval, job_dir, cancelled, progress, dead
         raise ExecError("TIMEOUT_ABOVE_LOCAL_LIMIT")
     if want_stdin and (not policy["allow_stdin"] or (scope and "input" not in (scope.get("capabilities") or []))):
         raise ExecError("STDIN_NOT_ALLOWED")
-    cwd = confine(params["cwd"], effective_roots(policy, scope))
+    cwd = confine(params["cwd"], effective_roots(policy, scope), guard=protected(cfg))
     if not os.path.isdir(cwd):
         raise ExecError("CWD_NOT_A_DIRECTORY")
     argv, env = _launch(shell, command)
@@ -546,9 +590,9 @@ def _decode(data):
 def file_op(kind, params, cfg, scope):
     policy = local_policy(cfg)
     check_scope(kind, scope)
-    roots = effective_roots(policy, scope)
+    roots, g = effective_roots(policy, scope), protected(cfg)
     if kind == "file.read":
-        path = confine(params["path"], roots)
+        path = confine(params["path"], roots, guard=g)
         if not os.path.isfile(path):
             raise ExecError("NOT_A_FILE")
         size = os.path.getsize(path)
@@ -573,14 +617,14 @@ def file_op(kind, params, cfg, scope):
                 "total_lines": len(lines), "offset": start, "lines_returned": len(chosen), "text": "".join(chosen),
                 "truncated": start + len(chosen) < len(lines)}
     if kind == "file.info":
-        path = confine(params["path"], roots)
+        path = confine(params["path"], roots, guard=g)
         st = os.stat(path)
         info = {"ok": True, "path": path, "type": "dir" if os.path.isdir(path) else "file", "size": st.st_size, "modified": int(st.st_mtime)}
         if info["type"] == "file" and st.st_size <= MAX_HASH_FILE:
             info["sha256"] = _sha_file(path)
         return info
     if kind == "file.list":
-        path = confine(params["path"], roots)
+        path = confine(params["path"], roots, guard=g, ancestors=True)
         depth = params.get("depth", 1)
         if not isinstance(depth, int) or not 1 <= depth <= 3:
             raise ExecError("INVALID_PARAMS")
@@ -606,14 +650,14 @@ def file_op(kind, params, cfg, scope):
                 dirs[:] = []
         return {"ok": True, "path": path, "entries": entries, "truncated": False}
     if kind == "file.search":
-        return _search(confine(params["root"], roots), params)
+        return _search(confine(params["root"], roots, guard=g, ancestors=True), params)
     if kind == "file.mkdir":
-        path = confine(params["path"], roots, must_exist=False)
+        path = confine(params["path"], roots, must_exist=False, guard=g)
         os.makedirs(path, exist_ok=True)
         return {"ok": True, "path": path}
     if kind == "file.move":
-        src = confine(params["from"], roots)
-        dst = confine(params["to"], roots, must_exist=False)
+        src = confine(params["from"], roots, guard=g, ancestors=True)
+        dst = confine(params["to"], roots, must_exist=False, guard=g)
         if any(os.path.normcase(src) == os.path.normcase(r) for r in roots):
             raise ExecError("CANNOT_MOVE_ALLOWED_ROOT")
         if os.path.lexists(dst):
@@ -623,9 +667,9 @@ def file_op(kind, params, cfg, scope):
         shutil.move(src, dst)
         return {"ok": True, "from": src, "to": dst}
     if kind == "file.write":
-        return _write(confine(params["path"], roots, must_exist=False), params)
+        return _write(confine(params["path"], roots, must_exist=False, guard=g), params)
     if kind == "file.edit":
-        return _edit(confine(params["path"], roots), params)
+        return _edit(confine(params["path"], roots, guard=g), params)
     raise ExecError("INVALID_PARAMS")
 
 

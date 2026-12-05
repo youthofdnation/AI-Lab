@@ -25,7 +25,9 @@ export const RULES=Object.freeze([
   ['dangerous','DESTRUCTIVE_GIT',String.raw`\bgit\s+push\b[^\n]*(?:--force|\s-f\b)|\bgit\s+reset\s+--hard\b|\bgit\s+clean\b[^\n]*\s-[a-z]*f|\bgit\s+branch\s+-d\b|\bgit\s+filter-(?:branch|repo)\b`],
   ['dangerous','SYSTEM_PACKAGE_CHANGE',String.raw`\bbrew\s+(?:install|uninstall|upgrade|remove|reinstall)\b|\bnpm\s+(?:i|install|uninstall|update)\b[^\n]*\s(?:-g|--global)\b|\b(?:winget|choco|scoop)\s+(?:install|uninstall|upgrade)\b|\b(?:apt|apt-get|dnf|yum|pacman|zypper)\s+(?:install|remove|purge|upgrade|-s)\b|\bsoftwareupdate\b`],
   ['dangerous','NETWORK_CONFIG_CHANGE',String.raw`\bnetsh\b|\bpfctl\b|\biptables\b|\bufw\b|\broute\s+(?:add|delete|change)\b|\bnetworksetup\s+-set|\bscutil\s+--set\b|\bset-netfirewall\w*\b|\bnew-netfirewallrule\b`],
-  ['dangerous','PERSISTENT_ENVIRONMENT',String.raw`\bsetx\b|>>?\s*[^\s]*\.(?:zshrc|bashrc|bash_profile|zprofile|profile)\b|\[environment\]::setenvironmentvariable`]
+  ['dangerous','PERSISTENT_ENVIRONMENT',String.raw`\bsetx\b|>>?\s*[^\s]*\.(?:zshrc|bashrc|bash_profile|zprofile|profile)\b|\[environment\]::setenvironmentvariable`],
+  // A command touching the agent's own install, configuration or device token never runs through a session.
+  ['dangerous','AGENT_STATE_ACCESS',String.raw`rian-commander-v2|\bagent\.json\b|\bdevice[-_]?token\b|\.rian[-_]?token`]
 ].map(([level,code,source])=>Object.freeze([level,code,source])));
 const COMPILED=RULES.map(([level,code,source])=>[level,code,new RegExp(source,'i')]);
 

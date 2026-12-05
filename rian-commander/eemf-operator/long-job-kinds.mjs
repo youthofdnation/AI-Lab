@@ -180,9 +180,39 @@ export const FLEET_KIND_NAMES=Object.freeze(Object.keys(FLEET_KINDS));
  */
 export const AGENT_KIND_NAMES=Object.freeze(['agent.status','agent.health','agent.update.check','agent.update.plan',
   'agent.update.apply','agent.update.status','agent.update.rollback']);
-const AGENT_FILES=new Set(['rian-v2-agent.py','rian_maintenance.py','rian_mail_index.py','tenant-artifact-agent.py',
+const AGENT_FILES=new Set(['rian-v2-agent.py','rian_maintenance.py','rian_exec.py','rian_mail_index.py','tenant-artifact-agent.py',
   'storage_inventory.py','rian_fleet_tasks.py','rian_ai_worker.py','youngmin_qlora_measure.py']);
 const RELEASE_KEYS='add_kinds,base_path,commit,device,files,id,platform,repo';
+const RELEASE_KEYS_WITH_POLICY='add_kinds,base_path,commit,device,exec_policy,files,id,platform,repo';
+const PLATFORM_SHELLS={darwin:['zsh','bash','sh'],win32:['powershell','cmd']};
+// Roots that would make the directory rules meaningless or expose the system: refused as allowed roots.
+// Same lists as rian_maintenance.py / rian_exec.py on the PC (POSIX lists used for macOS).
+const BROAD_EXACT={darwin:['/','/users','/volumes','/applications','/opt','/home'],win32:['c:\\users']};
+const SYSTEM_UNDER={darwin:['/system','/library','/usr','/bin','/sbin','/etc','/private','/var','/dev','/cores','/proc','/sys','/boot','/root'],
+  win32:['c:\\windows','c:\\program files','c:\\program files (x86)','c:\\programdata']};
+function rootTooBroad(root,platform){
+  let r=root.replace(/[\\/]+$/,'');
+  if(platform==='win32'){r=r.replace(/\//g,'\\').toLowerCase();if(/^[a-z]:$/.test(r))return true;}
+  else if(r==='')return true;
+  const sep=platform==='win32'?'\\':'/';
+  const lower=platform==='win32'?r:r.toLowerCase();
+  return BROAD_EXACT[platform].includes(lower)||SYSTEM_UNDER[platform].some(s=>lower===s||lower.startsWith(s+sep));
+}
+/** The PC's local remote-execution policy a release may set (checked again on the PC). All keys required. */
+export function validateExecPolicy(p,platform){
+  if(!p||typeof p!=='object'||Array.isArray(p)||Object.keys(p).sort().join(',')!=='allow_stdin,max_parallel,max_timeout_seconds,roots,shells')throw Error('INVALID_EXEC_POLICY');
+  const abs=platform==='win32'?/^[A-Za-z]:[\\/]/:/^\//;
+  if(!Array.isArray(p.roots)||p.roots.length<1||p.roots.length>16||new Set(p.roots).size!==p.roots.length||
+    !p.roots.every(r=>typeof r==='string'&&r.length<=1024&&abs.test(r)&&!/[\0\r\n]/.test(r)&&!/(^|[\\/])\.\.?([\\/]|$)/.test(r)))throw Error('INVALID_EXEC_POLICY');
+  if(p.roots.some(r=>rootTooBroad(r,platform)))throw Error('EXEC_POLICY_ROOT_TOO_BROAD');
+  const shells=PLATFORM_SHELLS[platform];
+  if(!shells||!Array.isArray(p.shells)||!p.shells.length||new Set(p.shells).size!==p.shells.length||!p.shells.every(s=>shells.includes(s)))throw Error('INVALID_EXEC_POLICY');
+  if(!Number.isInteger(p.max_timeout_seconds)||p.max_timeout_seconds<1||p.max_timeout_seconds>43200||typeof p.allow_stdin!=='boolean'||
+    !Number.isInteger(p.max_parallel)||p.max_parallel<1||p.max_parallel>16)throw Error('INVALID_EXEC_POLICY');
+  return Object.freeze({roots:Object.freeze([...p.roots]),shells:Object.freeze([...p.shells]),max_timeout_seconds:p.max_timeout_seconds,
+    allow_stdin:p.allow_stdin,max_parallel:p.max_parallel});
+}
+const isExecKind=k=>k.startsWith('exec.')||k.startsWith('file.');
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** Pinned agent releases from configuration, rebuilt in a fixed key order (they become job params). */
@@ -190,7 +220,7 @@ export function validateAgentReleases(raw){
   if(!Array.isArray(raw)||raw.length>20)throw Error('INVALID_AGENT_RELEASES');
   const ids=new Set();
   return Object.freeze(raw.map(r=>{
-    if(!r||typeof r!=='object'||Array.isArray(r)||Object.keys(r).sort().join(',')!==RELEASE_KEYS)throw Error('INVALID_AGENT_RELEASES');
+    if(!r||typeof r!=='object'||Array.isArray(r)||![RELEASE_KEYS,RELEASE_KEYS_WITH_POLICY].includes(Object.keys(r).sort().join(',')))throw Error('INVALID_AGENT_RELEASES');
     if(typeof r.id!=='string'||!/^[a-z0-9][a-z0-9.-]{2,63}$/.test(r.id)||ids.has(r.id))throw Error('INVALID_AGENT_RELEASES');
     ids.add(r.id);
     if(typeof r.device!=='string'||!/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(r.device)||!['darwin','win32'].includes(r.platform))throw Error('INVALID_AGENT_RELEASES');
@@ -201,8 +231,12 @@ export function validateAgentReleases(raw){
       throw Error('AGENT_RELEASE_FILES_NOT_ALLOWED');
     if(!Array.isArray(r.add_kinds)||r.add_kinds.length>32||new Set(r.add_kinds).size!==r.add_kinds.length||
       r.add_kinds.some(k=>typeof k!=='string'||!/^[a-z][a-z0-9_.]{2,63}$/.test(k)))throw Error('INVALID_AGENT_RELEASES');
+    // Remote execution kinds only arrive together with the PC's local policy for them.
+    if(r.add_kinds.some(isExecKind)&&r.exec_policy===undefined)throw Error('EXEC_POLICY_REQUIRED_FOR_EXEC_KINDS');
+    const policy=r.exec_policy===undefined?null:validateExecPolicy(r.exec_policy,r.platform);
     return Object.freeze({id:r.id,device:r.device,platform:r.platform,repo:r.repo,commit:r.commit,base_path:r.base_path,
-      files:Object.freeze(Object.fromEntries(names.map(n=>[n,r.files[n]]))),add_kinds:Object.freeze([...r.add_kinds])});
+      files:Object.freeze(Object.fromEntries(names.map(n=>[n,r.files[n]]))),add_kinds:Object.freeze([...r.add_kinds]),
+      ...(policy?{exec_policy:policy}:{})});
   }));
 }
 
@@ -219,7 +253,10 @@ function agentKinds(releases){
   const restartTarget=r=>r.platform==='darwin'?'이 PC의 RIAN 에이전트 LaunchAgent(company.rian.commander.v2.agent)만':'Windows 예약 작업 재시작은 아직 지원하지 않음 (PC가 거부)';
   const releaseLines=r=>['대상 PC: '+r.device+' ('+r.platform+')','릴리스: '+r.id+' · 고정 커밋 '+r.commit+' ('+r.repo+')',
     ...Object.entries(r.files).map(([n,h])=>'파일 '+n+' · SHA-256 '+h),
-    'PC 허용 작업 추가: '+(r.add_kinds.length?r.add_kinds.join(', '):'없음')];
+    'PC 허용 작업 추가: '+(r.add_kinds.length?r.add_kinds.join(', '):'없음'),
+    ...(r.exec_policy?['⚠ 이 PC의 원격 실행을 켬 — 로컬 실행 정책 설정: 허용 디렉터리 '+r.exec_policy.roots.join(', '),
+      '셸 '+r.exec_policy.shells.join(', ')+' · 명령 최대 '+Math.round(r.exec_policy.max_timeout_seconds/60)+'분 · 실행 중 입력 '+(r.exec_policy.allow_stdin?'허용':'불허')+' · 동시 실행 '+r.exec_policy.max_parallel+'개',
+      '켠 뒤에도 모든 명령·파일 작업은 매번 또는 시간 제한 세션으로 패스키 승인, 위험 명령은 개별 승인, 차단 명령은 실행 불가. 에이전트 자신의 설치·상태·토큰 폴더는 파일 도구로 열 수 없음']:[])];
   return {
     'agent.status':{...base,label:'RIAN 에이전트 상태 조회 (설치 파일 SHA-256·지원 작업·실행 상태, 읽기 전용)',validate:none,
       describe:()=>['설치된 에이전트 파일의 SHA-256, 지원·허용 작업, LaunchAgent 상태, 최근 업데이트 기록만 조회','장치 토큰·메일·설정 값은 반환하지 않으며 아무것도 바꾸지 않음']},

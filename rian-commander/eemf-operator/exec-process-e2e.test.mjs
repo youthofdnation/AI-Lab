@@ -49,9 +49,11 @@ test('remote execution across real processes: session, live output, input, cance
     publicOrigin:'http://127.0.0.1',formSecret:randomBytes(48).toString('hex')}});
   await new Promise(r=>server.listen(0,'127.0.0.1',r));
   const relay='http://127.0.0.1:'+server.address().port;
-  writeFileSync(join(dir,'agent.token'),tokens.aa);
-  const agentCfg=join(dir,'agent.json');
-  writeFileSync(agentCfg,JSON.stringify({relay_url:relay,device_id:device,token_file:join(dir,'agent.token'),state_dir:join(dir,'state'),
+  // Like a real install: the agent's own home (config, state, token) is apart from the work folders.
+  const home=join(dir,'agent-home');mkdirSync(home);
+  writeFileSync(join(home,'agent.token'),tokens.aa);
+  const agentCfg=join(home,'agent.json');
+  writeFileSync(agentCfg,JSON.stringify({relay_url:relay,device_id:device,token_file:join(home,'agent.token'),state_dir:join(home,'state'),
     allowed_kinds:EXEC_KIND_NAMES.filter(k=>k!=='exec.session'),allow_test_loopback:true,poll_seconds:1,
     exec:{roots:[work],shells:WIN?['cmd','powershell']:['sh','bash','zsh'],max_timeout_seconds:3600,allow_stdin:true,max_parallel:4}}));
   t.after(async()=>{for(const c of [...children])await hardKill(c);await new Promise(r=>server.close(r));store.close();await sleep(500);rmSync(dir,{recursive:true,force:true,maxRetries:5});});
@@ -131,7 +133,7 @@ test('remote execution across real processes: session, live output, input, cance
   assert.deepEqual([wrote.state,wrote.result.ok],['SUCCEEDED',true]);
   const read=await rpc('rian_v2_file_read',{device,path:join(work,'note.txt'),offset:1,length:1,wait_seconds:15});
   assert.deepEqual([read.state,read.result.text,read.result.total_lines],['SUCCEEDED','둘째 줄\n',2]);
-  const outside=await rpc('rian_v2_file_read',{device,path:join(dir,'agent.token'),wait_seconds:0});
+  const outside=await rpc('rian_v2_file_read',{device,path:join(home,'agent.token'),wait_seconds:0});
   assert.equal(outside.state,'AWAITING_APPROVAL','outside the session roots: needs its own approval');
   const danger=await rpc('rian_v2_exec_run',{device,command:WIN?'rmdir /s /q build':'rm -rf build',cwd:work,shell:SHELL,wait_seconds:0});
   assert.equal(danger.state,'AWAITING_APPROVAL');

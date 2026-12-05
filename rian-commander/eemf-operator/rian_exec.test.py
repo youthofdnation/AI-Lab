@@ -86,6 +86,36 @@ class Policy(Base):
         with self.assertRaisesRegex(ex.ExecError, "PATH_OUTSIDE_ALLOWED_ROOTS"):
             ex.confine(str(self.root / "link" / "x"), roots, must_exist=False)
 
+    def test_roots_cannot_be_the_whole_disk_or_a_system_folder(self):
+        broad = ["C:\\", "C:\\Windows\\System32", "c:\\users\\"] if WINDOWS else ["/", "/System/Library", "/usr/local", "/Users", "/Volumes/"]
+        for root in broad:
+            with self.assertRaisesRegex(ex.ExecError, "EXEC_POLICY_ROOT_TOO_BROAD", msg=root):
+                ex.local_policy({"exec": {"roots": [root]}})
+        ex.local_policy({"exec": {"roots": [str(self.root)]}})
+
+    def test_the_agent_never_reaches_its_own_state_configuration_or_token(self):
+        state = self.root / "rian-home" / "state"
+        state.mkdir(parents=True)
+        (state.parent / "agent.json").write_text("{}")
+        token = self.root / "secrets" / "device.token"
+        token.parent.mkdir()
+        token.write_text("x" * 40)
+        (self.root / "notes.txt").write_text("ok")
+        cfg = {**self.cfg, "state_dir": str(state), "token_file": str(token)}
+
+        def op(kind, **params):
+            return ex.run(kind, params, cfg, None, "owner", self.job, lambda: False, lambda **k: None, time.time() + 60)
+
+        for kind, params in [("file.read", {"path": str(token)}), ("file.read", {"path": str(state.parent / "agent.json")}),
+                             ("file.write", {"path": str(state / "x.txt"), "content": "x", "mode": "create"}),
+                             ("file.list", {"path": str(self.root)}), ("file.list", {"path": str(token.parent)}),
+                             ("file.search", {"root": str(self.root), "name": "*"}),
+                             ("file.move", {"from": str(state.parent), "to": str(self.root / "moved")}),
+                             ("exec.run", {"shell": SHELL, "command": "echo x", "cwd": str(state), "timeout_seconds": 10, "stdin": False})]:
+            with self.assertRaisesRegex(ex.ExecError, "PATH_PROTECTED", msg=kind):
+                op(kind, **params)
+        self.assertEqual(op("file.read", path=str(self.root / "notes.txt"))[2]["text"], "ok")
+
     def test_session_scope_narrows_the_local_roots(self):
         sub = self.root / "proj"
         sub.mkdir()
