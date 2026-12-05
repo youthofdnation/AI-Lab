@@ -2,6 +2,7 @@
 import {TenantDirectory} from './tenant-artifact-core.mjs';
 import {TransferIntents} from './transfer-intents.mjs';
 import {DirectTransferControl} from './direct-transfer-control.mjs';
+import {registryRpc} from './model-registry-http.mjs';
 import {publicError} from './long-job-http.mjs';
 
 const HEADERS={'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'};
@@ -36,6 +37,7 @@ export function createTransferHandler({directory,intents,direct=null,publicOrigi
     try{
       const url=new URL(request.url),path=url.pathname,method=request.method.toUpperCase();
       if(url.search||url.hash)return json({error:'NOT_FOUND'},404);
+      if(path==='/v2/registry/mcp')return direct?.registry?registryRpc(request,direct.registry,publicOrigin):json({error:'NOT_FOUND'},404);
       const actor=directory.authenticate(request.headers.get('authorization'));
       if(path==='/v2/mcp'&&method==='POST'){
         if(actor.kind!=='owner')throw Error('ACCESS_DENIED');
@@ -71,6 +73,7 @@ export function createTransferHandler({directory,intents,direct=null,publicOrigi
         return json({jsonrpc:'2.0',id,result});
       }
       if(actor.kind!=='agent')throw Error('ACCESS_DENIED');
+      if(direct?.registry&&path==='/v2/direct-requests/registry/observe'&&method==='POST')return json(direct.registry.observe(actor,await body(request,96*1024)));
       if(direct&&path==='/v2/direct-requests/next'&&method==='GET')return json(direct.next(actor));
       const d=/^\/v2\/direct-requests\/([0-9a-f-]{36})\/(manifest|project-manifest|progress|active|ack|renew|pause)$/.exec(path);
       if(direct&&d){

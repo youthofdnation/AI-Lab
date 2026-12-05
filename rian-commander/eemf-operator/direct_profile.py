@@ -57,7 +57,7 @@ def revocation_check(profile):
     return check
 
 
-def start(config, bearer):
+def control_client(config, bearer):
     profile = config["direct_transfer"]
     allowed_hosts = {socket.gethostname().casefold(), socket.getfqdn().casefold()}
     if config["device_id"].casefold() not in allowed_hosts:
@@ -65,7 +65,12 @@ def start(config, bearer):
     origin = profile.get("control_origin", config["relay_url"])
     if origin != config["relay_url"] or "token_file" in profile:
         bearer = private_path(profile["token_file"]).read_text("utf-8").strip()
-    ctrl = d.ControlClient(origin,bearer)
+    return d.ControlClient(origin,bearer)
+
+
+def start(config, bearer):
+    profile = config["direct_transfer"]
+    ctrl = control_client(config, bearer)
     stop = threading.Event()
     receiver = None
     src = profile.get("source")
@@ -79,12 +84,27 @@ def start(config, bearer):
             p = Path(root)
             if not p.is_absolute() or not p.is_dir() or p == Path(p.anchor) or p.is_symlink():
                 raise ValueError("APPROVED_PROJECT_ROOT_REQUIRED")
+        attestations = {}
+        def source_verified(root_id,role,volume_id):
+            spec = src.get("volume_roots",{}).get(root_id,{})
+            if role not in ("CENTRAL","COMPUTE") or spec.get("role")!=role or spec.get("volume_id")!=volume_id:
+                return False
+            try:
+                mount = Path(spec["mount"])
+                root = Path(src["roots"][root_id]).resolve(strict=True)
+                if root==mount or not root.is_relative_to(mount) or root.stat().st_dev!=mount.stat().st_dev:
+                    return False
+                if root_id not in attestations:
+                    attestations[root_id]=volume_verifier(mount,volume_id,role=role)
+                return attestations[root_id](mount)
+            except (ValueError,OSError,KeyError,RuntimeError):
+                return False
         def worker():
             delay = 2
             while not stop.is_set():
                 try:
                     d.run_source_once(ctrl,src["roots"],tls,tailscale_binary=src["tailscale_binary"],
-                                      peers=src["peers"],bytes_per_second=limit,releases=src.get("releases"),peer_active=check_peer)
+                                      peers=src["peers"],bytes_per_second=limit,releases=src.get("releases"),peer_active=check_peer,source_verified=source_verified)
                     delay = 2
                 except (OSError,ValueError,d.DirectError,ConnectionError,d.http.client.HTTPException):
                     logging.warning("DIRECT_SOURCE_TASK_PAUSED")
@@ -94,13 +114,14 @@ def start(config, bearer):
     if dst:
         tls_server = context(dst,ssl.Purpose.CLIENT_AUTH)
         mount = Path(dst["mount"])
-        verify = volume_verifier(mount,dst["volume_id"])
+        role = dst.get("storage_role","CENTRAL")
+        verify = volume_verifier(mount,dst["volume_id"],role=role)
         if not verify(mount):
             raise ValueError("EXTERNAL_MOUNT_NOT_VERIFIED")
         receiver = d.DirectReceiver((dst["address"],dst["port"]),tls_context=tls_server,
             secret=bytes.fromhex(private_path(dst["verification_key_file"]).read_text().strip()),
             target_device=config["device_id"],root_id=dst["root_id"],destination_root=dst["root"],
-            mount_anchor=mount,mount_verified=verify,grant_active=ctrl.active,on_delivered=ctrl.delivered,peer_active=revocation_check(dst))
+            mount_anchor=mount,mount_verified=verify,storage_role=role,volume_id=dst["volume_id"],grant_active=ctrl.active,on_delivered=ctrl.delivered,peer_active=revocation_check(dst))
         threading.Thread(target=receiver.serve_forever,daemon=True).start()
     if src:
         threading.Thread(target=worker,daemon=True).start()

@@ -438,12 +438,17 @@ def status(cfg):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description="RIAN Commander V2 job agent")
-    p.add_argument("command", choices=["run", "run-job", "status"])
+    p.add_argument("command", choices=["run", "run-job", "status", "registry-observe"])
     p.add_argument("--config", required=True)
+    p.add_argument("--verify-files", action="store_true", help="hash the exact local registry manifest files during registry-observe")
     p.add_argument("--job-dir")
     p.add_argument("--max-seconds", type=float)
     a = p.parse_args(argv)
     cfg = load_config(a.config)
+    if a.command == "registry-observe":
+        from registry_agent import publish
+        print(json.dumps({"observations":publish(cfg, device_token(cfg), verify_files=a.verify_files)}))
+        return 0
     if a.command == "run-job":
         return run_job(a.job_dir, cfg)
     if a.command == "status":

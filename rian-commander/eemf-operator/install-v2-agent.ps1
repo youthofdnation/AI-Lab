@@ -21,7 +21,7 @@ $ErrorActionPreference='Stop'
 $taskName='RIAN Commander V2 Agent'
 $base=Join-Path $env:LOCALAPPDATA 'RIAN-Commander-V2'
 $agentDir=Join-Path $base 'agent'
-$files=@('rian-v2-agent.py','rian_mail_index.py','tenant-artifact-agent.py','storage_inventory.py','direct-transfer.py','direct_profile.py','direct_credentials.py')
+$files=@('rian-v2-agent.py','rian_mail_index.py','tenant-artifact-agent.py','storage_inventory.py','direct-transfer.py','direct_profile.py','registry_agent.py','direct_credentials.py')
 $who="$env:USERDOMAIN\$env:USERNAME"
 
 function Get-RianStatus {

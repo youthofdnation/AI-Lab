@@ -13,6 +13,7 @@ import {LongJobQueue} from './durable-long-jobs.mjs';
 import {LongJobKinds} from './long-job-kinds.mjs';
 import {createLongJobHandler} from './long-job-http.mjs';
 import {createOwnerCenter} from './owner-center.mjs';
+import {ModelRegistry} from './model-registry.mjs';
 import {TransferIntents} from './transfer-intents.mjs';
 import {createTransferHandler} from './transfer-http.mjs';
 import {DirectTransferControl,combinedTransferIntents,validateDirectRoute} from './direct-transfer-control.mjs';
@@ -54,6 +55,11 @@ export function stagingConfigFromEnv(env){
       if(unique.has(key))throw Error('INVALID_TRANSFER_PAIR_CONFIG');
       unique.add(key);
     }
+  }
+  if(env.RIAN_STAGE_MODEL_REGISTRY_JSON!==undefined){
+    if(!directEnabled)throw Error('REGISTRY_REQUIRES_DIRECT_MODE');
+    cfg.modelProjects=parseJson(env.RIAN_STAGE_MODEL_REGISTRY_JSON,'MODEL_REGISTRY');
+    if(!Array.isArray(cfg.modelProjects)||cfg.modelProjects.some(p=>cfg.principals.some(a=>a.tokenSha256===p?.token_sha256)))throw Error('INVALID_MODEL_REGISTRY');
   }
   if(directEnabled){
     if(!/^[a-f0-9]{64}$/.test(env.RIAN_STAGE_DIRECT_SECRET_HEX||''))throw Error('INVALID_DIRECT_SECRET');
@@ -102,7 +108,7 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     if(config.transferEnabled){
       intents=new TransferIntents({store,directory,approval,broker,allowedPairs:config.transferPairs,clock,maxBytes});
       if(config.directEnabled)direct=new DirectTransferControl({store,directory,routes:config.directRoutes,
-        secret:config.directSecret,clock});
+        secret:config.directSecret,clock,registry:config.modelProjects?new ModelRegistry({store,directory,projects:config.modelProjects,clock}):null});
       transferHandler=createTransferHandler({directory,intents,direct,publicOrigin:config.publicOrigin,clock});
     }
     artifactHandler=createStagingArtifactHandler({directory,broker,intentOnly:config.transferEnabled});
@@ -130,7 +136,7 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     }
     const url=req.url||'';
     const target=url==='/v2/permissions'||url.startsWith('/v2/permissions/')?ownerCenter:
-      transferHandler&&(url==='/v2/mcp'||url.startsWith('/v2/transfer-requests/')||url.startsWith('/v2/direct-requests/'))?transferHandler:
+      transferHandler&&(url==='/v2/mcp'||url==='/v2/registry/mcp'||url.startsWith('/v2/transfer-requests/')||url.startsWith('/v2/direct-requests/'))?transferHandler:
       url.startsWith('/v2/mcp')||url.startsWith('/v2/agent/')||url.startsWith('/v2/approve/')||url.startsWith('/v2/policy/')?(config.transferEnabled?null:jobHandler):url.startsWith('/v2/')?artifactHandler:null;
     if(!target){res.writeHead(404,{'content-type':'application/json'});res.end('{"error":"NOT_FOUND"}');return;}
     const chunks=[];let size=0;

@@ -28,11 +28,13 @@ export function validateDirectRoute(route){
 
 export class DirectTransferControl {
   #store;#directory;#routes;#secret;#clock;
-  constructor({store,directory,routes,secret,clock=()=>Date.now()}){
+  constructor({store,directory,routes,secret,registry=null,clock=()=>Date.now()}){
     if(!(store instanceof StagingSqlite)||!(directory instanceof TenantDirectory)||
       !Array.isArray(routes)||!routes.length||!Buffer.isBuffer(secret)||secret.length<32)
       throw Error('INVALID_DIRECT_CONFIG');
     this.#store=store;this.#directory=directory;this.#clock=clock;this.#secret=secret;
+    this.registry=registry;
+    if(registry)registry.direct=this;
     this.#routes=new Map();
     for(const raw of routes){
       const r=validateDirectRoute(raw),key=JSON.stringify([r.sourceDeviceId,r.targetDeviceId,r.sourceRootId,r.targetRootId]);
@@ -50,7 +52,14 @@ export class DirectTransferControl {
     if(!row)throw Error('DIRECT_NOT_FOUND');
     return row;
   }
+  #modelPolicy(row){
+    if(this.registry)return this.registry.policy(row);
+    const bound=this.#store.db.prepare('SELECT 1 FROM model_requests WHERE request_id=coalesce((SELECT project_id FROM direct_members WHERE id=?),?)').get(row.id,row.id);
+    if(bound)throw Error('DIRECT_ROUTE_REVOKED');
+    return null;
+  }
   #route(row){
+    this.#modelPolicy(row);
     const route=this.#routes.get(JSON.stringify([row.src,row.dst,row.source_root,row.target_root]));
     if(!route||route.sourceCertSha256!==row.source_cert_sha256||route.targetEndpoint!==row.target_endpoint)
       throw Error('DIRECT_ROUTE_REVOKED');
@@ -91,7 +100,7 @@ export class DirectTransferControl {
         source_root_id:r.sourceRootId,target_root_id:r.targetRootId,target_endpoint:r.targetEndpoint}));
   }
   owns(id){return !!this.#store.db.prepare('SELECT 1 FROM direct_transfer_intents WHERE id=?').get(id);}
-  request({actor,sourceDeviceId,targetDeviceId,sourceRootId,targetRootId,sourcePath,requestKey,clientRef,project=null,version=null,modelName=null}){
+  request({actor,sourceDeviceId,targetDeviceId,sourceRootId,targetRootId,sourcePath,requestKey,clientRef,project=null,version=null,modelName=null,registryBinding=null}){
     this.#directory.assertOwner(actor);
     this.#directory.assertDevice(actor.tenantId,sourceDeviceId);
     this.#directory.assertDevice(actor.tenantId,targetDeviceId);
@@ -106,6 +115,8 @@ export class DirectTransferControl {
       const old=this.#store.db.prepare('SELECT * FROM direct_transfer_intents WHERE tenant=? AND owner=? AND request_key=?')
         .get(actor.tenantId,actor.id,requestKey);
       if(old){
+        const binding=this.registry?.binding(old.id);
+        if((binding?.scope??null)!==(registryBinding?.scope??null)||(binding?.release_key??null)!==(registryBinding?.key??null))throw Error('IDEMPOTENCY_CONFLICT');
         const group=this.#project(old.id);
         if((group?.project??null)!==project||(group?.version??null)!==version||(group?.model_name??null)!==modelName)throw Error("IDEMPOTENCY_CONFLICT");
         if(old.src!==sourceDeviceId||old.dst!==targetDeviceId||old.source_root!==sourceRootId||
@@ -120,6 +131,7 @@ export class DirectTransferControl {
         .run(id,actor.tenantId,actor.id,clientRef,sourceDeviceId,targetDeviceId,sourceRootId,targetRootId,
           route.sourceCertSha256,route.targetEndpoint,enc.cipher,enc.iv,enc.tag,safe.name,now,now+86400,requestKey);
       if(project!==null)this.#store.db.prepare('INSERT INTO direct_projects(id,project,version,model_name) VALUES(?,?,?,?)').run(id,project,version,modelName);
+      if(registryBinding)this.registry.bind(id,registryBinding);
       this.#store.audit(actor.tenantId,actor.id,id,'DIRECT_INSPECTION_REQUESTED',now);
       return this.#summary(this.#row(actor,id));
     });
@@ -140,6 +152,8 @@ export class DirectTransferControl {
     const row=this.#row(actor,id);
     this.#directory.assertAgent(actor,row.tenant,row.src);
     if(!this.#project(id)||this.#state(row)!=='INSPECTING'||!Array.isArray(entries)||!entries.length||entries.length>256)throw Error('INVALID_PROJECT_MANIFEST');
+    this.#route(row);
+    const policy=this.#modelPolicy(row);
     const base=this.#path(row),seen=new Map(),emptyHash=createHash('sha256').update('').digest('hex');
     let total=0;
     const manifest=entries.map(entry=>{
@@ -149,7 +163,8 @@ export class DirectTransferControl {
         !Number.isSafeInteger(entry.size)||entry.size<0||!SHA.test(entry.sha256)||typeof entry.sha256!=='string'||
         (entry.type==='directory'&&entry.size!==0)||(entry.size===0&&entry.sha256!==emptyHash))throw Error('INVALID_PROJECT_ENTRY');
       const group=this.#project(id);
-      safeTransferPath([group.project,group.version,path].join('/'));
+      if(policy)this.registry.destination(policy,path);
+      else safeTransferPath([group.project,group.version,path].join('/'));
       const key=path.normalize('NFC').toLowerCase();
       if(seen.has(key))throw Error('DUPLICATE_PROJECT_ENTRY');
       seen.set(key,entry.type);
@@ -157,6 +172,7 @@ export class DirectTransferControl {
       if(total>MAX)throw Error('PROJECT_SIZE_LIMIT');
       return {path,type:entry.type,size:entry.size,sha256:entry.sha256};
     }).sort((a,b)=>a.path<b.path?-1:1);
+    this.registry?.validateManifest(policy,manifest);
     const exact=new Map(manifest.map(e=>[e.path,e.type]));
     if(exact.get(base)!=='directory'||manifest.some(e=>e.path!==base&&exact.get(e.path.slice(0,e.path.lastIndexOf('/')))!=='directory'))throw Error('INCOMPLETE_PROJECT_TREE');
     return this.#store.transaction(()=>{
@@ -171,9 +187,11 @@ export class DirectTransferControl {
         const prior=e.type==='file'?this.#store.db.prepare("SELECT i.id FROM direct_transfer_intents i JOIN direct_members m ON i.id=m.id JOIN direct_projects p ON m.project_id=p.id WHERE i.tenant=? AND i.owner=? AND i.client_ref=? AND i.src=? AND i.dst=? AND i.target_root=? AND i.source_root=? AND i.sha256=? AND i.size=? AND i.state='DELIVERED' AND p.project=? AND m.entry_type='file' ORDER BY i.created DESC LIMIT 1")
           .get(row.tenant,row.owner,row.client_ref,row.src,row.dst,row.target_root,row.source_root,e.sha256,e.size,group.project):null;
         this.#store.db.prepare('INSERT INTO direct_members(id,project_id,entry_type,reuse_id) VALUES(?,?,?,?)').run(child,id,e.type,prior?.id??null);
+        this.registry?.rememberReuse(policy,child,e);
       }
       const digest=createHash('sha256').update(JSON.stringify(manifest)).digest('hex');
       this.#store.db.prepare("UPDATE direct_transfer_intents SET state='AWAITING_APPROVAL',size=?,sha256=? WHERE id=?").run(total,digest,id);
+      this.registry?.inspected(policy);
       this.#store.audit(row.tenant,actor.id,id,'DIRECT_PROJECT_MANIFEST',this.#now());
       return this.#summary(this.#row(actor,id));
     });
@@ -193,7 +211,14 @@ export class DirectTransferControl {
     if(member){
       const group=this.#store.db.prepare("SELECT p.project,p.version FROM direct_projects p JOIN direct_members m ON p.id=m.project_id WHERE m.id=?").get(row.id);
       claims.entry_type=member.entry_type;
-      claims.destination_path=safeTransferPath([group.project,group.version,claims.relative_path].join('/')).path;
+      const policy=this.#modelPolicy(row);
+      if(policy){
+        claims.storage_role=policy.t.role;
+        claims.volume_id=policy.t.volume_id;
+        const hint=this.registry.reusePath(row.id,policy);
+        if(hint)claims.reuse_path=hint;
+        claims.destination_path=this.registry.destination(policy,claims.relative_path);
+      }else claims.destination_path=safeTransferPath([group.project,group.version,claims.relative_path].join('/')).path;
       if(member.entry_type==='file'){
         // Freeze reuse decisions with the inspected manifest. The live grant
         // digest must never change because another job finished in the meantime.
@@ -222,15 +247,24 @@ export class DirectTransferControl {
     this.#directory.assertActor(actor);
     if(actor.kind!=='agent')throw Error('ACCESS_DENIED');
     this.#seen(actor,'source');
-    const row=this.#store.db.prepare("SELECT * FROM direct_transfer_intents WHERE tenant=? AND src=? AND max(expires,approved_until)>? AND state IN ('INSPECTING','TRANSFERRING') AND retry_after<=? AND (state='INSPECTING' OR id NOT IN (SELECT id FROM direct_projects)) ORDER BY created,rowid LIMIT 1")
-      .get(actor.tenantId,actor.deviceId,this.#now(),this.#now());
+    const candidates=this.#store.db.prepare("SELECT * FROM direct_transfer_intents WHERE tenant=? AND src=? AND max(expires,approved_until)>? AND state IN ('INSPECTING','TRANSFERRING') AND retry_after<=? AND (state='INSPECTING' OR id NOT IN (SELECT id FROM direct_projects)) ORDER BY created,rowid")
+      .iterate(actor.tenantId,actor.deviceId,this.#now(),this.#now());
+    let row;
+    for(const candidate of candidates){
+      try{this.#route(candidate);}
+      catch(e){if(['ACCESS_DENIED','DIRECT_ROUTE_REVOKED'].includes(e.message))continue;throw e;}
+      row=candidate;break;
+    }
     if(!row)return {kind:'idle'};
+    this.#route(row);
+    const policy=this.#modelPolicy(row);
+    const source=policy?{source_volume_id:policy.s.volume_id,source_role:policy.s.role,model_id:policy.r.model_id}:{};
     const group=this.#project(row.id);
-    if(group)return {kind:'direct_inspect_project',request_id:row.id,source_root_id:row.source_root,source_path:this.#path(row),...group};
+    if(group)return {kind:'direct_inspect_project',request_id:row.id,source_root_id:row.source_root,source_path:this.#path(row),...group,...source};
     if(row.state==='INSPECTING')return {kind:'direct_inspect',request_id:row.id,source_root_id:row.source_root,
       source_path:this.#path(row)};
     const release=this.#store.db.prepare("SELECT p.project,p.version FROM direct_members m JOIN direct_projects p ON p.id=m.project_id WHERE m.id=?").get(row.id);
-    return {kind:'direct_send',progress_bytes:row.progress,...(release?{release}:{}),request_id:row.id,source_root_id:row.source_root,source_path:this.#path(row),
+    return {kind:'direct_send',...source,progress_bytes:row.progress,...(release?{release}:{}),request_id:row.id,source_root_id:row.source_root,source_path:this.#path(row),
       target_endpoint:this.#route(row).targetEndpoint,grant:this.#grant(row)};
   }
   renew({actor,id,sha256}){
@@ -259,6 +293,7 @@ export class DirectTransferControl {
       this.#store.db.prepare('UPDATE direct_transfer_intents SET state=?,error=?,retry_after=?,bytes_per_second=0 WHERE id=?')
         .run(failed?'FAILED':row.state,code,this.#now()+30,id);
       const member=this.#store.db.prepare('SELECT project_id FROM direct_members WHERE id=?').get(id);
+      if(failed)this.registry?.terminal(member?.project_id??id,'FAILED');
       if(failed&&member){
         this.#store.db.prepare("UPDATE direct_transfer_intents SET state='FAILED',error=? WHERE id=?").run(code,member.project_id);
         this.#store.db.prepare("UPDATE direct_transfer_intents SET state='CANCELLED' WHERE state='TRANSFERRING' AND id IN (SELECT id FROM direct_members WHERE project_id=?)").run(member.project_id);
@@ -301,6 +336,10 @@ export class DirectTransferControl {
       if(member){
         const children=this.#members(member.project_id);
         const done=children.every(c=>c.state==='DELIVERED');
+        if(done&&this.registry){
+          this.registry.delivered(this.#modelPolicy(row));
+          this.registry.terminal(member.project_id,'DELIVERED');
+        }
         this.#store.db.prepare("UPDATE direct_transfer_intents SET progress=?,state=? WHERE id=? AND state='TRANSFERRING'")
           .run(children.reduce((n,c)=>n+c.progress,0),done?'DELIVERED':'TRANSFERRING',member.project_id);
       }
@@ -316,6 +355,7 @@ export class DirectTransferControl {
       const changed=this.#store.db.prepare("UPDATE direct_transfer_intents SET state='CANCELLED' WHERE id=? AND state!='DELIVERED'").run(id);
       if(changed.changes!==1)throw Error('DIRECT_STATE_CHANGED');
       this.#store.db.prepare("UPDATE direct_transfer_intents SET state='CANCELLED' WHERE state!='DELIVERED' AND id IN (SELECT id FROM direct_members WHERE project_id=?)").run(id);
+      this.registry?.terminal(id,'CANCELLED');
       this.#store.audit(row.tenant,actor.id,id,'DIRECT_CANCELLED',this.#now());
       return this.#summary(this.#row(actor,id));
     });

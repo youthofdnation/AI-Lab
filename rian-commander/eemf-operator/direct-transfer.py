@@ -29,6 +29,7 @@ import urllib.request
 from uuid import UUID, uuid4
 
 CHUNK = 4 * 1024 * 1024
+LOCAL_VERIFY_WINDOW = 16 * 1024 * 1024
 MAX_FILE = 512 * 1024**3
 TAILNET = ipaddress.ip_network("100.64.0.0/10")
 
@@ -82,13 +83,13 @@ class ControlClient:
         return result.get("state") == "DELIVERED"
 
 
-def run_source_once(control, source_roots, tls_context, *, tailscale_binary=None, peers=None, bytes_per_second=0, releases=None, peer_active=None):
+def run_source_once(control, source_roots, tls_context, *, tailscale_binary=None, peers=None, bytes_per_second=0, releases=None, peer_active=None, source_verified=None):
     """Process one exact V2 direct task under separately configured local roots."""
     task = control.request("GET", "/v2/direct-requests/next")
     if task.get("kind") == "idle":
         return {"state": "IDLE"}
     try:
-        return _source_task(control,task,source_roots,tls_context,tailscale_binary,peers,bytes_per_second,releases,peer_active)
+        return _source_task(control,task,source_roots,tls_context,tailscale_binary,peers,bytes_per_second,releases,peer_active,source_verified)
     except (OSError,http.client.HTTPException,DirectError) as exc:
         code = str(exc) if isinstance(exc,DirectError) else "NETWORK_UNAVAILABLE"
         reportable = {"DIRECT_CONNECTIVITY_UNVERIFIED","INSUFFICIENT_SPACE","EXTERNAL_MOUNT_ATTESTATION_FAILED",
@@ -101,17 +102,28 @@ def run_source_once(control, source_roots, tls_context, *, tailscale_binary=None
         raise
 
 
-def _source_task(control,task,source_roots,tls_context,tailscale_binary,peers,bytes_per_second,releases,peer_active):
+def _source_task(control,task,source_roots,tls_context,tailscale_binary,peers,bytes_per_second,releases,peer_active,source_verified):
     root_id = task.get("source_root_id")
     if not isinstance(source_roots, dict) or root_id not in source_roots:
         raise DirectError("SOURCE_ROOT_NOT_APPROVED")
+    def verify_source():
+        if "source_role" in task or "source_volume_id" in task:
+            if not source_verified or not source_verified(root_id,task.get("source_role"),task.get("source_volume_id")):
+                raise DirectError("EXTERNAL_MOUNT_ATTESTATION_FAILED")
+    def local_release(tag):
+        record = (releases or {}).get(root_id, {}).get(tag["project"], {}).get(tag["version"])
+        if isinstance(record,dict) and "models" in record:
+            return record["models"].get(task.get("model_id"))
+        return record
+    verify_source()
     relative = task.get("source_path")
     request_id = str(UUID(task["request_id"]))
     if task.get("kind") == "direct_inspect_project":
-        release = (releases or {}).get(root_id, {}).get(task["project"], {}).get(task["version"])
+        release = local_release(task)
         if not isinstance(release, dict) or release.get("directory") != relative:
             raise DirectError("RELEASE_NOT_APPROVED")
         entries = inspect_release(source_roots[root_id], relative, release["files"], release.get("directories", []))
+        verify_source()
         if len(json.dumps({"entries": entries}, separators=(",", ":"))) > 192*1024:
             raise DirectError("RELEASE_SIZE_LIMIT")
         return control.request("POST", "/v2/direct-requests/" + request_id + "/project-manifest", {"entries": entries})
@@ -127,7 +139,7 @@ def _source_task(control,task,source_roots,tls_context,tailscale_binary,peers,by
         raise DirectError("UNEXPECTED_DIRECT_TASK")
     if "release" in task:
         tag = task["release"]
-        release = (releases or {}).get(root_id, {}).get(tag["project"], {}).get(tag["version"])
+        release = local_release(tag)
         if not isinstance(release, dict):
             raise DirectError("RELEASE_NOT_APPROVED")
         claims = json.loads(_unb64(task["grant"].split(".", 1)[0]))
@@ -163,7 +175,7 @@ def _source_task(control,task,source_roots,tls_context,tailscale_binary,peers,by
 
     return send_file(address=task["target_endpoint"], tls_context=tls_context, grant=task["grant"],
                      source_root=source_roots[root_id], relative_path=relative, progress=progress,
-                     tailscale_binary=tailscale_binary, peer_certificate=peer, renew=renew, bytes_per_second=bytes_per_second, peer_active=peer_active)
+                     tailscale_binary=tailscale_binary, peer_certificate=peer, renew=renew, bytes_per_second=bytes_per_second, peer_active=peer_active, source_verified=verify_source)
 
 
 def tailnet_preflight(address, *, tailscale_binary=None):
@@ -323,17 +335,25 @@ def verify_grant(secret, token, target_device, root_id, peer_cert_sha, revoked):
         if not hmac.compare_digest(mac, hmac.digest(secret, raw, "sha256")):
             raise ValueError
         g = json.loads(raw)
-        if set(g) - {"entry_type", "destination_path", "reuse_id"} != {"id", "source_device", "target_device", "root_id", "relative_path", "size", "sha256", "expires", "source_cert_sha256"}:
+        if set(g) - {"entry_type", "destination_path", "reuse_id", "reuse_path", "storage_role", "volume_id"} != {"id", "source_device", "target_device", "root_id", "relative_path", "size", "sha256", "expires", "source_cert_sha256"}:
             raise ValueError
         entry = g.get("entry_type")
         if "entry_type" in g and entry not in ("file", "directory"):
             raise ValueError
         if (entry == "directory" or g["size"] == 0) and (not entry or g["size"] != 0 or g["sha256"] != hashlib.sha256(b"").hexdigest()):
             raise ValueError
+        if "storage_role" in g or "volume_id" in g:
+            if (entry is None or "destination_path" not in g or g.get("storage_role") not in ("CENTRAL","COMPUTE")
+                    or not isinstance(g.get("volume_id"), str) or not g["volume_id"]):
+                raise ValueError
         if "destination_path" in g:
             safe_relative(g["destination_path"])
             if entry is None:
                 raise ValueError
+        if "reuse_path" in g:
+            if entry!="file" or "volume_id" not in g:
+                raise ValueError
+            safe_relative(g["reuse_path"])
         if "reuse_id" in g and (entry != "file" or str(UUID(g["reuse_id"])) != g["reuse_id"]):
             raise ValueError
         UUID(g["id"])
@@ -356,7 +376,7 @@ def verify_grant(secret, token, target_device, root_id, peer_cert_sha, revoked):
 class DirectReceiver(ThreadingHTTPServer):
     def __init__(self, address, *, tls_context, secret, target_device, root_id, destination_root,
                  mount_anchor, grant_active=None, mount_verified=None, on_delivered=None,
-                 allow_loopback=False,peer_active=None):
+                 allow_loopback=False,peer_active=None, storage_role="CENTRAL", volume_id=None):
         ip = ipaddress.ip_address(address[0])
         if ip not in TAILNET and not (allow_loopback and ip.is_loopback):
             raise DirectError("TAILNET_BIND_REQUIRED")
@@ -374,7 +394,10 @@ class DirectReceiver(ThreadingHTTPServer):
         root = Path(destination_root).resolve(strict=True)
         if not os.path.ismount(anchor) or not root.is_dir() or not root.is_relative_to(anchor) or root.stat().st_dev != anchor.stat().st_dev:
             raise DirectError("DESTINATION_MOUNT_REQUIRED")
-        if not allow_loopback and anchor == Path(Path.home().anchor).resolve():
+        if storage_role not in ("CENTRAL","COMPUTE") or storage_role=="COMPUTE" and (not volume_id or root==anchor or not callable(mount_verified)):
+            raise DirectError("APPROVED_PROJECT_ROOT_REQUIRED")
+        self.storage_role, self.volume_id = storage_role, volume_id
+        if not allow_loopback and storage_role=="CENTRAL" and anchor == Path(Path.home().anchor).resolve():
             raise DirectError("SYSTEM_VOLUME_DENIED")
         self.secret, self.target_device, self.root_id = secret, target_device, root_id
         self.root, self.anchor = root, anchor
@@ -382,6 +405,7 @@ class DirectReceiver(ThreadingHTTPServer):
         self.mount_verified = mount_verified
         self.on_delivered = on_delivered
         self.peer_active = peer_active
+        self.local_hashes = {}
         self.revoked = set()
         self.lock = threading.RLock()
         super().__init__(address, _Handler)
@@ -417,6 +441,91 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+
+    def _verify_window(self, g, token, path):
+        # Keep each status call bounded so the sender can renew its grant or resume.
+        state = path.stat()
+        stamp = (str(path),state.st_dev,state.st_ino,state.st_size,state.st_mtime_ns,state.st_ctime_ns)
+        key = g["id"]
+        cache = self.server.local_hashes
+        entry = cache.get(key)
+        if entry is None or entry[0]!=stamp:
+            if len(cache)>=64:
+                cache.pop(next(iter(cache)))
+            entry = (stamp,0,hashlib.sha256())
+        _,offset,digest = entry
+        with path.open("rb") as src:
+            src.seek(offset)
+            end = min(state.st_size,offset+LOCAL_VERIFY_WINDOW)
+            while offset < end:
+                self._still_authorized(g,token)
+                block = src.read(min(CHUNK,end-offset))
+                if not block:
+                    cache.pop(key,None)
+                    return "MISMATCH"
+                digest.update(block)
+                offset += len(block)
+        if offset < state.st_size:
+            cache[key]=(stamp,offset,digest)
+            return "LOCAL_VERIFYING"
+        cache.pop(key,None)
+        after=path.stat()
+        if (state.st_size!=g["size"] or after.st_size!=state.st_size or after.st_mtime_ns!=state.st_mtime_ns
+                or after.st_ctime_ns!=state.st_ctime_ns or after.st_ino!=state.st_ino):
+            return "MISMATCH"
+        return "VERIFIED" if digest.hexdigest()==g["sha256"] else "MISMATCH"
+
+    def _copy_verified_local(self, g, token, candidate, final, meta):
+        # A received version must retain independent bytes when training resumes on its source.
+        if not candidate.is_file() or candidate.stat().st_size!=g["size"]:
+            return "MISSING"
+        tmp = meta.with_suffix(".reuse")
+        bad = meta.with_suffix(".reuse-rejected")
+        for item in (tmp,bad):
+            if item.is_symlink() or getattr(item,"is_junction",lambda:False)():
+                raise DirectError("SYMLINK_NOT_ALLOWED")
+        if bad.exists():
+            return "MISMATCH"
+        offset = tmp.stat().st_size if tmp.exists() else 0
+        if offset>g["size"]:
+            raise DirectError("RESUME_STATE_INVALID")
+        if shutil.disk_usage(self.server.root).free < g["size"]-offset+CHUNK:
+            raise DirectError("INSUFFICIENT_SPACE")
+        # A crash leaves a prefix. The complete staged output is independently hashed before publication.
+        if offset<g["size"] or not tmp.exists():
+            with tmp.open("ab") as out,candidate.open("rb") as src:
+                src.seek(offset)
+                end=min(g["size"],offset+LOCAL_VERIFY_WINDOW)
+                while offset<end:
+                    self._still_authorized(g,token)
+                    block=src.read(min(CHUNK,end-offset))
+                    if not block:
+                        break
+                    out.write(block)
+                    offset+=len(block)
+                out.flush()
+                os.fsync(out.fileno())
+            if offset<end:
+                self._still_authorized(g,token)
+                bad.touch(exist_ok=True)
+                tmp.unlink()
+                return "MISMATCH"
+            if offset<g["size"]:
+                return "LOCAL_VERIFYING"
+        status=self._verify_window(g,token,tmp)
+        if status=="LOCAL_VERIFYING":
+            return status
+        self._still_authorized(g,token)
+        if status=="VERIFIED":
+            final.parent.mkdir(parents=True,exist_ok=True)
+            try:
+                os.link(tmp,final,follow_symlinks=False)
+            except FileExistsError:
+                pass
+        else:
+            bad.touch(exist_ok=True)
+        tmp.unlink()
+        return status
 
     def _confirm_delivery(self, grant):
         if self.server.on_delivered is None:
@@ -522,6 +631,9 @@ class _Handler(BaseHTTPRequestHandler):
             token = self.headers.get("X-RIAN-Grant", "")
             g = verify_grant(self.server.secret, token, self.server.target_device, self.server.root_id,
                              hashlib.sha256(peer).hexdigest(), self.server.revoked)
+            if "storage_role" in g or self.server.storage_role=="COMPUTE":
+                if g.get("storage_role")!=self.server.storage_role or g.get("volume_id")!=self.server.volume_id:
+                    raise DirectError("GRANT_DENIED")
             if transfer_id != g["id"]:
                 raise DirectError("GRANT_DENIED")
             with self.server.lock:
@@ -535,13 +647,20 @@ class _Handler(BaseHTTPRequestHandler):
                         raise DirectError("DESTINATION_EXISTS")
                     self._confirm_delivery(g)
                     return self._reply(200, {"state": "ALREADY_PRESENT", "next": 0})
+                if operation=="status" and self.command=="GET" and not final.exists() and "reuse_path" in g:
+                    candidate=scoped_path(self.server.root,g["reuse_path"])
+                    if self._copy_verified_local(g,token,candidate,final,meta)=="LOCAL_VERIFYING":
+                        return self._reply(200,{"state":"LOCAL_VERIFYING"})
                 if operation == "status" and self.command == "GET" and not final.exists() and "reuse_id" in g:
                     receipt = meta.with_name(g["reuse_id"]+".receipt")
                     if receipt.is_file() and not receipt.is_symlink():
                         prior = json.loads(receipt.read_text("utf-8"))
                         if prior.get("sha256") == g["sha256"]:
                             candidate = scoped_path(self.server.root,prior["path"])
-                            if candidate.is_file() and candidate.stat().st_size == g["size"] and file_sha(candidate) == g["sha256"]:
+                            if "storage_role" in g:
+                                if self._copy_verified_local(g,token,candidate,final,meta)=="LOCAL_VERIFYING":
+                                    return self._reply(200,{"state":"LOCAL_VERIFYING"})
+                            elif candidate.is_file() and candidate.stat().st_size == g["size"] and file_sha(candidate) == g["sha256"]:
                                 self._still_authorized(g, token)
                                 final.parent.mkdir(parents=True, exist_ok=True)
                                 try:
@@ -549,7 +668,16 @@ class _Handler(BaseHTTPRequestHandler):
                                 except FileExistsError:
                                     pass
                 if final.exists():
-                    if final.is_file() and final.stat().st_size == g["size"] and file_sha(final) == g["sha256"]:
+                    verified=False
+                    if final.is_file() and final.stat().st_size==g["size"]:
+                        if "storage_role" in g:
+                            state=self._verify_window(g,token,final)
+                            if state=="LOCAL_VERIFYING":
+                                return self._reply(200,{"state":state})
+                            verified=state=="VERIFIED"
+                        else:
+                            verified=file_sha(final)==g["sha256"]
+                    if verified:
                         self._still_authorized(g, token)
                         self._receipt(g, meta)
                         self._confirm_delivery(g)
@@ -618,7 +746,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def send_file(*, address, tls_context, grant, source_root, relative_path, timeout=60,
-              stop_after_chunks=None, progress=None, tailscale_binary=None, peer_certificate=None, renew=None, bytes_per_second=0, peer_active=None):
+              stop_after_chunks=None, progress=None, tailscale_binary=None, peer_certificate=None, renew=None, bytes_per_second=0, peer_active=None, source_verified=None):
     """Stream one scoped source through an already authorized mTLS/Tailnet route."""
     url = urlsplit(address)
     if url.scheme != "https" or not url.hostname or url.path or url.query or url.fragment or url.username:
@@ -650,6 +778,8 @@ def send_file(*, address, tls_context, grant, source_root, relative_path, timeou
 
     def call(method, route, data=None, digest=None):
         nonlocal grant, raw, last_route_probe
+        if source_verified:
+            source_verified()
         if not ip.is_loopback and (conn.sock is None or time.monotonic() - last_route_probe >= 5):
             tailnet_preflight(address, tailscale_binary=tailscale_binary)
             last_route_probe = time.monotonic()
@@ -677,6 +807,8 @@ def send_file(*, address, tls_context, grant, source_root, relative_path, timeou
 
     try:
         status = call("GET", "/status/0")
+        while status["state"]=="LOCAL_VERIFYING":
+            status=call("GET","/status/0")
         if status["state"] == "ALREADY_PRESENT":
             return status
         index = status["next"]

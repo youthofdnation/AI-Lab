@@ -70,6 +70,14 @@ export class StagingSqlite {
         'CREATE TABLE IF NOT EXISTS direct_transfer_intents (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, owner TEXT NOT NULL, client_ref TEXT NOT NULL, src TEXT NOT NULL, dst TEXT NOT NULL, source_root TEXT NOT NULL, target_root TEXT NOT NULL, source_cert_sha256 TEXT NOT NULL, target_endpoint TEXT NOT NULL, path_cipher BLOB NOT NULL, path_iv BLOB NOT NULL, path_tag BLOB NOT NULL, name TEXT NOT NULL, size INTEGER, sha256 TEXT, state TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, request_key TEXT NOT NULL, progress INTEGER NOT NULL DEFAULT 0, error TEXT, UNIQUE(tenant,owner,request_key))',
         'CREATE TABLE IF NOT EXISTS direct_projects (id TEXT PRIMARY KEY REFERENCES direct_transfer_intents(id) ON DELETE CASCADE, project TEXT NOT NULL, version TEXT NOT NULL, model_name TEXT)',
         'CREATE TABLE IF NOT EXISTS direct_members (id TEXT PRIMARY KEY REFERENCES direct_transfer_intents(id) ON DELETE CASCADE, project_id TEXT NOT NULL REFERENCES direct_projects(id) ON DELETE CASCADE, entry_type TEXT NOT NULL, reuse_id TEXT)',
+        'CREATE TABLE IF NOT EXISTS model_versions (scope TEXT NOT NULL,release_key TEXT NOT NULL,fingerprint TEXT NOT NULL,PRIMARY KEY(scope,release_key))',
+        'CREATE TABLE IF NOT EXISTS model_requests (request_id TEXT PRIMARY KEY REFERENCES direct_projects(id) ON DELETE CASCADE,scope TEXT NOT NULL,release_key TEXT NOT NULL,source_layout TEXT NOT NULL,dst_volume TEXT NOT NULL,src_volume TEXT NOT NULL)',
+        'CREATE TABLE IF NOT EXISTS model_history (request_id TEXT PRIMARY KEY,scope TEXT NOT NULL,release_key TEXT NOT NULL,created INTEGER NOT NULL,terminal_state TEXT)',
+        'CREATE INDEX IF NOT EXISTS idx_model_history_release ON model_history(scope,release_key)',
+        'CREATE TABLE IF NOT EXISTS model_reuse (member TEXT PRIMARY KEY REFERENCES direct_members(id) ON DELETE CASCADE,release_key TEXT NOT NULL,cipher BLOB NOT NULL,iv BLOB NOT NULL,tag BLOB NOT NULL)',
+        'CREATE INDEX IF NOT EXISTS model_request_release ON model_requests(scope,release_key)',
+        "CREATE TABLE IF NOT EXISTS model_copies (scope TEXT NOT NULL,release_key TEXT NOT NULL,device TEXT NOT NULL,volume TEXT NOT NULL,verification TEXT NOT NULL,verified_at INTEGER NOT NULL,layout TEXT NOT NULL,execution TEXT NOT NULL DEFAULT 'UNKNOWN',execution_at INTEGER,PRIMARY KEY(scope,release_key,device,volume))",
+        'CREATE TABLE IF NOT EXISTS model_devices (scope TEXT NOT NULL,device TEXT NOT NULL,volume TEXT NOT NULL,payload TEXT NOT NULL,observed_at INTEGER NOT NULL,PRIMARY KEY(scope,device,volume))',
         'CREATE INDEX IF NOT EXISTS idx_direct_members_project ON direct_members(project_id)',
         'CREATE INDEX IF NOT EXISTS idx_direct_transfer_agent ON direct_transfer_intents(tenant,src,state,created)'
       ];

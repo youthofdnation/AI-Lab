@@ -101,18 +101,18 @@ def inventory():
         return macos()
     raise RuntimeError("STORAGE_PLATFORM_UNSUPPORTED")
 
-def external_mount(anchor, volume_id, snapshot):
+def external_mount(anchor, volume_id, snapshot, *, role='CENTRAL'):
     """Never accept missing/ambiguous IDs, internal/unknown media, or another mount."""
     if not volume_id or not os.path.isabs(anchor):
         return False
     matches = [v for v in snapshot["volumes"] if v["id"] and v["id"].casefold()==volume_id.casefold()]
-    return (len(matches)==1 and matches[0]["external"] is True and
+    return (len(matches)==1 and (matches[0]["external"] is True or role=="COMPUTE") and
             any(os.path.normcase(os.path.normpath(m))==os.path.normcase(os.path.normpath(anchor)) for m in matches[0]["mounts"]))
 
-def volume_verifier(anchor, volume_id):
+def volume_verifier(anchor, volume_id, *, role='CENTRAL'):
     # Confirm external physical backing at startup. Confirm the mounted volume
     # identity on every operation without spawning PowerShell per chunk.
-    if not external_mount(anchor, volume_id, inventory()):
+    if role not in ('CENTRAL','COMPUTE') or not external_mount(anchor, volume_id, inventory(), role=role):
         raise ValueError("EXTERNAL_MOUNT_NOT_VERIFIED")
     initial_dev = os.stat(anchor).st_dev
     def verify(current):
@@ -127,8 +127,8 @@ def volume_verifier(anchor, volume_id):
         if (info.get("VolumeUUID") or info.get("APFSVolumeUUID")) != volume_id or info.get("MountPoint") != str(current):
             return False
         if type(info.get("Internal")) is bool:
-            return not info["Internal"]
-        return external_mount(anchor,volume_id,inventory())
+            return role=="COMPUTE" or not info["Internal"]
+        return external_mount(anchor,volume_id,inventory(),role=role)
     return verify
 
 if __name__ == "__main__":
