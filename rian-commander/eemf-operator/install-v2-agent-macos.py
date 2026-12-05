@@ -20,7 +20,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 LABEL = "company.rian.commander.v2.agent"
-FILES = ("storage_inventory.py", "rian-v2-agent.py", "rian_mail_index.py", "tenant-artifact-agent.py", "rian_fleet_tasks.py", "rian_ai_worker.py", "youngmin_qlora_measure.py", "rian_maintenance.py")
+FILES = ("storage_inventory.py", "rian-v2-agent.py", "rian_mail_index.py", "tenant-artifact-agent.py", "rian_fleet_tasks.py", "rian_ai_worker.py", "youngmin_qlora_measure.py", "rian_maintenance.py", "rian_exec.py")
 AI_KINDS = {"salpion.worker.status", "salpion.worker.start", "salpion.worker.stop"}
 MAINT_KINDS = {"agent.status", "agent.health", "agent.update.check", "agent.update.plan",
                "agent.update.apply", "agent.update.status", "agent.update.rollback"}

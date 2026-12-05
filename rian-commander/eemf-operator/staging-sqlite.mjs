@@ -49,7 +49,13 @@ export class StagingSqlite {
         'CREATE TABLE IF NOT EXISTS passkey_credentials (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, owner TEXT NOT NULL, rp_id TEXT NOT NULL, public_key_cipher BLOB NOT NULL, public_key_iv BLOB NOT NULL, public_key_tag BLOB NOT NULL, counter INTEGER NOT NULL, transports TEXT NOT NULL, status TEXT NOT NULL, created INTEGER NOT NULL)',
         'CREATE INDEX IF NOT EXISTS idx_passkeys_owner ON passkey_credentials(tenant,owner,status)',
         'CREATE TABLE IF NOT EXISTS passkey_challenges (id TEXT PRIMARY KEY, kind TEXT NOT NULL, challenge TEXT NOT NULL, tenant TEXT, owner TEXT, session_sha TEXT, flow_sha TEXT, request_id TEXT, scope_hash TEXT, scope_json TEXT, created INTEGER NOT NULL, expires INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0)',
-        'CREATE TABLE IF NOT EXISTS owner_identity_bindings (tenant TEXT NOT NULL, owner TEXT NOT NULL, provider TEXT NOT NULL, subject_sha TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(tenant,owner,provider), UNIQUE(provider,subject_sha))'
+        'CREATE TABLE IF NOT EXISTS owner_identity_bindings (tenant TEXT NOT NULL, owner TEXT NOT NULL, provider TEXT NOT NULL, subject_sha TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(tenant,owner,provider), UNIQUE(provider,subject_sha))',
+        // Additive remote execution tables: owner-approved session scopes (encrypted), streamed command
+        // output and queued input per job (encrypted; purged after the job ends, see durable-long-jobs).
+        'CREATE TABLE IF NOT EXISTS exec_grants (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, owner TEXT NOT NULL, device TEXT NOT NULL, scope_cipher BLOB NOT NULL, scope_iv BLOB NOT NULL, scope_tag BLOB NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, runs_left INTEGER NOT NULL, max_runs INTEGER NOT NULL, state TEXT NOT NULL, source_job TEXT NOT NULL)',
+        'CREATE INDEX IF NOT EXISTS idx_exec_grants ON exec_grants(tenant,owner,device,state,expires)',
+        'CREATE TABLE IF NOT EXISTS long_job_output (job_id TEXT NOT NULL REFERENCES long_jobs(id) ON DELETE CASCADE, seq INTEGER NOT NULL, at INTEGER NOT NULL, bytes INTEGER NOT NULL, cipher BLOB NOT NULL, iv BLOB NOT NULL, tag BLOB NOT NULL, PRIMARY KEY(job_id,seq))',
+        'CREATE TABLE IF NOT EXISTS long_job_input (job_id TEXT NOT NULL REFERENCES long_jobs(id) ON DELETE CASCADE, seq INTEGER NOT NULL, at INTEGER NOT NULL, eof INTEGER NOT NULL, cipher BLOB NOT NULL, iv BLOB NOT NULL, tag BLOB NOT NULL, PRIMARY KEY(job_id,seq))'
       ];
       this.#db.exec(ddl.join(';')+';');
       // fleet_jobs gained work_units after its first version: add it to an older table in place.

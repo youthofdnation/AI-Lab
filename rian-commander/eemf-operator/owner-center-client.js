@@ -173,7 +173,8 @@ async function approveJob(jobId,repeat=false){
       const response=await webauthn.startAuthentication({optionsJSON:{...ready.options,timeout}});
       a.step='verify';notify('패스키 확인 완료. 서버에 승인을 기록합니다…');
       const result=await post('approve/verify',{challenge_id:ready.challengeId,response,kind:'approve_job'});
-      notify('작업 승인 완료 · '+result.state+' · 작업 ID '+result.jobId);
+      notify(result.sessionId?'원격 실행 세션 승인 완료 · 세션 ID '+result.sessionId+'. 기간 동안 범위 안의 일반 요청은 추가 승인 없이 실행됩니다.':
+        '작업 승인 완료 · '+result.state+' · 작업 ID '+result.jobId);
       report('approve','succeeded',a,null,{attachment:response.authenticatorAttachment,jobId});
     }catch(error){
       const c=classify(error);
@@ -199,13 +200,16 @@ function render(state){
   const pending=[...state.pending_jobs].reverse(),log=state.passkey_log||[];
   center.innerHTML='<section><h2>소유자 보안</h2><p>'+esc(state.device)+' · 로그인 방식: '+esc(state.auth_method)+' · 세션 만료: '+esc(when(state.session_expires_at))+'</p><p>등록된 패스키: '+state.passkeys.length+'개</p>'+
     (state.auth_method==='password'||state.auth_method==='google'?'<button data-action="register">Windows Hello·Touch ID·모바일 패스키 등록</button>'+state.passkeys.map(k=>'<p>패스키 …'+esc(k.id_suffix)+' · '+esc(when(k.created_at))+' <button data-action="revoke-passkey" data-id="'+esc(k.id)+'">패스키 철회</button></p>').join(''):'')+
-    '<button data-action="logout">로그아웃</button></section><section><h2>승인 대기 (저장장치 조회·에이전트 유지보수)</h2>'+
+    '<button data-action="logout">로그아웃</button></section><section><h2>승인 대기 (저장장치 조회·에이전트 유지보수·원격 실행)</h2>'+
     (pending.length?'<p class="muted">휴대폰으로 인증할 때: 버튼을 누른 뒤 PC에 QR 코드가 보이면 휴대폰 카메라로 스캔하고 휴대폰에서 지문·얼굴로 확인하세요. 인증이 끝날 때까지 이 화면을 새로고침하지 마세요.</p>'+
-      pending.map(j=>'<article><p>'+esc(j.device)+' · '+esc(j.label)+' · 만료 '+esc(when(j.expires_at))+'</p><ul>'+j.lines.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul><p><code>'+esc(JSON.stringify(j.params))+'</code></p>'+
-      '<button data-action="approve-job" data-id="'+esc(j.job_id)+'">패스키로 이번 작업만 승인</button>'+
+      pending.map(j=>'<article><p>'+esc(j.device)+' · '+esc(j.label)+' · 만료 '+esc(when(j.expires_at))+'</p><ul>'+j.lines.map(x=>x.startsWith('⚠')?'<li style="color:#ffbd83;font-weight:600">'+esc(x)+'</li>':'<li>'+esc(x)+'</li>').join('')+'</ul><p><code>'+esc(JSON.stringify(j.params))+'</code></p>'+
+      '<button data-action="approve-job" data-id="'+esc(j.job_id)+'">'+(j.kind==='exec.session'?'패스키로 이 원격 실행 세션 승인':'패스키로 이번 작업만 승인')+'</button>'+
       (j.grantable?'<button data-action="repeat-inventory" data-id="'+esc(j.job_id)+'">동일 장치 저장장치 조회를 24시간 동안 추가 12회 승인</button>':'')+'</article>').join(''):'<p>대기 중인 승인 요청이 없습니다.</p>')+
     '</section><section><h2>활성 조회 권한</h2>'+(state.grants.length?state.grants.map(g=>'<article><p>'+esc(g.device)+' · 남은 실행: '+esc(g.runs_left)+' · 만료: '+esc(when(g.expires_at))+'</p><button data-action="revoke" data-id="'+esc(g.grant_id)+'">즉시 철회</button></article>').join(''):'<p>활성 권한 없음</p>')+
-    '</section><section><h2>최근 작업</h2><ul>'+state.jobs.map(j=>'<li>'+esc(j.device)+' · '+esc(j.kind)+' · '+esc(j.state)+' · '+esc(when(j.created_at))+'</li>').join('')+'</ul></section>'+
+    '</section>'+((state.exec_sessions||[]).length?'<section><h2>활성 원격 실행 세션</h2>'+state.exec_sessions.map(x=>'<article><p>'+esc(x.device)+' · 남은 실행 '+esc(x.runs_left)+'/'+esc(x.max_runs)+' · 만료 '+esc(when(x.expires_at))+'</p><ul>'+
+      '<li>허용 디렉터리: '+esc(x.roots.join(', '))+'</li><li>허용 기능: '+esc(x.capabilities.join(', '))+'</li><li>명령 범위: '+esc(x.command_policy.mode==='prefixes'?x.command_policy.prefixes.join(' | '):'위험하지 않은 명령')+'</li></ul>'+
+      '<button data-action="revoke-exec" data-id="'+esc(x.session_id)+'">세션 즉시 철회</button></article>').join('')+'</section>':'')+
+    '<section><h2>최근 작업</h2><ul>'+state.jobs.map(j=>'<li>'+esc(j.device)+' · '+esc(j.kind)+' · '+esc(j.state)+' · '+esc(when(j.created_at))+'</li>').join('')+'</ul></section>'+
     '<section><h2>최근 패스키 인증 기록</h2>'+(log.length?'<ul>'+log.map(e=>'<li>'+esc(when(e.at))+' · '+esc(e.action)+(e.detail?' · <code>'+esc(e.detail)+'</code>':'')+'</li>').join('')+'</ul>':'<p>기록 없음</p>')+'</section>';
 }
 let last='',failures=0,poller=null;
@@ -240,6 +244,11 @@ center?.addEventListener('click',async event=>{
       if(confirm('이 권한을 즉시 철회하시겠습니까?')){
         const result=await post('revoke',{grant_id:button.dataset.id});
         notify('권한 철회 완료 · '+result.grant_id);await refresh(true);
+      }
+    }else if(action==='revoke-exec'){
+      if(confirm('이 원격 실행 세션을 즉시 철회하시겠습니까? 대기 중인 실행은 취소되고 실행 중인 명령은 중지됩니다.')){
+        const result=await post('exec/revoke',{session_id:button.dataset.id});
+        notify('원격 실행 세션 철회 완료 · 취소 '+result.cancelled+'건 · 중지 요청 '+result.stopping+'건');await refresh(true);
       }
     }else if(action==='revoke-passkey'){
       if(confirm('이 패스키를 즉시 철회하시겠습니까?')){

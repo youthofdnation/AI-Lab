@@ -6,12 +6,20 @@
  * own local allowlist and builds the fixed local operation itself, so a
  * compromised relay cannot turn a mail sync into an arbitrary command.
  *
+ * The one deliberate exception is the owner-approved remote execution family
+ * (exec.*, file.*; REMOTE-EXECUTION.md): it carries a command or a path, and it
+ * exists only when the server is configured for it (allowRemoteExec), only for
+ * devices whose fleet policy holds the remote_exec data class, only on PCs whose
+ * own config enables the kinds with a local exec policy, and every job is
+ * approved with a passkey, once or through a time-limited session scope.
+ *
  * Mail bounds are NOT re-invented here: they come from the reviewed
  * `planOutlookOperation` scope (1-14 day sync, <=1000 messages, one hex message
  * ID per read, metadata-only search). No kind can send, delete or move mail.
  */
 import {createHash} from 'node:crypto';
-import {STORAGE_METADATA,AGENT_MAINTENANCE} from './fleet-policy.mjs';
+import {STORAGE_METADATA,AGENT_MAINTENANCE,REMOTE_EXEC} from './fleet-policy.mjs';
+import {classify,validateSessionScope,absolutePath,SHELLS,MAX_COMMAND,MAX_TIMEOUT} from './exec-policy.mjs';
 import {planOutlookOperation} from './outlook-ops-scope.mjs';
 
 const sha=x=>createHash('sha256').update(x).digest('hex');
@@ -238,17 +246,87 @@ function agentKinds(releases){
   };
 }
 
+const CAP_KO={run:'명령 실행',input:'실행 중 입력',processes:'프로세스 목록',read:'파일 읽기·목록',search:'파일 검색',write:'파일 쓰기·폴더 생성·이동',edit:'파일 정밀 편집'};
+export const EXEC_KIND_NAMES=Object.freeze(['exec.run','exec.processes','exec.session','file.read','file.list','file.info','file.search','file.write','file.edit','file.mkdir','file.move']);
+function execKinds(){
+  const base={lockGroup:null,dataClass:REMOTE_EXEC,grantable:false,passkeyOnly:true,ramMiB:64,gpu:false,maxRuntimeSeconds:120,leaseSeconds:60,
+    // An approved command should not start hours later when a PC comes back online.
+    queueTtlSeconds:1800};
+  const text=(v,lo,hi)=>typeof v==='string'&&v.length>=lo&&v.length<=hi&&!v.includes('\0');
+  const int=(v,d,lo,hi)=>{const x=v===undefined?d:v;if(!Number.isInteger(x)||x<lo||x>hi)throw Error('INVALID_PARAMS');return x;};
+  const path=v=>{if(!absolutePath(v))throw Error('INVALID_PATH');return v;};
+  const digest=v=>{if(v!==undefined&&(typeof v!=='string'||!/^[0-9a-f]{64}$/.test(v)))throw Error('INVALID_PARAMS');return v;};
+  const clean=o=>Object.fromEntries(Object.entries(o).filter(([,v])=>v!==undefined));
+  const notSandbox='이 PC에 로그인한 사용자 권한으로 실행되며 샌드박스가 아님 (허용 디렉터리는 시작 위치와 파일 도구만 제한)';
+  const file=(label,capability,keys,required,build,describe)=>({...base,label,execCapability:capability,
+    validate(p){exactKeys(p,keys,required);return clean(build(p));},describe:p=>[...describe(p),notSandbox]});
+  return {
+    'exec.run':{...base,label:'원격 명령 실행',execCapability:'run',streams:true,maxRuntimeSeconds:MAX_TIMEOUT+120,leaseSeconds:30,
+      runtimeFor:p=>p.timeout_seconds+60,
+      validate(p){
+        exactKeys(p,['shell','command','cwd','timeout_seconds','stdin'],['shell','command','cwd']);
+        if(!SHELLS.includes(p.shell)||!text(p.command,1,MAX_COMMAND)||!/\S/.test(p.command))throw Error('INVALID_PARAMS');
+        const stdin=p.stdin===undefined?false:p.stdin;
+        if(typeof stdin!=='boolean')throw Error('INVALID_PARAMS');
+        if(classify(p.command).level==='blocked')throw Error('COMMAND_BLOCKED');
+        return {shell:p.shell,command:p.command,cwd:path(p.cwd),timeout_seconds:int(p.timeout_seconds,600,1,MAX_TIMEOUT),stdin};
+      },
+      describe(p){
+        const r=classify(p.command),t=p.timeout_seconds;
+        return ['셸: '+p.shell+' · 작업 디렉터리: '+p.cwd,'명령 원문: '+p.command,
+          '제한 시간: '+(t>=60?Math.round(t/60)+'분':t+'초')+' (넘기거나 취소하면 이 명령이 시작한 프로세스 트리만 종료)',
+          p.stdin?'실행 중 입력 전달 허용 (입력도 위험 명령 검사를 거침)':'실행 중 입력 전달 없음',
+          r.level==='dangerous'?'⚠ 위험 명령 ('+r.reasons.join(', ')+'): 세션 승인으로는 실행되지 않으며 이번 1건만 승인':'위험 등급: 일반',
+          '출력은 실시간 저장(암호화, 작업당 최근 2MB)되고 종료 코드와 함께 결과에 남음',notSandbox];
+      }},
+    'exec.processes':{...base,label:'프로세스 목록 조회 (읽기 전용)',execCapability:'processes',maxRuntimeSeconds:60,
+      validate(p){exactKeys(p,[]);return {};},
+      describe:()=>['PID·부모 PID·이름·CPU·메모리를 조회하고 RIAN이 시작한 프로세스를 표시','아무것도 종료하거나 바꾸지 않음']},
+    'exec.session':{...base,label:'원격 실행 세션 승인 (기간·횟수·범위 제한)',noDispatch:true,maxRuntimeSeconds:60,
+      validate:p=>validateSessionScope(p),
+      describe:p=>['기간: '+p.minutes+'분 · 최대 실행 '+p.max_runs+'회 (승인하면 바로 시작, 권한센터에서 즉시 철회 가능)',
+        '허용 디렉터리: '+p.roots.join(', '),'허용 기능: '+p.capabilities.map(c=>CAP_KO[c]).join(', '),
+        '명령 범위: '+(p.command_policy.mode==='prefixes'?'다음으로 시작하는 단일 명령만 — '+p.command_policy.prefixes.join(' | '):'위험하지 않은 명령'),
+        '위험 명령(재귀 삭제·서비스·레지스트리·원격 코드 실행 등)은 이 세션과 관계없이 매번 별도 패스키 승인',
+        '차단 명령(권한 상승·디스크 포맷·전원·보안 기능 끄기·계정·자격증명 저장소)은 어떤 승인으로도 실행 불가',notSandbox]},
+    'file.read':file('파일 읽기','read',['path','offset','length'],['path'],
+      p=>({path:path(p.path),offset:int(p.offset,0,-10_000_000,10_000_000),length:int(p.length,500,1,5000)}),
+      p=>['읽기: '+p.path+' (줄 '+p.offset+'부터 최대 '+p.length+'줄, 응답 약 60KB까지)']),
+    'file.list':file('폴더 목록','read',['path','depth'],['path'],p=>({path:path(p.path),depth:int(p.depth,1,1,3)}),
+      p=>['목록: '+p.path+' (깊이 '+p.depth+')']),
+    'file.info':file('파일 정보','read',['path'],['path'],p=>({path:path(p.path)}),p=>['정보: '+p.path+' (크기·시각·SHA-256)']),
+    'file.search':file('파일 검색','search',['root','name','content','max_results'],['root'],p=>{
+        if(p.name===undefined&&p.content===undefined)throw Error('INVALID_PARAMS');
+        if(p.name!==undefined&&!text(p.name,1,200))throw Error('INVALID_PARAMS');
+        if(p.content!==undefined&&!text(p.content,1,500))throw Error('INVALID_PARAMS');
+        return {root:path(p.root),name:p.name,content:p.content,max_results:int(p.max_results,50,1,200)};},
+      p=>['검색 위치: '+p.root,(p.name?'이름: '+p.name+' ':'')+(p.content?'내용: '+p.content:''),'최대 20초·파일 2만 개·결과 '+p.max_results+'개']),
+    'file.write':file('파일 쓰기','write',['path','content','mode','expected_sha256'],['path','content','mode'],p=>{
+        if(typeof p.content!=='string'||Buffer.byteLength(p.content,'utf8')>512*1024||!['create','overwrite','append'].includes(p.mode))throw Error('INVALID_PARAMS');
+        return {path:path(p.path),content:p.content,mode:p.mode,expected_sha256:digest(p.expected_sha256)};},
+      p=>['쓰기: '+p.path+' · 방식 '+({create:'새 파일',overwrite:'덮어쓰기',append:'이어 쓰기'})[p.mode]+' · '+Buffer.byteLength(p.content,'utf8')+'바이트',
+        p.mode==='overwrite'?'기존 파일의 현재 SHA-256('+(p.expected_sha256||'없음')+')이 맞을 때만 교체':'원자적 쓰기(임시 파일 후 교체)']),
+    'file.edit':file('파일 정밀 편집','edit',['path','old_text','new_text','expected_count','expected_sha256'],['path','old_text','new_text'],p=>{
+        if(!text(p.old_text,1,65536)||typeof p.new_text!=='string'||p.new_text.length>65536)throw Error('INVALID_PARAMS');
+        return {path:path(p.path),old_text:p.old_text,new_text:p.new_text,expected_count:int(p.expected_count,1,1,1000),expected_sha256:digest(p.expected_sha256)};},
+      p=>['편집: '+p.path+' · 정확히 '+p.expected_count+'곳 일치할 때만 바꿈 (다르면 변경 없음)','바꿀 내용: '+p.old_text.slice(0,200)+' → '+p.new_text.slice(0,200)]),
+    'file.mkdir':file('폴더 만들기','write',['path'],['path'],p=>({path:path(p.path)}),p=>['폴더 만들기: '+p.path]),
+    'file.move':file('파일 이동·이름 바꾸기','write',['from','to'],['from','to'],p=>({from:path(p.from),to:path(p.to)}),
+      p=>['이동: '+p.from+' → '+p.to+' (대상이 있으면 거부)'])
+  };
+}
+
 export class LongJobKinds {
   #kinds;
   #releases;
-  constructor({allowStorageInventory=false,allowDiagnostics=false,allowFleet=false,agentReleases=null}={}){
+  constructor({allowStorageInventory=false,allowDiagnostics=false,allowFleet=false,agentReleases=null,allowRemoteExec=false}={}){
     this.#releases=agentReleases===null?null:validateAgentReleases(agentReleases);
     this.#kinds=new Map(Object.entries({...MAIL_KINDS,...(allowStorageInventory ? {
       'storage.inventory': {label:'저장장치 메타데이터 조회',lockGroup:'storage-inventory',maxRuntimeSeconds:180,dataClass:STORAGE_METADATA,
         leaseSeconds:60,grantable:true,validate(params){exactKeys(params,[]);return {};},
         describe:()=>['물리 디스크, 파티션, 마운트된 볼륨의 식별자·파일시스템·용량·암호화 상태 조회']}
     }:{}),...(allowDiagnostics===true?DIAG_KINDS:{}),...(allowFleet===true?FLEET_KINDS:{}),
-      ...(this.#releases?agentKinds(this.#releases):{})}));
+      ...(this.#releases?agentKinds(this.#releases):{}),...(allowRemoteExec===true?execKinds():{})}));
   }
   /** Releases the owner may approve for one device (configuration only). */
   releasesFor(deviceId){return this.#releases?this.#releases.filter(r=>r.device===deviceId):[];}

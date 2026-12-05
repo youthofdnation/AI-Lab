@@ -9,7 +9,8 @@
  *  POST /v2/approve/<id>                owner password -> QUEUED, optional exact-scope standing grant
  *
  * There is deliberately NO MCP tool that approves a job: approval needs the
- * tenant owner's password in a browser page served by this service.
+ * tenant owner's password in a browser page served by this service, or (storage
+ * inventory, agent maintenance, remote execution) a passkey in the permission center.
  */
 import {createHmac,randomBytes,scryptSync,timingSafeEqual,createHash} from 'node:crypto';
 import {TenantDirectory} from './tenant-artifact-core.mjs';
@@ -69,9 +70,49 @@ function maintenanceTools(kindNames){
         required:['device','action'],additionalProperties:false}}
   ];
 }
+const WAIT={type:'integer',minimum:0,maximum:20,description:'Seconds to wait for the result (default 8).'};
+const KEY_SCHEMA={type:'string',pattern:'^[A-Za-z0-9_-]{16,80}$'};
+const FILE_TOOLS={rian_v2_file_read:'file.read',rian_v2_file_write:'file.write',rian_v2_file_edit:'file.edit',
+  rian_v2_file_search:'file.search',rian_v2_file_list:'file.list'};
+const MANAGE={info:'file.info',mkdir:'file.mkdir',move:'file.move'};
+function execTools(kindNames){
+  if(!kindNames.includes('exec.run'))return [];
+  const obj=(properties,required)=>({type:'object',properties:{device:{type:'string'},...properties,wait_seconds:WAIT,request_key:KEY_SCHEMA},required:['device',...required],additionalProperties:false});
+  const approval='Inside an approved session scope (rian_v2_exec_session_request) it runs at once; otherwise the owner approves it once with a passkey (approval_url). ';
+  return [
+    {name:'rian_v2_exec_run',description:'Run one shell command on a PC and stream its output. '+approval+'Dangerous commands (recursive delete, service/registry/schedule changes, remote code execution, force git) always need their own approval; blocked commands (privilege elevation, disk format, power off, security controls off, accounts, credential stores) are refused. shell: zsh|bash|sh (macOS/Linux) or powershell|cmd (Windows). cwd must be inside the allowed roots. stdin:true lets rian_v2_exec_input send input. Not a sandbox: it runs as the signed-in user. Returns job_id, and with wait_seconds the first output or the result.',
+      inputSchema:obj({command:{type:'string',maxLength:8000},cwd:{type:'string'},shell:{type:'string',enum:['zsh','bash','sh','powershell','cmd']},
+        timeout_seconds:{type:'integer',minimum:1,maximum:43200},stdin:{type:'boolean'}},['command','cwd','shell'])},
+    {name:'rian_v2_exec_output',description:'Read a command\'s stdout/stderr after after_seq (send back next_seq to continue). wait_seconds (0-20) waits for new output or the end. Includes exit code and result when it ended.',
+      inputSchema:{type:'object',properties:{job_id:{type:'string'},after_seq:{type:'integer',minimum:0},max_bytes:{type:'integer',minimum:1000,maximum:200000},wait_seconds:WAIT},required:['job_id'],additionalProperties:false}},
+    {name:'rian_v2_exec_input',description:'Send input to a running command that was started with stdin:true (e.g. answer a prompt, drive a REPL). eof:true closes its input. Input passes the same risk rules: dangerous or blocked text is refused.',
+      inputSchema:{type:'object',properties:{job_id:{type:'string'},text:{type:'string',maxLength:16384},eof:{type:'boolean'}},required:['job_id','text'],additionalProperties:false}},
+    {name:'rian_v2_exec_processes',description:'List processes on a PC (read only): PID, parent, name, CPU, memory; marks processes started by RIAN commands. To stop a command use rian_v2_cancel_job on its job (only that command\'s process tree is stopped). '+approval,
+      inputSchema:obj({},[])},
+    {name:'rian_v2_exec_session_request',description:'Ask the owner to approve, once with a passkey, a time-limited remote execution session for one PC: minutes 15|30|60, max_runs 1-200, roots (absolute directories, max 8), capabilities (run, input, processes, read, search, write, edit) and command_policy {mode:any_normal} or {mode:prefixes, prefixes:[...]} (single commands only). Until it expires, is used up or is revoked, requests inside the scope run without another approval. Returns approval_url.',
+      inputSchema:{type:'object',properties:{device:{type:'string'},minutes:{type:'integer',enum:[15,30,60]},max_runs:{type:'integer',minimum:1,maximum:200},
+        roots:{type:'array',items:{type:'string'},minItems:1,maxItems:8},capabilities:{type:'array',items:{type:'string',enum:['run','input','processes','read','search','write','edit']},minItems:1},
+        command_policy:{type:'object'},request_key:KEY_SCHEMA},required:['device','minutes','max_runs','roots','capabilities','command_policy'],additionalProperties:false}},
+    {name:'rian_v2_exec_sessions',description:'List active remote execution sessions with their scope, expiry and remaining runs.',inputSchema:{type:'object',properties:{},additionalProperties:false}},
+    {name:'rian_v2_exec_session_revoke',description:'Revoke a remote execution session immediately: no new run starts, queued runs are cancelled and running commands are stopped.',
+      inputSchema:{type:'object',properties:{session_id:{type:'string'}},required:['session_id'],additionalProperties:false}},
+    {name:'rian_v2_file_read',description:'Read a text file on a PC by lines (offset from 0, negative from the end; length up to 5000 lines, about 60 KB). Returns text, total_lines and SHA-256. '+approval,
+      inputSchema:obj({path:{type:'string'},offset:{type:'integer'},length:{type:'integer',minimum:1,maximum:5000}},['path'])},
+    {name:'rian_v2_file_write',description:'Write a text file on a PC atomically. mode: create (fails if it exists) | overwrite (needs the file\'s current expected_sha256, so unseen changes are never overwritten) | append. Up to 512 KB. '+approval,
+      inputSchema:obj({path:{type:'string'},content:{type:'string'},mode:{type:'string',enum:['create','overwrite','append']},expected_sha256:{type:'string'}},['path','content','mode'])},
+    {name:'rian_v2_file_edit',description:'Replace exact text in a file on a PC. Changes nothing unless old_text occurs exactly expected_count times (default 1); expected_sha256 guards against concurrent edits. '+approval,
+      inputSchema:obj({path:{type:'string'},old_text:{type:'string'},new_text:{type:'string'},expected_count:{type:'integer',minimum:1,maximum:1000},expected_sha256:{type:'string'}},['path','old_text','new_text'])},
+    {name:'rian_v2_file_search',description:'Search files on a PC under root by name (glob or substring) and/or content (substring, case-insensitive); skips .git, node_modules and similar; 20 s, 20,000 files, up to max_results. '+approval,
+      inputSchema:obj({root:{type:'string'},name:{type:'string'},content:{type:'string'},max_results:{type:'integer',minimum:1,maximum:200}},['root'])},
+    {name:'rian_v2_file_list',description:'List a directory on a PC (depth 1-3, up to 1000 entries). '+approval,
+      inputSchema:obj({path:{type:'string'},depth:{type:'integer',minimum:1,maximum:3}},['path'])},
+    {name:'rian_v2_file_manage',description:'File metadata and moves on a PC. action info {path}: size, time, SHA-256; mkdir {path}; move {from,to}: never overwrites. '+approval,
+      inputSchema:obj({action:{type:'string',enum:['info','mkdir','move']},path:{type:'string'},from:{type:'string'},to:{type:'string'}},['action'])}
+  ];
+}
 function tools(kinds){
-  const kindNames=kinds.names(),workKinds=kindNames.filter(k=>!k.startsWith('agent.'));
-  return [...maintenanceTools(kindNames),...(kindNames.includes('storage.inventory')?[{name:'rian_v2_storage_inventory',description:'Read disk, partition, mount and volume metadata using the device inventory grant.',inputSchema:{type:'object',properties:{device:{type:'string'},request_key:{type:'string'}},required:['device'],additionalProperties:false}}]:[]),
+  const kindNames=kinds.names(),workKinds=kindNames.filter(k=>!k.startsWith('agent.')&&!k.startsWith('exec.')&&!k.startsWith('file.'));
+  return [...maintenanceTools(kindNames),...execTools(kindNames),...(kindNames.includes('storage.inventory')?[{name:'rian_v2_storage_inventory',description:'Read disk, partition, mount and volume metadata using the device inventory grant.',inputSchema:{type:'object',properties:{device:{type:'string'},request_key:{type:'string'}},required:['device'],additionalProperties:false}}]:[]),
     {name:'rian_v2_devices',description:'List this tenant\'s registered PCs and whether each V2 agent is online. Read only.',inputSchema:{type:'object',properties:{},additionalProperties:false}},
     {name:'rian_v2_start_job',description:'Start a long-running remote job and return job_id IMMEDIATELY (no 28 s limit). If no exact-scope standing grant exists, the result contains approval_url for the owner to approve once in a browser. Kinds: mail.sync {days 1-14, maxMessages 1-1000} merges new mail into the local index with automatic backup; mail.search {query, limit 1-20} returns metadata only; mail.read {messageId} returns ONE selected message body and always needs its own approval'+(kindNames.includes('diag.wait')?'; diag.wait {seconds 1-900} is a synthetic progress-only test job':'')+(kindNames.includes('salpion.worker.start')?'; salpion.worker.status/start/stop {} checks or controls only the locally pinned Mac Nano worker, with separate owner approval for every start/stop':'')+'. Never sends, deletes or moves mail. Re-sending the same request returns the same job (duplicate prevention).',
       inputSchema:{type:'object',properties:{device:{type:'string'},kind:{type:'string',enum:workKinds},params:{type:'object'},request_key:{type:'string',pattern:'^[A-Za-z0-9_-]{16,80}$'}},required:['device','kind','params'],additionalProperties:false}},
@@ -86,6 +127,8 @@ function tools(kinds){
 const text=v=>({content:[{type:'text',text:JSON.stringify(v)}]});
 
 export function createLongJobHandler({directory,queue,approvers,publicOrigin,formSecret,ownerCenterDevice=null,clock=()=>Date.now()}){
+  // One device or several: the permission center approves center kinds for each of them with a passkey.
+  const centerDevices=new Set([].concat(ownerCenterDevice??[]));
   if(!(directory instanceof TenantDirectory)||!(queue instanceof LongJobQueue))throw Error('INVALID_LONG_JOB_HANDLER');
   if(typeof publicOrigin!=='string'||!/^https?:\/\/[^/?#]+$/.test(publicOrigin))throw Error('INVALID_PUBLIC_ORIGIN');
   if(!/^https:\/\//.test(publicOrigin)&&!/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(publicOrigin))throw Error('HTTPS_ORIGIN_REQUIRED');
@@ -114,15 +157,70 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
     {status,headers:{'content-type':'text/html; charset=utf-8','cache-control':'no-store','referrer-policy':'same-origin','x-content-type-options':'nosniff','content-security-policy':"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}});
   const approvalUrl=id=>publicOrigin+'/v2/approve/'+id;
   // Storage inventory and agent maintenance on the owner-center device are approved there, with a passkey.
-  const centerKind=kind=>kind==='storage.inventory'||kind.startsWith('agent.');
-  const withApproval=s=>s.state==='AWAITING_APPROVAL'?{...s,approval_url:ownerCenterDevice&&s.device===ownerCenterDevice&&centerKind(s.kind)?publicOrigin+'/v2/permissions':approvalUrl(s.job_id)}:s;
+  const centerKind=kind=>kind==='storage.inventory'||kind.startsWith('agent.')||kind.startsWith('exec.')||kind.startsWith('file.');
+  const withApproval=s=>s.state==='AWAITING_APPROVAL'?{...s,approval_url:centerDevices.has(s.device)&&centerKind(s.kind)?publicOrigin+'/v2/permissions':approvalUrl(s.job_id)}:s;
   const passkeyOnlyPage=preview=>page('<h1>권한 관리센터에서 패스키로만 승인할 수 있는 작업입니다</h1>'+
     '<p>대상 PC: <strong>'+escapeHtml(preview.device)+'</strong><br>작업: <strong>'+escapeHtml(preview.label)+'</strong></p>'+
     '<p>에이전트 유지보수는 암호로 승인할 수 없습니다. 등록된 패스키로 권한 관리센터에서 1회 승인하세요. 이 화면에서는 아무것도 승인되지 않았습니다.</p>'+
-    (ownerCenterDevice&&preview.device===ownerCenterDevice?'<p><a style="color:#9fcaff" href="/v2/permissions">Google 인증·패스키 권한 관리센터</a></p>':''),403);
+    (centerDevices.has(preview.device)?'<p><a style="color:#9fcaff" href="/v2/permissions">Google 인증·패스키 권한 관리센터</a></p>':''),403);
   const serviceHost=new URL(publicOrigin).host;
   const approverFor=preview=>approverMap.get(preview.tenantId+'|'+preview.ownerId);
 
+  const execEnabled=()=>queue.kinds.names().includes('exec.run');
+  /** Waits up to `wait` seconds for a job to end (or to wait for approval), like a short synchronous call. */
+  async function settle(actor,r,wait){
+    let s=r;const until=Date.now()+wait*1000;
+    while(!s.terminal&&s.state!=='AWAITING_APPROVAL'&&Date.now()<until){await sleep(Math.min(400,until-Date.now()));s=queue.get({actor,jobId:r.job_id});}
+    const out=s===r?s:{...s,deduplicated:r.deduplicated,approval_required:r.approval_required,via_exec_session:r.via_exec_session};
+    // A written file's content is not echoed back: its size is enough.
+    return withApproval(out.params&&typeof out.params.content==='string'?{...out,params:{...out.params,content:'['+Buffer.byteLength(out.params.content,'utf8')+' bytes]'}}:out);
+  }
+  const waitArg=v=>{const w=v===undefined?8:v;if(!Number.isInteger(w)||w<0||w>20)throw Error('INVALID_ARGUMENTS');return w;};
+  async function callExecTool(actor,name,args,clientRef){
+    const start=(kind,device,params)=>{
+      if(typeof device!=='string'||!device||device.length>80)throw Error('INVALID_ARGUMENTS');
+      return withApproval(queue.request({actor,deviceId:device,kind,params,requestKey:args.request_key,clientRef}));
+    };
+    if(name==='rian_v2_exec_run'){
+      exact(args,['device','command','cwd','shell','timeout_seconds','stdin','wait_seconds','request_key'],['device','command','cwd','shell']);
+      const wait=waitArg(args.wait_seconds);
+      const params=Object.fromEntries(['shell','command','cwd','timeout_seconds','stdin'].filter(k=>args[k]!==undefined).map(k=>[k,args[k]]));
+      const r=await settle(actor,start('exec.run',args.device,params),wait);
+      if(r.state==='AWAITING_APPROVAL')return r;
+      const out=queue.execOutput({actor,jobId:r.job_id});
+      return {...r,output:out.output,next_seq:out.next_seq,more:out.more};
+    }
+    if(name==='rian_v2_exec_output'){
+      exact(args,['job_id','after_seq','max_bytes','wait_seconds'],['job_id']);
+      const wait=waitArg(args.wait_seconds??0),after=args.after_seq??0,until=Date.now()+wait*1000;
+      let out=queue.execOutput({actor,jobId:args.job_id,afterSeq:after,maxBytes:args.max_bytes??60000});
+      while(!out.output.length&&!out.terminal&&Date.now()<until){await sleep(Math.min(500,until-Date.now()));out=queue.execOutput({actor,jobId:args.job_id,afterSeq:after,maxBytes:args.max_bytes??60000});}
+      return out;
+    }
+    if(name==='rian_v2_exec_input'){
+      exact(args,['job_id','text','eof'],['job_id','text']);
+      return queue.execInput({actor,jobId:args.job_id,text:args.text,eof:args.eof??false});
+    }
+    if(name==='rian_v2_exec_processes'){
+      exact(args,['device','wait_seconds','request_key'],['device']);
+      return settle(actor,start('exec.processes',args.device,{}),waitArg(args.wait_seconds));
+    }
+    if(name==='rian_v2_exec_session_request'){
+      exact(args,['device','minutes','max_runs','roots','capabilities','command_policy','request_key'],['device','minutes','max_runs','roots','capabilities','command_policy']);
+      const {device,request_key,...scope}=args;
+      return start('exec.session',device,scope);
+    }
+    if(name==='rian_v2_exec_sessions'){exact(args,[]);return {sessions:queue.listExecSessions(actor)};}
+    if(name==='rian_v2_exec_session_revoke'){exact(args,['session_id'],['session_id']);return queue.revokeExecSession({actor,sessionId:args.session_id});}
+    if(Object.hasOwn(FILE_TOOLS,name)||name==='rian_v2_file_manage'){
+      const kind=name==='rian_v2_file_manage'?MANAGE[args.action]:FILE_TOOLS[name];
+      if(!kind)throw Error('INVALID_ARGUMENTS');
+      const {device,wait_seconds,request_key,action,...params}=args;
+      const wait=waitArg(wait_seconds);
+      return settle(actor,start(kind,device,params),wait);
+    }
+    return undefined;
+  }
   async function callTool(actor,name,args,clientRef){
     if(!args||typeof args!=='object'||Array.isArray(args))throw Error('INVALID_ARGUMENTS');
     if(name==='rian_v2_devices'){exact(args,[]);return {devices:queue.devices(actor)};}
@@ -152,10 +250,12 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
       if(extra.some(k=>!Object.hasOwn(params,k))||Object.keys(params).some(k=>params[k]===undefined))throw Error('INVALID_ARGUMENTS');
       return withApproval(queue.request({actor,deviceId:args.device,kind,params,requestKey:args.request_key,clientRef}));
     }
+    if(execEnabled()){const r=await callExecTool(actor,name,args,clientRef);if(r!==undefined)return r;}
     if(name==='rian_v2_start_job'){
       exact(args,['device','kind','params','request_key',...(queue.fleet?['fleet']:[])],['device','kind','params']);
       if(typeof args.device!=='string')throw Error('INVALID_ARGUMENTS');
       if(typeof args.kind==='string'&&args.kind.startsWith('agent.'))throw Error('USE_RIAN_V2_AGENT_MAINTENANCE');
+      if(typeof args.kind==='string'&&(args.kind.startsWith('exec.')||args.kind.startsWith('file.')))throw Error('USE_RIAN_V2_EXEC_TOOLS');
       let device=args.device,placement;
       if(queue.fleet&&device==='auto')({device,placement}=placeAuto(queue,actor,args.kind,args.fleet,Math.floor(clock()/1000),args.params));
       const r=withApproval(queue.request({actor,deviceId:device,kind:args.kind,params:args.params,requestKey:args.request_key,clientRef,fleet:queue.fleet?args.fleet??null:null}));
@@ -218,7 +318,7 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
     const repeat=preview.grantable&&submitted?.get('standing')==='1';
     return page('<h1>'+ (msg?'승인되지 않았습니다':'RIAN Commander V2 작업 승인')+'</h1>'+
       (msg?alertBox(msg,'작업은 실행되지 않았습니다.'):'')+
-      (ownerCenterDevice&&preview.device===ownerCenterDevice&&preview.kind==='storage.inventory'?'<p><a style="color:#9fcaff" href="/v2/permissions">Google 인증·패스키 권한 관리센터</a></p>':'')+
+      (centerDevices.has(preview.device)&&preview.kind==='storage.inventory'?'<p><a style="color:#9fcaff" href="/v2/permissions">Google 인증·패스키 권한 관리센터</a></p>':'')+
       '<p>대상 PC: <strong>'+escapeHtml(preview.device)+'</strong><br>작업: <strong>'+escapeHtml(preview.label)+'</strong></p>'+
       '<ul>'+preview.lines.map(l=>'<li>'+escapeHtml(l)+'</li>').join('')+'</ul>'+
       '<p>정확한 매개변수: <code>'+escapeHtml(JSON.stringify(preview.params))+'</code><br>최대 실행 시간: '+Math.round(preview.maxRuntimeSeconds/60)+'분 · 승인 요청 만료: '+escapeHtml(when(preview.approvalExpiresAt))+' (한국시간)</p>'+
@@ -281,7 +381,8 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
     if(path==='/v2/agent/claim'){exact(body,['deviceId'],['deviceId']);return json(queue.claim({actor,deviceId:body.deviceId}));}
     const m=/^\/v2\/agent\/jobs\/([0-9a-f-]{36})\/(heartbeat|complete)$/.exec(path);
     if(!m)return json({error:'NOT_FOUND'},404);
-    if(m[2]==='heartbeat'){exact(body,['leaseToken','progress'],['leaseToken']);return json(queue.heartbeat({actor,jobId:m[1],leaseToken:body.leaseToken,progress:body.progress??{}}));}
+    if(m[2]==='heartbeat'){exact(body,['leaseToken','progress','output','inputAck'],['leaseToken']);
+      return json(queue.heartbeat({actor,jobId:m[1],leaseToken:body.leaseToken,progress:body.progress??{},output:body.output??null,inputAck:body.inputAck??null}));}
     exact(body,['leaseToken','outcome','exitCode','output'],['leaseToken','outcome','exitCode','output']);
     return json(queue.complete({actor,jobId:m[1],...body}));
   }

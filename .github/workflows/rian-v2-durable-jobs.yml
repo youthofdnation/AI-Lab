@@ -23,10 +23,10 @@ jobs:
         run: npm ci
       - name: Parse every staging module
         working-directory: rian-commander/eemf-operator
-        run: for f in long-job-kinds.mjs durable-long-jobs.mjs long-job-http.mjs owner-center.mjs owner-center-store.mjs owner-center-client.js staging-server.mjs staging-entry.mjs staging-sqlite.mjs v2-e2e-server.mjs v2-e2e-gateway.mjs compact-utf8.mjs; do node --check "$f"; done
+        run: for f in exec-policy.mjs long-job-kinds.mjs durable-long-jobs.mjs long-job-http.mjs owner-center.mjs owner-center-store.mjs owner-center-client.js staging-server.mjs staging-entry.mjs staging-sqlite.mjs v2-e2e-server.mjs v2-e2e-gateway.mjs compact-utf8.mjs; do node --check "$f"; done
       - name: Long-job queue, HTTP/MCP/approval and existing tenant suites
         working-directory: rian-commander/eemf-operator
-        run: node --test durable-long-jobs.test.mjs long-job-http.test.mjs owner-center.test.mjs owner-center-client.test.mjs agent-maintenance.test.mjs tenant-artifact-core.test.mjs tenant-artifact-http.test.mjs tenant-job-policy.test.mjs durable-staging.test.mjs outlook-ops-scope.test.mjs staging-crosslang-e2e.test.mjs
+        run: node --test durable-long-jobs.test.mjs long-job-http.test.mjs owner-center.test.mjs owner-center-client.test.mjs agent-maintenance.test.mjs remote-exec.test.mjs tenant-artifact-core.test.mjs tenant-artifact-http.test.mjs tenant-job-policy.test.mjs durable-staging.test.mjs outlook-ops-scope.test.mjs staging-crosslang-e2e.test.mjs
 
   python-unit:
     strategy:
@@ -43,12 +43,13 @@ jobs:
       - name: Mail index and agent with synthetic data only
         working-directory: rian-commander/eemf-operator
         run: |
-          python -m py_compile rian_mail_index.py rian-v2-agent.py tenant-artifact-agent.py rian_maintenance.py install-maintenance-macos.py
+          python -m py_compile rian_mail_index.py rian-v2-agent.py tenant-artifact-agent.py rian_maintenance.py install-maintenance-macos.py rian_exec.py
           python rian_mail_index.test.py -v
           python rian-v2-agent.test.py -v
           python tenant-artifact-agent.test.py -v
           python rian_maintenance.test.py -v
           python install-maintenance-macos.test.py -v
+          python rian_exec.test.py -v
 
   process-e2e:
     strategy:
@@ -69,7 +70,7 @@ jobs:
         working-directory: rian-commander/eemf-operator
         env:
           PYTHON: python
-        run: node --test --test-reporter=spec v2-process-e2e.test.mjs
+        run: node --test --test-reporter=spec v2-process-e2e.test.mjs exec-process-e2e.test.mjs
 
   macos-installer:
     runs-on: macos-latest

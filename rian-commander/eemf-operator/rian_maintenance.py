@@ -26,7 +26,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-AGENT_FILES = ("rian-v2-agent.py", "rian_maintenance.py", "rian_mail_index.py", "tenant-artifact-agent.py",
+AGENT_FILES = ("rian-v2-agent.py", "rian_maintenance.py", "rian_exec.py", "rian_mail_index.py", "tenant-artifact-agent.py",
                "storage_inventory.py", "rian_fleet_tasks.py", "rian_ai_worker.py", "youngmin_qlora_measure.py")
 MAINT_KINDS = frozenset({"agent.status", "agent.health", "agent.update.check", "agent.update.plan",
                          "agent.update.apply", "agent.update.status", "agent.update.rollback"})
