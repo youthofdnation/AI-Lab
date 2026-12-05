@@ -42,7 +42,7 @@ _artifact = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_artifact)
 Client, TransferError = _artifact.Client, _artifact.TransferError
 
-AGENT_VERSION = "2026.12.05-maint.1"
+AGENT_VERSION = "2026.12.05-maint.2"
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 AI_WORKER_KINDS = {"salpion.worker.status", "salpion.worker.start", "salpion.worker.stop"}
 FLEET_KINDS = {"fleet.inventory", "fleet.cpu_bench", "fleet.blob_verify", "dev.test_shard", "fleet.gpu_probe", "youngmin.qlora_probe"} | AI_WORKER_KINDS
