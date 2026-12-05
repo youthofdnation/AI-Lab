@@ -118,6 +118,21 @@ test('real Google OAuth client starts only a code and PKCE identity flow',async 
     clientId:'synthetic-client.apps.googleusercontent.com',clientSecret:'synthetic-client-secret-long-enough'};
   const center=createOwnerCenter({store:f.store,queue:f.queue,directory:f.directory,approvers:f.approvers,
     publicOrigin:origin,formSecret:f.secret,googleOwner});
+  const entry=origin+'/v2/permissions/google/start';
+  const before=f.store.db.prepare("SELECT COUNT(*) AS n FROM passkey_challenges").get().n;
+  const tracked=await center(new Request(entry+'?utm_source=chatgpt.com'));
+  assert.equal(tracked.status,303);
+  assert.equal(tracked.headers.get('location'),'/v2/permissions/google/start');
+  assert.equal(tracked.headers.get('set-cookie'),null);
+  assert.equal(f.store.db.prepare("SELECT COUNT(*) AS n FROM passkey_challenges").get().n,before,
+    'canonicalization does not start OAuth or create a challenge');
+  for(const suffix of ['?utm_source=other','?utm_source=chatgpt.com&next=https://attacker.example',
+    '?utm_source=chatgpt.com&utm_source=chatgpt.com']){
+    assert.equal((await center(new Request(entry+suffix))).status,404);
+  }
+  assert.equal((await center(new Request(entry+'?utm_source=chatgpt.com',{method:'POST'}))).status,404);
+  assert.equal((await f.center(new Request(entry+'?utm_source=chatgpt.com'))).status,404,
+    'Google route remains disabled without explicit configuration');
   const response=await center(new Request(origin+'/v2/permissions/google/start'));
   assert.equal(response.status,303);
   const destination=new URL(response.headers.get('location'));

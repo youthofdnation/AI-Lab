@@ -220,6 +220,14 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
 
   return async function handle(request){
     const url=new URL(request.url),path=url.pathname,method=request.method.toUpperCase();
+    // Normalize only the two public browser GET entry routes; never touch
+    // OAuth callback parameters, API calls, or credentials.
+    if(method==='GET'&&!url.hash&&(path==='/v2/permissions'||
+      (googleOwner&&path==='/v2/permissions/google/start'))&&
+      url.searchParams.size===1&&url.searchParams.get('utm_source')==='chatgpt.com'){
+      return new Response(null,{status:303,headers:{location:path,
+        'cache-control':'no-store','referrer-policy':'no-referrer'}});
+    }
     if(googleOwner&&method==='GET'&&path==='/v2/permissions/google/start'&&!url.search){
       const state=randomBytes(32).toString('base64url'),nonce=randomBytes(32).toString('base64url');
       const verifier=randomBytes(32).toString('base64url');
@@ -265,14 +273,6 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       }catch{
         return html('<main><h1>휴대폰 소유자 확인 실패</h1><p>계정 또는 인증 결과가 일치하지 않습니다. 권한은 변경되지 않았습니다.</p><a href="/v2/permissions">관리센터로 돌아가기</a></main>',401);
       }
-    }
-    // ChatGPT may append this tracking parameter to the fixed browser entry URL.
-    // Strip only this exact harmless parameter from a GET landing-page request.
-    // OAuth callbacks retain their existing checks; APIs and arbitrary queries stay denied.
-    if(method==='GET'&&path==='/v2/permissions'&&!url.hash&&
-      url.searchParams.size===1&&url.searchParams.get('utm_source')==='chatgpt.com'){
-      return new Response(null,{status:303,headers:{location:'/v2/permissions',
-        'cache-control':'no-store','referrer-policy':'no-referrer'}});
     }
     if(url.search||url.hash)return fail('NOT_FOUND',404);
     if(method==='GET'&&path==='/v2/permissions/vendor.js')return new Response(BROWSER,{headers:{'content-type':'text/javascript; charset=utf-8','cache-control':'public, max-age=86400','x-content-type-options':'nosniff'}});
