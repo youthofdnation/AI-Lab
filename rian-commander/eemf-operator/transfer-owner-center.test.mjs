@@ -8,6 +8,7 @@ import {encodeCBOR} from '@levischuck/tiny-cbor';
 import {TenantDirectory,OwnerTransferApproval} from './tenant-artifact-core.mjs';
 import {DurableTenantArtifactBroker} from './durable-tenant-artifacts.mjs';
 import {TransferIntents} from './transfer-intents.mjs';
+import {DirectTransferControl,combinedTransferIntents} from './direct-transfer-control.mjs';
 import {StagingSqlite} from './staging-sqlite.mjs';
 import {LongJobQueue} from './durable-long-jobs.mjs';
 import {LongJobKinds} from './long-job-kinds.mjs';
@@ -48,11 +49,14 @@ test('an exact inspected transfer needs one real WebAuthn assertion and cannot r
   const directory=new TenantDirectory({principals,devices}),approval=new OwnerTransferApproval(randomBytes(64).toString('hex'));
   const broker=new DurableTenantArtifactBroker({directory,approval,store});
   const intents=new TransferIntents({store,directory,approval,broker,allowedPairs:[{sourceDeviceId:'DESKTOP-1QGT8D6',targetDeviceId:'DESKTOP-EEMFO3L'}]});
+  const direct=new DirectTransferControl({store,directory,secret:randomBytes(32),routes:[{
+    sourceDeviceId:'DESKTOP-1QGT8D6',targetDeviceId:'DESKTOP-EEMFO3L',sourceRootId:'research',
+    targetRootId:'external-1',sourceCertSha256:'a'.repeat(64),targetEndpoint:'https://100.112.91.106:38443'}]});
   const queue=new LongJobQueue({directory,store,kinds:new LongJobKinds({})});
   const password='synthetic-transfer-owner-password',approvers=[{tenantId:'A',ownerId:'owner',...hashApprovalPassword(password)},
     {tenantId:'B',ownerId:'other',...hashApprovalPassword('different-synthetic-owner-password')}];
   const center=createOwnerCenter({store,queue,directory,approvers,publicOrigin:origin,
-    formSecret:randomBytes(48).toString('hex'),transferIntents:intents});
+    formSecret:randomBytes(48).toString('hex'),transferIntents:combinedTransferIntents(intents,direct)});
   const owner=directory.authenticate('Bearer '+tokens.owner),source=directory.authenticate('Bearer '+tokens.source);
   const bytes=Buffer.from('synthetic file for exact passkey approval');
   const request=intents.request({actor:owner,sourceDeviceId:'DESKTOP-1QGT8D6',targetDeviceId:'DESKTOP-EEMFO3L',
@@ -107,4 +111,30 @@ test('an exact inspected transfer needs one real WebAuthn assertion and cannot r
     kind:'approve_transfer_batch',response:key.assertion(changedOptions.optionsJSON.challenge,3)},cookie);
   assert.equal(changedResult.status,409);
   assert.equal(intents.preview(owner,changed[1].request_id).state,'AWAITING_APPROVAL');
+  const directRequest=direct.request({actor:owner,sourceDeviceId:'DESKTOP-1QGT8D6',targetDeviceId:'DESKTOP-EEMFO3L',
+    sourceRootId:'research',targetRootId:'external-1',sourcePath:'safe/direct.bin',
+    clientRef:'a'.repeat(32),requestKey:'synthetic-direct-center-001'});
+  direct.manifest({actor:source,id:directRequest.request_id,sizeBytes:bytes.length,sha256:sha(bytes)});
+  const directOptions=await (await post('/v2/permissions/api/approve/options',{transfer_id:directRequest.request_id},cookie)).json();
+  assert.equal(directOptions.kind,'approve_direct');
+  const directApproved=await post('/v2/permissions/api/approve/verify',{challenge_id:directOptions.challenge_id,
+    kind:'approve_direct',response:key.assertion(directOptions.optionsJSON.challenge,4)},cookie);
+  assert.equal(directApproved.status,200,await directApproved.clone().text());
+  assert.equal(direct.next(source).kind,'direct_send');
+  assert.equal((await post('/v2/permissions/api/approve/verify',{challenge_id:directOptions.challenge_id,
+    kind:'approve_direct',response:key.assertion(directOptions.optionsJSON.challenge,5)},cookie)).status,409);
+  const group=direct.request({actor:owner,sourceDeviceId:'DESKTOP-1QGT8D6',targetDeviceId:'DESKTOP-EEMFO3L',
+    sourceRootId:'research',targetRootId:'external-1',sourcePath:'project',project:'synthetic',version:'v1',
+    clientRef:'a'.repeat(32),requestKey:'synthetic-project-center-001'});
+  const entries=[{path:'project',type:'directory',size:0,sha256:sha('')},
+    {path:'project/empty',type:'directory',size:0,sha256:sha('')},
+    {path:'project/item.bin',type:'file',size:bytes.length,sha256:sha(bytes)}];
+  direct.projectManifest({actor:source,id:group.request_id,entries});
+  const projectOptions=await (await post('/v2/permissions/api/approve/options',{transfer_id:group.request_id},cookie)).json();
+  assert.equal(projectOptions.kind,'approve_direct');
+  const groupApproved=await post('/v2/permissions/api/approve/verify',{challenge_id:projectOptions.challenge_id,
+    kind:'approve_direct',response:key.assertion(projectOptions.optionsJSON.challenge,6)},cookie);
+  assert.equal(groupApproved.status,200,await groupApproved.clone().text());
+  assert.equal(direct.preview(owner,group.request_id).entry_count,3);
+  assert.equal(direct.preview(owner,group.request_id).state,'TRANSFERRING');
 });

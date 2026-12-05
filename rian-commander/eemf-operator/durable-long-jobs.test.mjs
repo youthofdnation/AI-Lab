@@ -26,6 +26,24 @@ function fixture(t){
 }
 const start=(q,actor,device,kind,params,requestKey)=>q.request({actor,deviceId:device,kind,params,requestKey});
 
+test('inventory grant requires explicit device, exact empty parameters and original OAuth connection',t=>{
+ const f=fixture(t),q=f.open({kinds:new LongJobKinds({allowStorageInventory:true}),deviceKinds:{pcA:['storage.inventory']}});
+ const request={actor:f.actors.oa,deviceId:'pcA',kind:'storage.inventory',params:{},clientRef:'a'.repeat(32)};
+ assert.throws(()=>q.request({...request,deviceId:'pcA2'}),/KIND_NOT_ALLOWED_FOR_DEVICE/);
+ assert.throws(()=>q.request({...request,params:{path:'other'}}));
+ const first=q.request(request);
+ assert.equal(first.approval_required,true);
+ q.approve({approver:f.owner.A,jobId:first.job_id,grant:{minutes:60,maxRuns:2}});
+ const finish=()=>{
+   const job=q.claim({actor:f.actors.aa,deviceId:'pcA'}).job;
+   q.complete({actor:f.actors.aa,jobId:job.jobId,leaseToken:job.leaseToken,outcome:'SUCCEEDED',exitCode:0,output:'{"disks":[],"volumes":[]}'});
+ };
+ finish();
+ assert.equal(q.request(request).approval_required,false);
+ finish();
+ assert.equal(q.request({...request,clientRef:'b'.repeat(32)}).approval_required,true);
+});
+
 test('read policy persists across restart, survives sync failure, and expires searched body proofs',t=>{
  const f=fixture(t),opts={kinds:new LongJobKinds({allowDiagnostics:true,allowMailReviewTools:true}),
    deviceKinds:{pcA:['mail.status','mail.sync','mail.search','mail.read']}};

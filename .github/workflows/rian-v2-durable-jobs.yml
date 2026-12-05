@@ -23,10 +23,10 @@ jobs:
         run: npm ci
       - name: Parse every staging module
         working-directory: rian-commander/eemf-operator
-        run: for f in long-job-kinds.mjs durable-long-jobs.mjs long-job-http.mjs owner-center.mjs owner-center-store.mjs owner-center-client.js staging-server.mjs staging-entry.mjs staging-sqlite.mjs v2-e2e-server.mjs v2-e2e-gateway.mjs compact-utf8.mjs; do node --check "$f"; done
+        run: for f in long-job-kinds.mjs durable-long-jobs.mjs long-job-http.mjs owner-center.mjs owner-center-store.mjs owner-center-client.js staging-server.mjs staging-entry.mjs staging-sqlite.mjs transfer-http.mjs direct-transfer-control.mjs v2-e2e-server.mjs v2-e2e-gateway.mjs compact-utf8.mjs; do node --check "$f"; done
       - name: Long-job queue, HTTP/MCP/approval and existing tenant suites
         working-directory: rian-commander/eemf-operator
-        run: node --test durable-long-jobs.test.mjs long-job-http.test.mjs owner-center.test.mjs tenant-artifact-core.test.mjs tenant-artifact-http.test.mjs tenant-job-policy.test.mjs durable-staging.test.mjs outlook-ops-scope.test.mjs staging-crosslang-e2e.test.mjs
+        run: node --test durable-long-jobs.test.mjs long-job-http.test.mjs owner-center.test.mjs tenant-artifact-core.test.mjs tenant-artifact-http.test.mjs tenant-job-policy.test.mjs durable-staging.test.mjs outlook-ops-scope.test.mjs staging-crosslang-e2e.test.mjs transfer-owner-center.test.mjs direct-transfer-control.test.mjs
 
   python-unit:
     strategy:
@@ -46,6 +46,7 @@ jobs:
           python -m py_compile rian_mail_index.py rian-v2-agent.py tenant-artifact-agent.py
           python rian_mail_index.test.py -v
           python rian-v2-agent.test.py -v
+          python storage-inventory.test.py -v
           python tenant-artifact-agent.test.py -v
 
   process-e2e:
@@ -66,11 +67,13 @@ jobs:
       - name: Install pinned staging WebAuthn dependencies
         working-directory: rian-commander/eemf-operator
         run: npm ci --omit=dev
+      - name: Install pinned mTLS fixture dependency
+        run: python -m pip install cryptography==50.0.2
       - name: Real processes - OAuth gateway, staging service and Python agent with crash/restart
         working-directory: rian-commander/eemf-operator
         env:
           PYTHON: python
-        run: node --test --test-reporter=spec v2-process-e2e.test.mjs
+        run: node --test --test-reporter=spec v2-process-e2e.test.mjs model-registry.test.mjs
 
   macos-installer:
     runs-on: macos-latest

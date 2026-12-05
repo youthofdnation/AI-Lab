@@ -20,8 +20,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 LABEL = "company.rian.commander.v2.agent"
-FILES = ("rian-v2-agent.py", "rian_mail_index.py", "tenant-artifact-agent.py")
-KINDS = {"diag.wait", "mail.sync", "mail.search", "mail.read"}
+FILES = ("rian-v2-agent.py", "rian_mail_index.py", "tenant-artifact-agent.py", "storage_inventory.py", "direct-transfer.py", "direct_profile.py", "registry_agent.py", "direct_credentials.py")
+KINDS = {"storage.inventory", "diag.wait", "mail.sync", "mail.search", "mail.read"}
 # launchd respawn delay. The agent heartbeats every <=15 s against a 45 s lease, so a
 # double restart costs at most ~15 s + THROTTLE_SECONDS; 30 s left almost no margin.
 THROTTLE_SECONDS = 10
@@ -133,6 +133,8 @@ def validate_config(config_path, pp, allow_mail=False):
         existing = json.loads(pp["config"].read_text("utf-8"))
         if existing.get("device_id") != device or existing.get("relay_url") != address:
             raise RuntimeError("EXISTING_AGENT_IDENTITY_MISMATCH")
+        if (cfg.get("direct_transfer") or "storage.inventory" in kinds) and not set(existing["allowed_kinds"]).issubset(kinds):
+            raise RuntimeError("EXISTING_AGENT_CAPABILITIES_DIFFER")
     return cfg
 
 
