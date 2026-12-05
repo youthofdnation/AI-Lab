@@ -42,7 +42,7 @@ _artifact = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_artifact)
 Client, TransferError = _artifact.Client, _artifact.TransferError
 
-AGENT_VERSION = "2026.12.05-maint.2"
+AGENT_VERSION = "2026.12.06-rollback-drill"
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 AI_WORKER_KINDS = {"salpion.worker.status", "salpion.worker.start", "salpion.worker.stop"}
 FLEET_KINDS = {"fleet.inventory", "fleet.cpu_bench", "fleet.blob_verify", "dev.test_shard", "fleet.gpu_probe", "youngmin.qlora_probe"} | AI_WORKER_KINDS
@@ -551,6 +551,11 @@ def main(argv=None):
         return run_job(a.job_dir, cfg, str(Path(a.config).resolve()))
     if a.command == "status":
         return status(cfg)
+    # Rollback drill build (release mac-agent-rollback-drill only): it validates like a normal agent but
+    # never starts, so an approved update to it must be undone by the maintenance runner on its own
+    # (AGENT_DID_NOT_RECONNECT_ROLLED_BACK). Never part of a normal release.
+    log("ROLLBACK_DRILL_BUILD_NEVER_CONNECTS", device=cfg["device_id"])
+    return 3
     lock = single_instance(cfg["state_dir"])
     if lock is None:
         # e.g. a manual start while launchd/the logon task already runs the agent
