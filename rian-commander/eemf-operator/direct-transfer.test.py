@@ -138,6 +138,19 @@ class DirectTransferTest(unittest.TestCase):
         path.write_bytes(crl.public_bytes(serialization.Encoding.PEM))
         self.assertFalse(active(der))
 
+    def test_new_version_can_reuse_verified_content_without_network_chunks(self):
+        src = self.source / "weights.bin"
+        src.write_bytes(b"same immutable synthetic weights")
+        _, claims = self.grant(src.name)
+        old = dict(claims,entry_type="file",destination_path="project/v1/weights.bin")
+        def send(g,progress=None):
+            return direct.send_file(address=self.url,tls_context=self.client_tls,grant=direct.issue_grant(self.secret,g),
+                                    source_root=self.source,relative_path=src.name,progress=progress)
+        self.assertEqual(send(old)["state"],"DELIVERED")
+        new = dict(old,id=str(uuid4()),destination_path="project/v2/weights.bin",reuse_id=old["id"])
+        self.assertEqual(send(new,lambda *_:self.fail("duplicate chunk sent"))["state"],"ALREADY_PRESENT")
+        self.assertEqual(direct.file_sha(self.dest / new["destination_path"]),claims["sha256"])
+
     def test_release_preserves_empty_directory_and_zero_file(self):
         folder = self.source / "project"
         folder.mkdir()

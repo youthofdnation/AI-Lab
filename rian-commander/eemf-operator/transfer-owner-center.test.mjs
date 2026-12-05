@@ -123,4 +123,18 @@ test('an exact inspected transfer needs one real WebAuthn assertion and cannot r
   assert.equal(direct.next(source).kind,'direct_send');
   assert.equal((await post('/v2/permissions/api/approve/verify',{challenge_id:directOptions.challenge_id,
     kind:'approve_direct',response:key.assertion(directOptions.optionsJSON.challenge,5)},cookie)).status,409);
+  const group=direct.request({actor:owner,sourceDeviceId:'DESKTOP-1QGT8D6',targetDeviceId:'DESKTOP-EEMFO3L',
+    sourceRootId:'research',targetRootId:'external-1',sourcePath:'project',project:'synthetic',version:'v1',
+    clientRef:'a'.repeat(32),requestKey:'synthetic-project-center-001'});
+  const entries=[{path:'project',type:'directory',size:0,sha256:sha('')},
+    {path:'project/empty',type:'directory',size:0,sha256:sha('')},
+    {path:'project/item.bin',type:'file',size:bytes.length,sha256:sha(bytes)}];
+  direct.projectManifest({actor:source,id:group.request_id,entries});
+  const batchOptions=await (await post('/v2/permissions/api/approve/options',{transfer_id:group.request_id},cookie)).json();
+  assert.equal(batchOptions.kind,'approve_direct');
+  const groupApproved=await post('/v2/permissions/api/approve/verify',{challenge_id:batchOptions.challenge_id,
+    kind:'approve_direct',response:key.assertion(batchOptions.optionsJSON.challenge,6)},cookie);
+  assert.equal(groupApproved.status,200,await groupApproved.clone().text());
+  assert.equal(direct.preview(owner,group.request_id).entry_count,3);
+  assert.equal(direct.preview(owner,group.request_id).state,'TRANSFERRING');
 });
