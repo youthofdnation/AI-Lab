@@ -49,9 +49,19 @@ export function stagingConfigFromEnv(env){
   return cfg;
 }
 
+/**
+ * Owner principals that have an approver. An owner without one can create jobs that no password
+ * can ever approve, so this is logged at startup and reported (counts only) by /health.
+ */
+export function ownerApprovalCoverage(principals,approvers){
+  const keys=new Set((Array.isArray(approvers)?approvers:[]).map(a=>a?.tenantId+'|'+a?.ownerId));
+  const owners=(Array.isArray(principals)?principals:[]).filter(p=>p?.kind==='owner');
+  return {owners:owners.length,withApprover:owners.filter(p=>keys.has(p.tenantId+'|'+p.id)).length};
+}
+
 export function createStagingService({store,config,clock=()=>Date.now(),log=()=>{}}){
   if(!(store instanceof StagingSqlite))throw Error('INVALID_STORE');
-  let artifactHandler=null,jobHandler=null,jobs=null,directory=null;
+  let artifactHandler=null,jobHandler=null,jobs=null,directory=null,ownerApprovals=null;
   if(config.artifactsEnabled||config.jobsEnabled)directory=new TenantDirectory({principals:config.principals,devices:config.devices});
   if(config.artifactsEnabled){
     const approval=new OwnerTransferApproval(config.artifactApprovalSecret);
@@ -73,6 +83,8 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     jobs=new LongJobQueue({directory,store,kinds,clock,deviceKinds:fleet?null:deviceKinds,fleet});
     recovery=jobs.recoverAfterRestart();
     jobHandler=createLongJobHandler({directory,queue:jobs,approvers:config.approvers,publicOrigin:config.publicOrigin,formSecret:config.formSecret,clock});
+    ownerApprovals=ownerApprovalCoverage(config.principals,config.approvers);
+    if(ownerApprovals.withApprover<ownerApprovals.owners)log('RIAN_APPROVER_COVERAGE '+JSON.stringify(ownerApprovals));
   }
   const reaper=jobs?setInterval(()=>{try{jobs.reap();store.sweep(Math.floor(clock()/1000));}catch{log('RIAN_STAGING_REAP_FAILED');}},5000):null;
   reaper?.unref?.();
@@ -81,7 +93,7 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     res.setHeader('x-content-type-options','nosniff');
     if(req.method==='GET'&&req.url==='/health'){
       res.writeHead(200,{'content-type':'application/json'});
-      res.end(JSON.stringify({ok:true,app:'rian-commander-staging',durable:true,apiEnabled:!!artifactHandler,jobsEnabled:!!jobHandler}));
+      res.end(JSON.stringify({ok:true,app:'rian-commander-staging',durable:true,apiEnabled:!!artifactHandler,jobsEnabled:!!jobHandler,...(ownerApprovals?{ownerApprovals}:{})}));
       return;
     }
     const url=req.url||'';

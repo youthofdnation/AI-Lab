@@ -9,12 +9,12 @@ import {StagingSqlite} from './staging-sqlite.mjs';
 import {LongJobQueue} from './durable-long-jobs.mjs';
 import {LongJobKinds} from './long-job-kinds.mjs';
 import {FleetPolicy} from './fleet-policy.mjs';
-import {stagingConfigFromEnv} from './staging-server.mjs';
+import {stagingConfigFromEnv,ownerApprovalCoverage,createStagingService} from './staging-server.mjs';
 import {createLongJobHandler,hashApprovalPassword,clientRefFor} from './long-job-http.mjs';
 
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const ORIGIN='https://rian-commander-tenant-staging.example.test';
-function fixture(t, withFleet=false, withStorage=false){
+function fixture(t, withFleet=false, withStorage=false, {approverTenants=['A','B']}={}){
  const dir=mkdtempSync(join(tmpdir(),'rian-ljhttp-'));
  const tkn=Object.fromEntries(['oa','ob','aa','ab'].map(x=>[x,randomBytes(40).toString('base64url')]));
  const directory=new TenantDirectory({devices:[{id:'pcA',tenantId:'A'},{id:'pcB',tenantId:'B'}],
@@ -30,7 +30,7 @@ function fixture(t, withFleet=false, withStorage=false){
  ]},{knownKinds:new Set(kinds.names())}):null;
  const queue=new LongJobQueue({directory,store,kinds,fleet});
  const pwA='synthetic-owner-A-password-'+randomBytes(4).toString('hex'),pwB='synthetic-owner-B-password-'+randomBytes(4).toString('hex');
- const approvers=[{tenantId:'A',ownerId:'oa',...hashApprovalPassword(pwA)},{tenantId:'B',ownerId:'ob',...hashApprovalPassword(pwB)}];
+ const approvers=[{tenantId:'A',ownerId:'oa',...hashApprovalPassword(pwA)},{tenantId:'B',ownerId:'ob',...hashApprovalPassword(pwB)}].filter(a=>approverTenants.includes(a.tenantId));
  const handler=createLongJobHandler({directory,queue,approvers,publicOrigin:ORIGIN,formSecret:randomBytes(48).toString('hex')});
  t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
  const rpc=async(who,method,params={},extra={})=>{
@@ -175,10 +175,25 @@ test('approval page: exact scope, origin check, CSRF ticket, wrong password, the
  const p=await f.approvePage(s.job_id);
  assert.equal(p.status,200);
  assert.match(p.html,/pcA/);assert.match(p.html,/최근 14일, 최대 1000건/);assert.match(p.html,/메일 발송·삭제/);
+ assert.match(p.html,/승인 서비스\(<code>rian-commander-tenant-staging\.example\.test<\/code>\)/,'names this service, not a device family');
+ assert.doesNotMatch(p.html,/Mac/);
  assert.equal((await f.submit(s.job_id,{ticket:p.ticket,password:f.pwA},'https://evil.example')).status,403);
  assert.equal((await f.submit(s.job_id,{ticket:p.ticket,password:f.pwA},null)).status,403);
- assert.match((await f.submit(s.job_id,{ticket:'forged.1.2.3',password:f.pwA})).html,/만료/);
- assert.match((await f.submit(s.job_id,{ticket:p.ticket,password:f.pwB})).html,/일치하지 않습니다/,'tenant B password cannot approve tenant A');
+ const badTicket=await f.submit(s.job_id,{ticket:'forged.1.2.3',password:f.pwA});
+ assert.equal(badTicket.status,409);assert.match(badTicket.html,/만료/);
+ const badPassword=await f.submit(s.job_id,{ticket:p.ticket,password:f.pwB,standing:'1',minutes:'60',runs:'3'});
+ assert.equal(badPassword.status,401);assert.match(badPassword.html,/일치하지 않습니다/,'tenant B password cannot approve tenant A');
+ assert.match(badPassword.html,/승인되지 않았습니다/);
+ assert.match(badPassword.html,/name="standing" value="1" style="width:auto" checked/);
+ assert.match(badPassword.html,/name="minutes" type="number" min="1" max="1440" value="60"/);
+ assert.match(badPassword.html,/name="runs" type="number" min="1" max="50" value="3"/);
+ assert.ok(!badPassword.html.includes(f.pwB),'submitted credential is never echoed');
+ const link=ORIGIN+'/v2/approve/'+s.job_id;
+ const tracked=await f.handler(new Request(link+'?utm_source=chatgpt.com'));
+ assert.equal(tracked.status,303);assert.equal(tracked.headers.get('location'),'/v2/approve/'+s.job_id);
+ for(const suffix of ['?utm_source=other','?utm_source=chatgpt.com&next=https://evil.example','?utm_source=chatgpt.com&utm_source=chatgpt.com'])
+   assert.equal((await f.handler(new Request(link+suffix))).status,404);
+ assert.equal((await f.handler(new Request(link+'?utm_source=chatgpt.com',{method:'POST',body:new URLSearchParams({ticket:p.ticket,password:f.pwA}),headers:{origin:ORIGIN}}))).status,404);
  assert.equal((await f.tool('oa','rian_v2_job_status',{job_id:s.job_id})).state,'AWAITING_APPROVAL');
  const ok=await f.submit(s.job_id,{ticket:p.ticket,password:f.pwA,standing:'1',minutes:'1440',runs:'3'});
  assert.equal(ok.status,200);assert.match(ok.html,/승인 완료/);assert.match(ok.html,/반복 승인 3회/);
@@ -186,6 +201,61 @@ test('approval page: exact scope, origin check, CSRF ticket, wrong password, the
  assert.equal((await f.approvePage(s.job_id)).status,409,'approval cannot be replayed');
  const grants=await f.tool('oa','rian_v2_list_grants',{});
  assert.equal(grants.grants.length,1);assert.equal(grants.grants[0].runs_left,3);
+});
+
+test('owner without an approver: no password field, no attempt counting, job stays pending',async t=>{
+ const f=fixture(t,false,false,{approverTenants:['B']});
+ const s=await f.tool('oa','rian_v2_start_job',{device:'pcA',kind:'diag.wait',params:{seconds:5}});
+ const p=await f.approvePage(s.job_id);
+ assert.equal(p.status,503);
+ assert.match(p.html,/승인자가 이 서비스에 등록되어 있지 않습니다/);assert.match(p.html,/OWNER_APPROVER_NOT_CONFIGURED/);
+ assert.doesNotMatch(p.html,/name="password"/);assert.equal(p.ticket,undefined,'nothing to type a password into');
+ assert.equal((await f.submit(s.job_id,{password:f.pwA},'https://evil.example')).status,403,'origin check still comes first');
+ for(let i=0;i<12;i++){
+  const r=await f.submit(s.job_id,{ticket:'forged.1.2.3',password:'any-password-long-enough-'+i});
+  assert.equal(r.status,503,'never 401/409/429: these are not password guesses');
+ }
+ assert.equal((await f.tool('oa','rian_v2_job_status',{job_id:s.job_id})).state,'AWAITING_APPROVAL');
+ const other=await f.tool('ob','rian_v2_start_job',{device:'pcB',kind:'diag.wait',params:{seconds:5}});
+ const q=await f.approvePage(other.job_id);
+ assert.equal(q.status,200);assert.match(q.html,/name="password"/);
+ assert.equal((await f.submit(other.job_id,{ticket:q.ticket,password:f.pwB})).status,200,'a configured tenant still approves');
+});
+
+test('storage inventory without a client reference offers and approves a single run only',async t=>{
+ const f=fixture(t,true,true);
+ const s=await f.tool('oa','rian_v2_storage_inventory',{device:'pcA'});
+ assert.equal(s.state,'AWAITING_APPROVAL');
+ const p=await f.approvePage(s.job_id);
+ assert.equal(p.status,200);
+ assert.match(p.html,/반복 승인 대상이 아니며/);assert.doesNotMatch(p.html,/name="standing"/);
+ assert.throws(()=>f.queue.approve({approver:{tenantId:'A',ownerId:'oa'},jobId:s.job_id,grant:{minutes:5,maxRuns:1}}),/GRANT_NOT_ALLOWED_FOR_KIND/);
+ // A stale form that still carries the repeat option approves this one run and creates no grant.
+ const ok=await f.submit(s.job_id,{ticket:p.ticket,password:f.pwA,standing:'1',minutes:'1440',runs:'10'});
+ assert.equal(ok.status,200);assert.match(ok.html,/승인 완료/);assert.match(ok.html,/이번 1건만 승인했습니다/);
+ assert.equal((await f.tool('oa','rian_v2_job_status',{job_id:s.job_id})).state,'QUEUED');
+ assert.equal((await f.tool('oa','rian_v2_list_grants',{})).grants.length,0);
+});
+
+test('owner approval coverage: startup warning and /health counts',async t=>{
+ const principals=[{id:'oa',tenantId:'A',kind:'owner'},{id:'ob',tenantId:'B',kind:'owner'},{id:'aa',tenantId:'A',kind:'agent',deviceId:'pcA'}];
+ assert.deepEqual(ownerApprovalCoverage(principals,[{tenantId:'A',ownerId:'oa'}]),{owners:2,withApprover:1});
+ assert.deepEqual(ownerApprovalCoverage(principals,[{tenantId:'B',ownerId:'oa'}]),{owners:2,withApprover:0},'tenant and owner must both match');
+ assert.deepEqual(ownerApprovalCoverage(principals,null),{owners:2,withApprover:0},'RIAN_STAGE_APPROVERS_JSON unset');
+ const dir=mkdtempSync(join(tmpdir(),'rian-ljhealth-'));
+ const store=new StagingSqlite({filename:join(dir,'s.db'),encryptionKeyHex:randomBytes(32).toString('hex')});
+ const logs=[];
+ const {server}=createStagingService({store,log:x=>logs.push(x),config:{jobsEnabled:true,artifactsEnabled:false,allowDiagnostics:true,
+  devices:[{id:'pcA',tenantId:'A'},{id:'pcB',tenantId:'B'}],
+  principals:principals.map(p=>({...p,tokenSha256:sha(randomBytes(40))})),
+  approvers:[{tenantId:'A',ownerId:'oa',...hashApprovalPassword('synthetic-owner-A-password-health')}],
+  publicOrigin:'http://127.0.0.1',formSecret:randomBytes(48).toString('hex')}});
+ t.after(()=>{server.close();store.close();rmSync(dir,{recursive:true,force:true});});
+ await new Promise(r=>server.listen(0,'127.0.0.1',r));
+ const health=await (await fetch('http://127.0.0.1:'+server.address().port+'/health')).json();
+ assert.equal(health.jobsEnabled,true);
+ assert.deepEqual(health.ownerApprovals,{owners:2,withApprover:1});
+ assert.deepEqual(logs,['RIAN_APPROVER_COVERAGE {"owners":2,"withApprover":1}']);
 });
 
 test('password attempts are rate limited per tenant and client',async t=>{
