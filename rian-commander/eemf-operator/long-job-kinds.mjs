@@ -187,16 +187,19 @@ const RELEASE_KEYS_WITH_POLICY='add_kinds,base_path,commit,device,exec_policy,fi
 const PLATFORM_SHELLS={darwin:['zsh','bash','sh'],win32:['powershell','cmd']};
 // Roots that would make the directory rules meaningless or expose the system: refused as allowed roots.
 // Same lists as rian_maintenance.py / rian_exec.py on the PC (POSIX lists used for macOS).
-const BROAD_EXACT={darwin:['/','/users','/volumes','/applications','/opt','/home'],win32:['c:\\users']};
-const SYSTEM_UNDER={darwin:['/system','/library','/usr','/bin','/sbin','/etc','/private','/var','/dev','/cores','/proc','/sys','/boot','/root'],
+const BROAD_EXACT={darwin:['/','/users','/volumes','/opt','/home'],win32:['c:\\users']};
+const SYSTEM_UNDER={darwin:['/system','/library','/applications','/usr','/bin','/sbin','/etc','/private','/var','/dev','/cores','/proc','/sys','/boot','/root'],
   win32:['c:\\windows','c:\\program files','c:\\program files (x86)','c:\\programdata']};
-function rootTooBroad(root,platform){
-  let r=root.replace(/[\\/]+$/,'');
-  if(platform==='win32'){r=r.replace(/\//g,'\\').toLowerCase();if(/^[a-z]:$/.test(r))return true;}
-  else if(r==='')return true;
-  const sep=platform==='win32'?'\\':'/';
-  const lower=platform==='win32'?r:r.toLowerCase();
-  return BROAD_EXACT[platform].includes(lower)||SYSTEM_UNDER[platform].some(s=>lower===s||lower.startsWith(s+sep));
+// One level below these is a whole home folder (keys, keychains, browser profiles) or a whole volume.
+const ONE_BELOW={darwin:['/users','/home','/volumes'],win32:['c:\\users']};
+/** A disk, a system folder, the all-users folder, a whole home folder or a whole volume (exec-policy-cases.json "roots"). */
+export function rootTooBroad(root,platform){
+  const fam=platform==='win32'?'win32':'darwin',sep=fam==='win32'?'\\':'/';
+  let r=String(root).replace(fam==='win32'?/[\\/]+/g:/\/+/g,sep).toLowerCase();
+  if(r.endsWith(sep))r=r.slice(0,-1);
+  if(!r||(fam==='win32'&&/^[a-z]:$/.test(r)))return true;
+  return BROAD_EXACT[fam].includes(r)||SYSTEM_UNDER[fam].some(s=>r===s||r.startsWith(s+sep))||
+    ONE_BELOW[fam].some(s=>r.startsWith(s+sep)&&!r.slice(s.length+1).includes(sep));
 }
 /** The PC's local remote-execution policy a release may set (checked again on the PC). All keys required. */
 export function validateExecPolicy(p,platform){
@@ -272,12 +275,13 @@ function agentKinds(releases){
         '사전 검증: 다운로드한 파일의 SHA-256 일치와 새 에이전트 자체 status 검사를 통과해야만 교체, 다른 작업이 실행 중이면 시작하지 않음',
         '백업: 기존 에이전트 파일과 agent.json을 PC 안 state/maintenance/backups/<이 작업 ID>에 저장',
         '롤백: 재시작 후 새 에이전트가 서버에 다시 연결되지 않거나 검사에 실패하면 자동 복구, 성공 후에도 agent.update.rollback(별도 패스키 승인)으로 복구',
-        '영향 범위: agent.json은 허용 작업 추가 외에 그대로. 장치 토큰·OAuth·패스키·메일 색인·승인 정책은 변경하지 않고 SALPION 워커·Ollama·MLX·학습 프로세스는 종료하지 않음',
+        '영향 범위: agent.json은 허용 작업 추가'+(p.release.exec_policy?'와 로컬 실행 정책(exec) 설정':'')+' 외에 그대로. 장치 토큰·OAuth·패스키·메일 색인·승인 정책은 변경하지 않고 SALPION 워커·Ollama·MLX·학습 프로세스는 종료하지 않음',
         '1회 승인 전용 (반복 승인 불가)']},
     'agent.update.status':{...base,label:'RIAN 에이전트 업데이트 진행 기록 조회 (읽기 전용)',validate:updateId,
       describe:p=>['업데이트 '+p.update_id+'의 단계별 기록과 결과만 조회']},
     'agent.update.rollback':{...base,label:'RIAN 에이전트 이전 버전 복구 (매회 패스키 1회 승인)',maxRuntimeSeconds:900,leaseSeconds:240,validate:updateId,
       describe:p=>['업데이트 '+p.update_id+' 직전에 PC 안에 저장한 에이전트 파일과 agent.json으로 복구',
+        '그 업데이트가 새로 추가한 파일(예: rian_exec.py)은 지우고, 허용 작업과 로컬 실행 정책도 agent.json과 함께 이전 상태로 돌아감',
         '현재 파일이 그 업데이트 직후와 다르면 복구하지 않음 (더 나중 변경을 덮어쓰지 않음)',
         '복구 전 현재 상태도 다시 백업하고, 재시작 후 재연결·검사에 실패하면 자동으로 되돌림','재시작 대상: 이 PC의 RIAN 에이전트만','1회 승인 전용 (반복 승인 불가)']}
   };

@@ -11,18 +11,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {randomBytes,createHash} from 'node:crypto';
-import {mkdtempSync,mkdirSync,writeFileSync,rmSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,writeFileSync,rmSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
-import {tmpdir} from 'node:os';
+import {tmpdir,homedir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {StagingSqlite} from './staging-sqlite.mjs';
 import {createStagingService} from './staging-server.mjs';
 import {hashApprovalPassword} from './long-job-http.mjs';
-import {EXEC_KIND_NAMES} from './long-job-kinds.mjs';
+import {EXEC_KIND_NAMES,rootTooBroad} from './long-job-kinds.mjs';
 
 const HERE=fileURLToPath(new URL('.',import.meta.url));
 const PYTHON=process.env.PYTHON||(process.platform==='win32'?'python':'python3');
 const WIN=process.platform==='win32',SHELL=WIN?'cmd':'sh';
+// The agent refuses allowed roots inside system folders, and macOS keeps temporary files in one
+// (/var/folders -> /private/var): there the test's folders go under the home folder instead.
+const BASE=rootTooBroad(realpathSync(tmpdir()),WIN?'win32':'darwin')?homedir():tmpdir();
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const children=new Set();
@@ -37,7 +40,7 @@ function launch(cfg){
 async function hardKill(p){if(p.exitCode!==null)return;const gone=new Promise(r=>p.once('exit',r));p.kill('SIGKILL');await gone;}
 
 test('remote execution across real processes: session, live output, input, cancel, agent restart',{timeout:240000},async t=>{
-  const dir=mkdtempSync(join(tmpdir(),'rian-exec-e2e-'));
+  const dir=mkdtempSync(join(BASE,'rian-exec-e2e-'));
   const work=join(dir,'work');mkdirSync(work);
   const tokens={oa:randomBytes(40).toString('base64url'),aa:randomBytes(40).toString('base64url')};
   const store=new StagingSqlite({filename:join(dir,'stage.db'),encryptionKeyHex:randomBytes(32).toString('hex')});

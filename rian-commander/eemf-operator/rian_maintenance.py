@@ -36,25 +36,24 @@ RELEASE_KEYS = frozenset({"id", "device", "platform", "repo", "commit", "base_pa
 # Optional: the PC's local remote-execution policy (agent.json "exec"), required with exec.*/file.* kinds.
 POLICY_KEYS = frozenset({"roots", "shells", "max_timeout_seconds", "allow_stdin", "max_parallel"})
 PLATFORM_SHELLS = {"darwin": ("zsh", "bash", "sh"), "win32": ("powershell", "cmd"), "linux": ("bash", "sh", "zsh")}
-BROAD_EXACT = {"posix": ("/", "/users", "/volumes", "/applications", "/opt", "/home"), "win32": ("c:\\users",)}
-SYSTEM_UNDER = {"posix": ("/system", "/library", "/usr", "/bin", "/sbin", "/etc", "/private", "/var", "/dev", "/cores",
+BROAD_EXACT = {"posix": ("/", "/users", "/volumes", "/opt", "/home"), "win32": ("c:\\users",)}
+SYSTEM_UNDER = {"posix": ("/system", "/library", "/applications", "/usr", "/bin", "/sbin", "/etc", "/private", "/var", "/dev", "/cores",
                           "/proc", "/sys", "/boot", "/root"),
                 "win32": ("c:\\windows", "c:\\program files", "c:\\program files (x86)", "c:\\programdata")}
+# One level below these is a whole home folder (keys, keychains, browser profiles) or a whole volume.
+ONE_BELOW = {"posix": ("/users", "/home", "/volumes"), "win32": ("c:\\users",)}
 
 
 def root_too_broad(root, platform):
-    """Same rule as the server (and rian_exec): no filesystem root, system folder or all-users folder as a root."""
+    """Same rule as the server and rian_exec (exec-policy-cases.json "roots"): no disk, system folder,
+    all-users folder, whole home folder or whole volume as a root."""
     family = "win32" if platform == "win32" else "posix"
-    r = root.rstrip("\\/")
-    sep = "/"
-    if family == "win32":
-        r, sep = r.replace("/", "\\"), "\\"
-        if re.fullmatch(r"[A-Za-z]:", r):
-            return True
-    elif not r:
+    sep = "\\" if family == "win32" else "/"
+    r = re.sub(r"[\\/]+" if family == "win32" else r"/+", lambda m: sep, root).rstrip(sep).lower()
+    if not r or (family == "win32" and re.fullmatch(r"[a-z]:", r)):
         return True
-    low = r.lower()
-    return low in BROAD_EXACT[family] or any(low == s or low.startswith(s + sep) for s in SYSTEM_UNDER[family])
+    return (r in BROAD_EXACT[family] or any(r == s or r.startswith(s + sep) for s in SYSTEM_UNDER[family])
+            or any(r.startswith(s + sep) and sep not in r[len(s) + 1:] for s in ONE_BELOW[family]))
 
 
 def validate_exec_policy(policy, platform):
@@ -454,8 +453,12 @@ def update_apply(cfg, config_path, agent_file, release, job_id, progress=lambda 
         journal.step("current", files=c["installed"])
         if other_jobs(cfg, job_id):
             raise MaintenanceError("OTHER_JOBS_RUNNING")
-        if "exec_policy" in release and not all(os.path.isdir(r) for r in release["exec_policy"]["roots"]):
-            raise MaintenanceError("EXEC_POLICY_ROOT_NOT_FOUND")  # a mistyped root must not become the scope
+        if "exec_policy" in release:
+            roots = release["exec_policy"]["roots"]
+            if not all(os.path.isdir(r) for r in roots):
+                raise MaintenanceError("EXEC_POLICY_ROOT_NOT_FOUND")  # a mistyped root must not become the scope
+            if any(root_too_broad(os.path.realpath(r), release["platform"]) for r in roots):
+                raise MaintenanceError("EXEC_POLICY_ROOT_TOO_BROAD")  # a link (/Volumes/Macintosh HD -> /) must not widen a root
         if not _pending(c):
             journal.finish("UP_TO_DATE")
             return {"ok": True, "update_id": job_id, "release": release["id"], "up_to_date": True}

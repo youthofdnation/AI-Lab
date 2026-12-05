@@ -66,11 +66,14 @@
      - 장치 토큰 파일
    - 이 위치를 품은 상위 폴더도 목록·검색·이동은 거부한다.
    - 이런 위치를 가리키는 명령(`rian-commander-v2`, `agent.json`, `device-token` 등)은 위험 명령으로 분류해 매번 따로 승인받는다(`AGENT_STATE_ACCESS`).
-10. **루트 범위 제한.** 다음은 허용 루트로 쓸 수 없다(`EXEC_POLICY_ROOT_TOO_BROAD`). 서버 릴리스 검증, PC 업데이트, PC 실행 엔진 세 곳이 모두 같은 규칙으로 거부한다.
-    - 디스크 최상위(`/`, `C:\`)
-    - 시스템 폴더(`/System`, `/Library`, `/usr`, `/etc`, `C:\Windows`, `C:\Program Files` 등)
-    - 전체 사용자 폴더(`/Users`, `/home`, `C:\Users`)
-    - 전체 외장 볼륨(`/Volumes`)
+10. **루트 범위 제한.** 다음은 허용 루트로 쓸 수 없다(`EXEC_POLICY_ROOT_TOO_BROAD`). 서버 릴리스 검증, PC 업데이트, PC 실행 엔진 세 곳이 모두 같은 규칙으로 거부한다. 세 곳이 같은지는 공통 사례 `exec-policy-cases.json`의 `roots`로 확인한다.
+    - 디스크 최상위(`/`, `C:\`, `D:\` 등 모든 드라이브)
+    - 시스템·설치 프로그램 폴더와 그 아래 전부(`/System`, `/Library`, `/Applications`, `/usr`, `/etc`, `/private`, `/var`, `C:\Windows`, `C:\Program Files`, `C:\ProgramData` 등)
+    - 전체 사용자 폴더(`/Users`, `/home`, `C:\Users`)와 한 사용자의 홈 폴더 전체(`/Users/<이름>`, `/home/<이름>`, `C:\Users\<이름>`)
+    - 외장 볼륨 목록(`/Volumes`)과 볼륨 하나 전체(`/Volumes/<볼륨>`)
+    - 그 아래 하위 폴더(예: `/Users/<이름>/work`, `/Volumes/<볼륨>/projects`)는 쓸 수 있다.
+    - PC는 링크를 따라간 실제 경로로도 다시 검사한다(예: `/Volumes/Macintosh HD` → `/`, 시스템 폴더를 가리키는 링크).
+    - macOS 임시 폴더(`/var/folders` → `/private/var`)는 시스템 폴더 아래라서 허용 루트가 될 수 없다.
 
 ## 3. 구성
 
@@ -184,7 +187,7 @@
    7. 루트 안에서 파일 쓰기·읽기를 확인한다.
    8. 위험 명령이 개별 승인을 기다리는지 확인한다.
    9. 세션을 철회하고, 대기 작업이 취소되는지 확인한다.
-4. **소유자가 정할 것:** Mac의 허용 루트(예: 작업 폴더, 외장 SSD 안의 프로젝트 폴더). 홈 폴더 전체나 `/Volumes` 전체는 규칙상 허용되지 않는다.
+4. **소유자가 정할 것:** Mac의 허용 루트(예: 작업 폴더, 외장 SSD 안의 프로젝트 폴더). 홈 폴더 전체, 외장 볼륨 하나 전체, `/Volumes`는 규칙상 허용되지 않는다(그 안의 하위 폴더는 가능).
 5. **장치별 순서:** Mac → 1Q → EEM·기타 Windows. 장치마다 따로 승인한다.
    - 1Q는 V2 에이전트 설치가 먼저다.
    - Windows 자체 업데이트(예약 작업 재시작)는 검증 전까지 PC가 거부한다.

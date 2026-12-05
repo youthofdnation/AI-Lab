@@ -6,6 +6,7 @@ agent-started with its own SHA-256 and agent-online after its first server conta
 import hashlib
 import importlib.util
 import json
+import os
 import shutil
 import socket
 import sys
@@ -24,6 +25,25 @@ agent = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(agent)
 
 SHIPPED = ("rian-v2-agent.py", "rian_maintenance.py", "rian_mail_index.py", "tenant-artifact-agent.py")
+# The exec policy refuses allowed roots inside system folders, and macOS keeps temporary files in one
+# (/var/folders -> /private/var). There the exec tests' work folder goes under the home folder instead.
+TMP_BASE = str(Path.home()) if maint.root_too_broad(os.path.realpath(tempfile.gettempdir()), sys.platform) else None
+
+
+def link_dir(target, link):
+    """A directory link; on Windows without symlink rights, a junction. False if neither can be made."""
+    try:
+        os.symlink(target, link, target_is_directory=True)
+        return True
+    except (OSError, NotImplementedError):
+        if sys.platform != "win32":
+            return False
+    try:
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+        return True
+    except (ImportError, AttributeError, OSError):
+        return False
 sha = lambda data: hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()  # noqa: E731
 
 
@@ -196,8 +216,8 @@ class ExecPolicy(Install):
 
     def setUp(self):
         super().setUp()
-        self.work = self.tmp / "work"
-        self.work.mkdir()
+        self.work = Path(tempfile.mkdtemp(prefix="rian-exec-work-", dir=TMP_BASE))
+        self.addCleanup(shutil.rmtree, self.work, True)
         self.exec_src = (HERE / "rian_exec.py").read_bytes().replace(b"\r\n", b"\n")
         shells = list(maint.PLATFORM_SHELLS.get(sys.platform, ("sh",)))
         self.policy = {"roots": [str(self.work)], "shells": shells[:1], "max_timeout_seconds": 600, "allow_stdin": True, "max_parallel": 2}
@@ -241,18 +261,32 @@ class ExecPolicy(Install):
     def test_refused_before_anything_changes(self):
         broad = "C:\\" if sys.platform == "win32" else "/"
         foreign = ["zsh"] if sys.platform == "win32" else ["cmd"]
-        for over, code in [({"exec_policy": None}, "EXEC_POLICY_REQUIRED_FOR_EXEC_KINDS"),
-                           ({"exec_policy": {**self.policy, "roots": [broad]}}, "EXEC_POLICY_ROOT_TOO_BROAD"),
-                           ({"exec_policy": {**self.policy, "roots": [str(self.tmp / "missing")]}}, "EXEC_POLICY_ROOT_NOT_FOUND"),
-                           ({"exec_policy": {**self.policy, "shells": foreign}}, "INVALID_EXEC_POLICY"),
-                           ({"exec_policy": {**self.policy, "roots": [str(self.work) + "/../x"]}}, "INVALID_EXEC_POLICY"),
-                           ({"exec_policy": {**self.policy, "network": True}}, "INVALID_EXEC_POLICY")]:
+        cases = [({"exec_policy": None}, "EXEC_POLICY_REQUIRED_FOR_EXEC_KINDS"),
+                 ({"exec_policy": {**self.policy, "roots": [broad]}}, "EXEC_POLICY_ROOT_TOO_BROAD"),
+                 ({"exec_policy": {**self.policy, "roots": [str(Path.home())]}}, "EXEC_POLICY_ROOT_TOO_BROAD"),
+                 ({"exec_policy": {**self.policy, "roots": [str(self.work / "missing")]}}, "EXEC_POLICY_ROOT_NOT_FOUND"),
+                 ({"exec_policy": {**self.policy, "shells": foreign}}, "INVALID_EXEC_POLICY"),
+                 ({"exec_policy": {**self.policy, "roots": [str(self.work) + "/../x"]}}, "INVALID_EXEC_POLICY"),
+                 ({"exec_policy": {**self.policy, "network": True}}, "INVALID_EXEC_POLICY")]
+        # A root that is a link to a system folder passes the text check and is refused where it leads.
+        link = self.work / "to-system"
+        if link_dir("C:\\Windows" if sys.platform == "win32" else "/usr", link):
+            self.addCleanup(os.rmdir if sys.platform == "win32" else os.unlink, link)  # the link, never its target
+            cases.append(({"exec_policy": {**self.policy, "roots": [str(link)]}}, "EXEC_POLICY_ROOT_TOO_BROAD"))
+        for over, code in cases:
             release = {**self.release, **over}
             if over.get("exec_policy", 0) is None:
                 release.pop("exec_policy")
             with self.assertRaisesRegex(maint.MaintenanceError, code):
                 self.apply(release)
             self.assert_untouched()
+
+
+class RootRule(unittest.TestCase):
+    def test_shared_root_cases(self):
+        cases = json.loads((HERE / "exec-policy-cases.json").read_text("utf-8"))["roots"]
+        for root, family, refused in cases:
+            self.assertEqual(maint.root_too_broad(root, {"posix": "darwin", "win32": "win32"}[family]), refused, root)
 
 
 class AgentWiring(Install):

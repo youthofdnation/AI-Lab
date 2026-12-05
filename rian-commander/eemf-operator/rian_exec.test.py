@@ -19,15 +19,34 @@ _spec.loader.exec_module(ex)
 WINDOWS = os.name == "nt"
 SHELL = "cmd" if WINDOWS else "sh"
 PY = '"%s"' % sys.executable
+# The policy refuses allowed roots inside system folders, and macOS keeps temporary files in one
+# (/var/folders -> /private/var). There the test folders go under the home folder instead.
+TMP_BASE = str(Path.home()) if ex.root_too_broad(os.path.realpath(tempfile.gettempdir())) else None
 
 
 def sh(posix, windows):
     return windows if WINDOWS else posix
 
 
+def link_dir(target, link):
+    """A directory link; on Windows without symlink rights, a junction. False if neither can be made."""
+    try:
+        os.symlink(target, link, target_is_directory=True)
+        return True
+    except (OSError, NotImplementedError):
+        if not WINDOWS:
+            return False
+    try:
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+        return True
+    except (ImportError, AttributeError, OSError):
+        return False
+
+
 class Base(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="rian-exec-")).resolve()
+        self.tmp = Path(tempfile.mkdtemp(prefix="rian-exec-", dir=TMP_BASE)).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.root = self.tmp / "work"
         self.root.mkdir()
@@ -59,6 +78,11 @@ class Classifier(unittest.TestCase):
             if len(case) > 2:
                 self.assertIn(case[2], got["reasons"], case[0])
 
+    def test_shared_root_cases(self):
+        cases = json.loads((HERE / "exec-policy-cases.json").read_text("utf-8"))["roots"]
+        for root, family, refused in cases:
+            self.assertEqual(ex.root_too_broad(root, {"posix": "posix", "win32": "nt"}[family]), refused, root)
+
 
 class Policy(Base):
     def test_exec_needs_a_local_policy(self):
@@ -88,10 +112,17 @@ class Policy(Base):
 
     def test_roots_cannot_be_the_whole_disk_or_a_system_folder(self):
         broad = ["C:\\", "C:\\Windows\\System32", "c:\\users\\"] if WINDOWS else ["/", "/System/Library", "/usr/local", "/Users", "/Volumes/"]
-        for root in broad:
+        for root in broad + [str(Path.home())]:
             with self.assertRaisesRegex(ex.ExecError, "EXEC_POLICY_ROOT_TOO_BROAD", msg=root):
                 ex.local_policy({"exec": {"roots": [root]}})
         ex.local_policy({"exec": {"roots": [str(self.root)]}})
+        # A link inside an allowed place that resolves to a system folder is checked where it leads.
+        link = self.root / "to-system"
+        if not link_dir("C:\\Windows" if WINDOWS else "/usr", link):
+            self.skipTest("no directory links on this PC")
+        self.addCleanup(os.rmdir if WINDOWS else os.unlink, link)  # removes the link, never its target
+        with self.assertRaisesRegex(ex.ExecError, "EXEC_POLICY_ROOT_TOO_BROAD"):
+            ex.local_policy({"exec": {"roots": [str(link)]}})
 
     def test_the_agent_never_reaches_its_own_state_configuration_or_token(self):
         state = self.root / "rian-home" / "state"

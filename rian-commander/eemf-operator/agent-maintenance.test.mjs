@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomBytes,createHash} from 'node:crypto';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdtempSync,rmSync,readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {TenantDirectory} from './tenant-artifact-core.mjs';
 import {StagingSqlite} from './staging-sqlite.mjs';
 import {LongJobQueue} from './durable-long-jobs.mjs';
-import {LongJobKinds,AGENT_KIND_NAMES,validateAgentReleases} from './long-job-kinds.mjs';
+import {LongJobKinds,AGENT_KIND_NAMES,validateAgentReleases,rootTooBroad} from './long-job-kinds.mjs';
 import {FleetPolicy,AGENT_MAINTENANCE} from './fleet-policy.mjs';
 import {createLongJobHandler,hashApprovalPassword} from './long-job-http.mjs';
 import {stagingConfigFromEnv} from './staging-server.mjs';
@@ -38,6 +38,7 @@ test('a release may carry the PC\'s local exec policy: checked like on the PC an
   assert.deepEqual(r.exec_policy,policy);
   for(const [p,code] of [[{...policy,roots:['/']},/EXEC_POLICY_ROOT_TOO_BROAD/],[{...policy,roots:['/Users']},/EXEC_POLICY_ROOT_TOO_BROAD/],
     [{...policy,roots:['/System/Library/x']},/EXEC_POLICY_ROOT_TOO_BROAD/],[{...policy,roots:['/Volumes/']},/EXEC_POLICY_ROOT_TOO_BROAD/],
+    [{...policy,roots:['/Users/o']},/EXEC_POLICY_ROOT_TOO_BROAD/],[{...policy,roots:['/Volumes/Samsung2TB']},/EXEC_POLICY_ROOT_TOO_BROAD/],
     [{...policy,roots:['work']},/INVALID_EXEC_POLICY/],[{...policy,roots:['/Users/o/work/../..']},/INVALID_EXEC_POLICY/],
     [{...policy,shells:['powershell']},/INVALID_EXEC_POLICY/],[{...policy,max_timeout_seconds:0},/INVALID_EXEC_POLICY/],
     [{...policy,network:true},/INVALID_EXEC_POLICY/],[{roots:policy.roots},/INVALID_EXEC_POLICY/]])
@@ -50,8 +51,17 @@ test('a release may carry the PC\'s local exec policy: checked like on the PC an
     assert.throws(()=>validateAgentReleases([release({platform:'win32',add_kinds:['exec.run'],exec_policy:{...win,roots:[root]}})]),/EXEC_POLICY_ROOT_TOO_BROAD/,root);
   const kinds=new LongJobKinds({agentReleases:[enable]});
   const lines=kinds.get('agent.update.apply').describe(kinds.canonical('pcA','agent.update.apply',{release_id:'mac-agent-exec-b'}).params).join('\n');
-  for(const s of ['⚠ 이 PC의 원격 실행을 켬','/Users/o/work, /Volumes/Samsung2TB/projects','셸 zsh, bash','명령 최대 60분','실행 중 입력 허용','동시 실행 4개','토큰 폴더는 파일 도구로 열 수 없음'])
+  for(const s of ['⚠ 이 PC의 원격 실행을 켬','/Users/o/work, /Volumes/Samsung2TB/projects','셸 zsh, bash','명령 최대 60분','실행 중 입력 허용','동시 실행 4개','토큰 폴더는 파일 도구로 열 수 없음',
+    '영향 범위: agent.json은 허용 작업 추가와 로컬 실행 정책(exec) 설정 외에 그대로'])
     assert.ok(lines.includes(s),s);
+  const rollback=kinds.get('agent.update.rollback').describe({update_id:'11111111-1111-4111-8111-111111111111'}).join('\n');
+  assert.ok(rollback.includes('새로 추가한 파일(예: rian_exec.py)은 지우고'),'the rollback screen says the added module and the policy go away');
+});
+
+test('the allowed-root rule is the same as on the PC (shared cases with rian_exec.py and rian_maintenance.py)',()=>{
+  const {roots}=JSON.parse(readFileSync(new URL('./exec-policy-cases.json',import.meta.url),'utf8'));
+  assert.ok(roots.length>=40);
+  for(const [root,family,refused] of roots)assert.equal(rootTooBroad(root,family==='win32'?'win32':'darwin'),refused,root);
 });
 
 test('maintenance kinds expand a release id for their own device only, are never grantable and need a passkey',()=>{
@@ -66,8 +76,9 @@ test('maintenance kinds expand a release id for their own device only, are never
   assert.throws(()=>kinds.canonical('pcA','agent.update.apply',{release_id:'mac-agent-2026-12-05',files:{}}),/INVALID_PARAMS/);
   assert.throws(()=>kinds.canonical('pcA','agent.update.rollback',{update_id:'../x'}),/INVALID_PARAMS/);
   const lines=kinds.get('agent.update.apply').describe(c.params).join('\n');
-  for(const s of ['대상 PC: pcA','b'.repeat(40),'파일 rian-v2-agent.py · SHA-256 '+'1'.repeat(64),'재시작 대상','백업','롤백','영향 범위','1회 승인 전용'])
+  for(const s of ['대상 PC: pcA','b'.repeat(40),'파일 rian-v2-agent.py · SHA-256 '+'1'.repeat(64),'재시작 대상','백업','롤백','영향 범위: agent.json은 허용 작업 추가 외에 그대로','1회 승인 전용'])
     assert.ok(lines.includes(s),s);
+  assert.ok(!lines.includes('로컬 실행 정책'),'a release without an exec policy does not mention one');
   assert.deepEqual(kinds.releasesFor('pcB').map(r=>r.id),['other-pc-release']);
   assert.equal(new LongJobKinds().names().some(k=>k.startsWith('agent.')),false,'off unless releases are configured');
 });

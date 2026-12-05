@@ -107,24 +107,25 @@ def default_shells():
     return list(WINDOWS_SHELLS) if os.name == "nt" else ["zsh", "bash", "sh"]
 
 
-BROAD_EXACT = {"posix": ("/", "/users", "/volumes", "/applications", "/opt", "/home"), "nt": ("c:\\users",)}
-SYSTEM_UNDER = {"posix": ("/system", "/library", "/usr", "/bin", "/sbin", "/etc", "/private", "/var", "/dev", "/cores", "/proc", "/sys", "/boot", "/root"),
+BROAD_EXACT = {"posix": ("/", "/users", "/volumes", "/opt", "/home"), "nt": ("c:\\users",)}
+SYSTEM_UNDER = {"posix": ("/system", "/library", "/applications", "/usr", "/bin", "/sbin", "/etc", "/private", "/var", "/dev", "/cores",
+                          "/proc", "/sys", "/boot", "/root"),
                 "nt": ("c:\\windows", "c:\\program files", "c:\\program files (x86)", "c:\\programdata")}
+# One level below these is a whole home folder (keys, keychains, browser profiles) or a whole volume.
+ONE_BELOW = {"posix": ("/users", "/home", "/volumes"), "nt": ("c:\\users",)}
 
 
-def root_too_broad(root):
-    """A filesystem root, a system folder or the all-users folder would make the directory rules meaningless."""
-    family = "nt" if os.name == "nt" else "posix"
-    r = root.rstrip("\\/")
+def root_too_broad(root, family=None):
+    """A disk, a system folder, the all-users folder, a whole home folder or a whole volume would make the
+    directory rules meaningless. Same rule as the server and rian_maintenance (exec-policy-cases.json "roots").
+    `family` is "posix" or "nt", this PC's by default."""
+    family = family or ("nt" if os.name == "nt" else "posix")
     sep = "\\" if family == "nt" else "/"
-    if family == "nt":
-        r = r.replace("/", "\\")
-        if re.fullmatch(r"[A-Za-z]:", r):
-            return True
-    elif not r:
+    r = re.sub(r"[\\/]+" if family == "nt" else r"/+", lambda m: sep, root).rstrip(sep).lower()
+    if not r or (family == "nt" and re.fullmatch(r"[a-z]:", r)):
         return True
-    low = r.lower()
-    return low in BROAD_EXACT[family] or any(low == s or low.startswith(s + sep) for s in SYSTEM_UNDER[family])
+    return (r in BROAD_EXACT[family] or any(r == s or r.startswith(s + sep) for s in SYSTEM_UNDER[family])
+            or any(r.startswith(s + sep) and sep not in r[len(s) + 1:] for s in ONE_BELOW[family]))
 
 
 def protected(cfg):
@@ -151,8 +152,8 @@ def local_policy(cfg):
     if not isinstance(roots, list) or not 1 <= len(roots) <= 16 or not all(
             isinstance(r, str) and 0 < len(r) <= MAX_PATH and "\x00" not in r and os.path.isabs(r) for r in roots):
         raise ExecError("EXEC_POLICY_INVALID")
-    if any(root_too_broad(r) for r in roots):
-        raise ExecError("EXEC_POLICY_ROOT_TOO_BROAD")
+    if any(root_too_broad(r) or root_too_broad(_real(r)) for r in roots):
+        raise ExecError("EXEC_POLICY_ROOT_TOO_BROAD")  # the resolved path too: a link must not widen a root
     shells = p.get("shells", default_shells())
     supported = set(default_shells())
     if not isinstance(shells, list) or not shells or not set(shells) <= supported:
