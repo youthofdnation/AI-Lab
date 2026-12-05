@@ -112,6 +112,13 @@ test('receiver acknowledgement is exact and expiry is enforced',t=>{
   c.approve(a.owner,later.request_id);
   f.advance(901);
   assert.equal(c.active({actor:a.target,id:later.request_id}).active,false);
+  assert.throws(()=>c.renew({actor:a.target,id:later.request_id,sha256:sha('a')}));
+  assert.throws(()=>c.renew({actor:a.source,id:later.request_id,sha256:sha('b')}));
+  const lease=c.renew({actor:a.source,id:later.request_id,sha256:sha('a')});
+  assert.equal(c.active({actor:a.target,id:later.request_id}).grant_sha256,sha(lease.grant));
+  f.advance(86400);
+  assert.throws(()=>c.renew({actor:a.source,id:later.request_id,sha256:sha('a')}));
+
 });
 
 test('direct state and scoped grant survive control-plane restart',t=>{
@@ -129,6 +136,42 @@ test('direct state and scoped grant survive control-plane restart',t=>{
   assert.equal(restarted.active({actor:a.target,id:r.request_id}).active,false);
 });
 
+test('one reviewed release binds directories, file digests, leases, audit, and holder receipts',t=>{
+  const f=fixture(t),c=f.control,a=f.actors,ref='a'.repeat(32),digest=sha('file');
+  const input={actor:a.owner,sourceDeviceId:'SOURCE',targetDeviceId:'TARGET',sourceRootId:'research',targetRootId:'external-1',
+    sourcePath:'models/v1',project:'AI',version:'v1',modelName:'model',requestKey:'synthetic-project-v1',clientRef:ref};
+  const id=c.request(input).request_id;
+  assert.equal(c.next(a.source).kind,'direct_inspect_project');
+  const entries=[{path:input.sourcePath,type:'directory',sha256:sha(''),size:0},
+    {path:'models/v1/file.bin',type:'file',sha256:digest,size:4}];
+  assert.throws(()=>c.projectManifest({actor:a.source,id,entries:[...entries,{...entries[1],path:'elsewhere.bin'}]}));
+  assert.throws(()=>c.projectManifest({actor:a.target,id,entries}));
+  c.projectManifest({actor:a.source,id,entries});
+  assert.equal(c.next(a.source).kind,'idle');
+  assert.deepEqual(c.preview(a.owner,id).entries,entries);
+  c.approve(a.owner,id);
+  assert.equal(c.active({actor:a.target,id}).active,false);
+  const folder=c.next(a.source);
+  assert.equal(JSON.parse(Buffer.from(folder.grant.split('.')[0],'base64url')).entry_type,'directory');
+  c.acknowledge({actor:a.target,id:folder.request_id,sha256:sha('')});
+  const file=c.next(a.source);
+  assert.equal(file.source_path,'models/v1/file.bin');
+  let assets=c.assets({actor:a.owner,clientRef:ref,project:'AI',version:'v1'}).assets;
+  assert.equal(assets[0].verified_destination,null);
+  f.advance(901);
+  assert.throws(()=>c.acknowledge({actor:a.target,id:file.request_id,sha256:digest}));
+  c.renew({actor:a.source,id:file.request_id,sha256:digest});
+  c.acknowledge({actor:a.target,id:file.request_id,sha256:digest});
+  assert.equal(c.status({actor:a.owner,id,clientRef:ref}).state,'DELIVERED');
+  assets=c.assets({actor:a.owner,clientRef:ref,project:'AI',version:'v1'}).assets;
+  assert.deepEqual([assets[0].verified_destination,assets[0].sha256,assets[0].model_name],['TARGET',digest,'model']);
+  assert.equal(c.assets({actor:a.other,clientRef:ref,project:'AI',version:'v1'}).assets.length,0);
+  const again=c.request({...input,requestKey:'synthetic-project-v2'}).request_id;
+  c.projectManifest({actor:a.source,id:again,entries}); c.approve(a.owner,again);
+  const pending=c.next(a.source); c.cancel(a.owner,again);
+  assert.equal(c.active({actor:a.target,id:pending.request_id}).active,false);
+  assert.throws(()=>c.renew({actor:a.source,id:pending.request_id,sha256:sha('')}));
+});
 test('direct route rejects public endpoints',()=>{
   for(const endpoint of ['https://example.com:443','https://100.128.0.1:443','http://100.112.91.106:80',
     'https://100.112.91.106','https://100.112.91.106:443/path'])
@@ -166,6 +209,10 @@ test('MCP and agent endpoints expose direct control metadata but no file bytes',
   assert.equal((await (await call(f.tokens.source,'GET','/v2/direct-requests/next')).json()).kind,'direct_send');
   const progress=await call(f.tokens.source,'POST','/v2/direct-requests/'+id+'/progress',{bytes:2});
   assert.equal((await progress.json()).progress_bytes,2);
+  const receiptPath='/v2/direct-requests/'+id+'/receipt';
+  assert.equal((await (await call(f.tokens.source,'GET',receiptPath)).json()).state,'TRANSFERRING');
+  assert.equal((await call(f.tokens.target,'GET',receiptPath)).status,404);
+  assert.equal((await call(f.tokens.source,'POST',receiptPath,{})).status,404);
   const denied=await call(f.tokens.source,'GET','/v2/direct-requests/'+id+'/active');
   assert.equal(denied.status,404);
   await rpc('rian_v2_cancel_transfer',{request_id:id});

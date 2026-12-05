@@ -117,8 +117,12 @@ const DIAG_KINDS={
 
 export class LongJobKinds {
   #kinds;
-  constructor({allowDiagnostics=false,allowMailReviewTools=false}={}){
-    this.#kinds=new Map(Object.entries({...MAIL_KINDS,...(allowMailReviewTools===true?RECENT_KINDS:{}),...(allowDiagnostics===true?DIAG_KINDS:{})}));
+  constructor({allowStorageInventory=false,allowDiagnostics=false,allowMailReviewTools=false}={}){
+    this.#kinds=new Map(Object.entries({...MAIL_KINDS,...(allowStorageInventory ? {
+      'storage.inventory': {label:'저장장치 메타데이터 조회',lockGroup:'storage-inventory',maxRuntimeSeconds:180,
+        leaseSeconds:60,grantable:true,validate(params){exactKeys(params,[]);return {};},
+        describe:()=>['물리 디스크, 파티션, 마운트된 볼륨의 식별자·파일시스템·용량·암호화 상태 조회']}
+    }:{}),...(allowMailReviewTools===true?RECENT_KINDS:{}),...(allowDiagnostics===true?DIAG_KINDS:{})}));
   }
   names(){return [...this.#kinds.keys()];}
   get(kind){

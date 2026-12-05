@@ -53,6 +53,7 @@ class DirectTransferTest(unittest.TestCase):
               .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(days=1))
               .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True).sign(ca_key, hashes.SHA256()))
         (base / "ca.pem").write_bytes(ca.public_bytes(serialization.Encoding.PEM))
+        self.ca, self.ca_key = ca, ca_key
         certs = {}
         for name, is_server in (("server", True), ("client", False)):
             key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -72,6 +73,7 @@ class DirectTransferTest(unittest.TestCase):
         self.server = direct.DirectReceiver(("127.0.0.1", 0), tls_context=server_tls, secret=self.secret,
                                             target_device="eem", root_id="external-1", destination_root=self.dest,
                                             mount_anchor=anchor, allow_loopback=True)
+        self.server_tls = server_tls
         thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(self.server.server_close)
@@ -106,6 +108,87 @@ class DirectTransferTest(unittest.TestCase):
         with self.assertRaises(direct.DirectError):
             direct.send_file(**args)
         self.assertEqual(direct.file_sha(self.dest / relative), claims["sha256"])
+
+    def test_device_enrollment_and_hot_revocation(self):
+        import direct_profile
+        from cryptography.hazmat.primitives.asymmetric import ec
+        spec = importlib.util.spec_from_file_location("rian_cert", Path(__file__).with_name("direct-cert.py"))
+        cert_tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cert_tool)
+        name, ip = cert_tool.identity("source-device","100.64.0.1")
+        key = ec.generate_private_key(ec.SECP256R1())
+        csr = (x509.CertificateSigningRequestBuilder().subject_name(name)
+               .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ip)]),False).sign(key,hashes.SHA256()))
+        enrollment = {"device":"source-device","address":str(ip),"roles":["source"],
+                      "approved_csr_sha256":hashlib.sha256(csr.public_bytes(serialization.Encoding.DER)).hexdigest()}
+        pem = csr.public_bytes(serialization.Encoding.PEM)
+        with self.assertRaisesRegex(ValueError,"ENROLLMENT_MISMATCH"):
+            cert_tool.issue(self.ca,self.ca_key,pem,dict(enrollment,device="other-device"))
+        leaf = cert_tool.issue(self.ca,self.ca_key,pem,enrollment)
+        now = datetime.now(timezone.utc)
+        crl = (x509.CertificateRevocationListBuilder().issuer_name(self.ca.subject)
+               .last_update(now-timedelta(minutes=1)).next_update(now+timedelta(days=1))
+               .add_extension(x509.CRLNumber(1),False).sign(self.ca_key,hashes.SHA256()))
+        path = Path(self.tmp.name)/"valid.crl"
+        path.write_bytes(crl.public_bytes(serialization.Encoding.PEM))
+        active = direct_profile.revocation_check({"ca":str(path.with_name("ca.pem")),"crl":str(path)})
+        der = leaf.public_bytes(serialization.Encoding.DER)
+        self.assertTrue(active(der))
+        path.write_bytes(cert_tool.revoke(self.ca,self.ca_key,crl,leaf).public_bytes(serialization.Encoding.PEM))
+        self.assertFalse(active(der))
+        path.write_bytes(crl.public_bytes(serialization.Encoding.PEM))
+        self.assertFalse(active(der))
+
+    def test_new_version_can_reuse_verified_content_without_network_chunks(self):
+        src = self.source / "weights.bin"
+        src.write_bytes(b"same immutable synthetic weights")
+        _, claims = self.grant(src.name)
+        old = dict(claims,entry_type="file",destination_path="project/v1/weights.bin")
+        def send(g,progress=None):
+            return direct.send_file(address=self.url,tls_context=self.client_tls,grant=direct.issue_grant(self.secret,g),
+                                    source_root=self.source,relative_path=src.name,progress=progress)
+        self.assertEqual(send(old)["state"],"DELIVERED")
+        new = dict(old,id=str(uuid4()),destination_path="project/v2/weights.bin",reuse_id=old["id"])
+        self.assertEqual(send(new,lambda *_:self.fail("duplicate chunk sent"))["state"],"ALREADY_PRESENT")
+        self.assertEqual(direct.file_sha(self.dest / new["destination_path"]),claims["sha256"])
+
+    def test_release_preserves_empty_directory_and_zero_file(self):
+        folder = self.source / "project"
+        folder.mkdir()
+        (folder / "empty").mkdir()
+        (folder / "zero.bin").touch()
+        (folder / "unreleased.bin").write_bytes(b"private")
+        approved = {"project/zero.bin":hashlib.sha256(b"").hexdigest()}
+        entries = direct.inspect_release(self.source, "project", approved, ["project/empty"])
+        self.assertEqual([e["path"] for e in entries], ["project", "project/empty", "project/zero.bin"])
+        for entry in entries:
+            claims = {"id":str(uuid4()), "source_device":"mac","target_device":"eem","root_id":"external-1",
+                      "relative_path":entry["path"],"entry_type":entry["type"],"size":entry["size"],
+                      "sha256":entry["sha256"],"expires":int(time.time())+600,"source_cert_sha256":self.client_sha}
+            direct.send_file(address=self.url,tls_context=self.client_tls,grant=direct.issue_grant(self.secret,claims),
+                             source_root=self.source,relative_path=entry["path"])
+        self.assertTrue((self.dest / "project/empty").is_dir())
+        self.assertEqual((self.dest / "project/zero.bin").read_bytes(),b"")
+        self.assertFalse((self.dest / "project/unreleased.bin").exists())
+        (folder / "zero.bin").write_bytes(b"new")
+        with self.assertRaisesRegex(direct.DirectError,"RELEASE_HASH_MISMATCH"):
+            direct.inspect_release(self.source,"project",approved,[])
+
+    def test_corruption_and_full_disk_do_not_publish(self):
+        path=self.source / "damaged.bin"
+        path.write_bytes(os.urandom(direct.CHUNK+1))
+        token,g=self.grant(path.name)
+        args=dict(address=self.url,tls_context=self.client_tls,grant=token,source_root=self.source,relative_path=path.name)
+        with patch.object(direct.shutil,"disk_usage",return_value=SimpleNamespace(free=1)):
+            with self.assertRaisesRegex(direct.DirectError,"INSUFFICIENT_SPACE"):
+                direct.send_file(**args)
+        direct.send_file(**args,stop_after_chunks=1)
+        partial=self.dest / ".rian-direct-incomplete" / (g["id"]+".part")
+        with partial.open("r+b") as f:
+            b=f.read(1); f.seek(0); f.write(bytes([b[0]^1]))
+        self.assertFalse((self.dest/path.name).exists())
+        self.assertEqual(direct.send_file(**args)["state"],"DELIVERED")
+        self.assertEqual(direct.file_sha(self.dest / path.name),g["sha256"])
 
     def test_existing_different_file_is_preserved(self):
         (self.source / "conflict.bin").write_bytes(b"approved-source")
@@ -278,16 +361,33 @@ class DirectTransferTest(unittest.TestCase):
         self.assertEqual(json.loads(journal.read_text())["next"], 1)
         self.assertEqual(direct.send_file(**args)["state"], "DELIVERED")
 
-    def test_corrupted_partial_is_never_published(self):
+    def test_corruption_after_resume_scan_is_never_published(self):
         args, claims = self.file_args()
-        direct.send_file(**args, stop_after_chunks=1)
         part = self.dest / ".rian-direct-incomplete" / (claims["id"] + ".part")
-        with part.open("r+b") as stream:
-            stream.write(b"damaged")
+        def damage(index, _count, _seconds):
+            if index == 0:
+                with part.open("r+b") as stream:
+                    stream.write(b"damaged")
         with self.assertRaisesRegex(direct.DirectError, "FULL_FILE_HASH_MISMATCH"):
-            direct.send_file(**args)
+            direct.send_file(**args, progress=damage)
         self.assertFalse((self.dest / "fault.bin").exists())
         self.assertEqual(direct.file_sha(self.source / "fault.bin"), claims["sha256"])
+
+    def test_renewal_preserves_exact_scope_and_pin_is_enforced(self):
+        args, claims = self.file_args(37)
+        claims["expires"] = int(time.time()) + 30
+        args["grant"] = direct.issue_grant(self.secret, claims)
+        renewed = []
+        def renew(old):
+            renewed.append(True)
+            return direct.issue_grant(self.secret, dict(old, expires=int(time.time()) + 600))
+        self.assertEqual(direct.send_file(**args, renew=renew)["state"], "DELIVERED")
+        self.assertEqual(len(renewed), 1)
+        with self.assertRaisesRegex(direct.DirectError, "RENEWAL_SCOPE_MISMATCH"):
+            direct.send_file(**args, renew=lambda old: direct.issue_grant(self.secret,
+                dict(old, relative_path="different.bin", expires=int(time.time()) + 600)))
+        with self.assertRaisesRegex(direct.DirectError, "PEER_CERTIFICATE_MISMATCH"):
+            direct.send_file(**args, renew=renew, peer_certificate="0" * 64)
 
     def test_revocation_during_final_hash_prevents_atomic_commit(self):
         args, _ = self.file_args(37)

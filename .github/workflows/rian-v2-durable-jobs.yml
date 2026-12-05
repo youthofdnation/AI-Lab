@@ -46,6 +46,7 @@ jobs:
           python -m py_compile rian_mail_index.py rian-v2-agent.py tenant-artifact-agent.py
           python rian_mail_index.test.py -v
           python rian-v2-agent.test.py -v
+          python storage-inventory.test.py -v
           python tenant-artifact-agent.test.py -v
 
   process-e2e:
