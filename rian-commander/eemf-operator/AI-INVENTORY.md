@@ -50,6 +50,9 @@ approved paths and model sizes. Hash the final canonical profile with
 `ai_inventory.profile_digest`. Hashes in `code_sha256` must match the installed
 reviewed files. The request carries only this profile hash. Relative paths cannot
 escape a registered root; UNC paths, symlinks and junctions are rejected.
+Use the verified physical directory during enrollment (for example macOS
+`/private/var/...` rather than its `/var` symlink); the collector never silently
+resolves a newly submitted link into an approved path.
 
 The collector uses NVML and OS memory/disk APIs. It does not launch `nvidia-smi`
 or import torch. CUDA driver support and literal installed torch build metadata

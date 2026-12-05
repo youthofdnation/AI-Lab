@@ -21,7 +21,9 @@ agent = importlib.util.module_from_spec(spec); spec.loader.exec_module(agent)
 class InventoryTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        # macOS /var is a symlink. Provision this owned fixture's physical path,
+        # just as enrollment must, without relaxing the collector's link guard.
+        self.root = Path(self.tmp.name).resolve()
         self.profile = {"schema": inv.SCHEMA, "code_sha256": inv.code_hashes(), "roots": [{"id": "test", "path": str(self.root)}],
                         "environments": [], "workers": [], "models": []}
     def tearDown(self): self.tmp.cleanup()
