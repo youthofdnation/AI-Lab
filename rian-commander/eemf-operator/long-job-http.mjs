@@ -162,22 +162,27 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
     return json({jsonrpc:'2.0',id,result});
   }
 
-  function approvalPage(preview,msg=''){
+  // Explicit failure response without disclosing credentials or form contents.
+  const approvalRejected=(jobId,reason)=>console.warn('RIAN_APPROVAL_REJECTED '+JSON.stringify({job_id:jobId,reason}));
+  function approvalPage(preview,msg='',status=200,submitted=null){
     const exp=nowS()+600,ticket=formTicket(preview.jobId,exp);
     const when=t=>new Date(t*1000).toLocaleString('ko-KR',{timeZone:'Asia/Seoul'});
-    return page('<h1>RIAN Commander V2 작업 승인</h1>'+
+    const chosen=(key,fallback,max)=>{const n=Number(submitted?.get(key));return Number.isInteger(n)&&n>=1&&n<=max?n:fallback;};
+    const repeat=preview.grantable&&submitted?.get('standing')==='1';
+    return page('<h1>'+ (msg?'승인되지 않았습니다':'RIAN Commander V2 작업 승인')+'</h1>'+
+      (msg?'<p role="alert" style="border:2px solid #ffbd83;padding:12px;color:#ffbd83"><strong>'+escapeHtml(msg)+'</strong><br>작업은 실행되지 않았습니다.</p>':'')+
       '<p>대상 PC: <strong>'+escapeHtml(preview.device)+'</strong><br>작업: <strong>'+escapeHtml(preview.label)+'</strong></p>'+
       '<ul>'+preview.lines.map(l=>'<li>'+escapeHtml(l)+'</li>').join('')+'</ul>'+
       '<p>정확한 매개변수: <code>'+escapeHtml(JSON.stringify(preview.params))+'</code><br>최대 실행 시간: '+Math.round(preview.maxRuntimeSeconds/60)+'분 · 승인 요청 만료: '+escapeHtml(when(preview.approvalExpiresAt))+' (한국시간)</p>'+
       '<p>임의 명령, PowerShell, 다른 PC, 메일 발송·삭제는 포함되지 않습니다. 승인 전에는 아무것도 실행되지 않습니다.</p>'+
-      (msg?'<p role="alert"><strong>'+escapeHtml(msg)+'</strong></p>':'')+
+
       '<form method="POST" action="/v2/approve/'+escapeHtml(preview.jobId)+'"><input type="hidden" name="ticket" value="'+escapeHtml(ticket)+'">'+
-      (preview.grantable?'<fieldset><legend>반복 승인 (선택)</legend><label><input type="checkbox" name="standing" value="1" style="width:auto"> 같은 PC·같은 작업·같은 매개변수에 한해 아래 기간·횟수 동안 암호 없이 다시 실행 허용</label>'+
-        '<label for="minutes">기간(분, 1~1440)</label><input id="minutes" name="minutes" type="number" min="1" max="1440" value="1440">'+
-        '<label for="runs">추가 실행 횟수 (1~50)</label><input id="runs" name="runs" type="number" min="1" max="50" value="10"></fieldset>'
+      (preview.grantable?'<fieldset><legend>반복 승인 (선택)</legend><label><input type="checkbox" name="standing" value="1" style="width:auto"'+(repeat?' checked':'')+'> 같은 PC·같은 작업·같은 매개변수에 한해 아래 기간·횟수 동안 암호 없이 다시 실행 허용</label>'+
+        '<label for="minutes">기간(분, 1~1440)</label><input id="minutes" name="minutes" type="number" min="1" max="1440" value="'+chosen('minutes',1440,1440)+'">'+
+        '<label for="runs">추가 실행 횟수 (1~50)</label><input id="runs" name="runs" type="number" min="1" max="50" value="'+chosen('runs',10,50)+'"></fieldset>'
         :'<p>이 작업은 반복 승인 대상이 아니며 이번 1건만 승인됩니다.</p>')+
-      '<label for="password">소유자 승인 암호</label><input id="password" name="password" type="password" minlength="16" autocomplete="current-password" required>'+
-      '<button type="submit">이 범위로 승인</button></form>');
+      '<p>이 Mac 스테이징 서비스에 등록된 소유자 승인 암호가 필요합니다. ChatGPT 로그인 암호나 다른 장치의 승인 암호와 동일하다고 가정하지 마세요.</p><label for="password">소유자 승인 암호</label><input id="password" name="password" type="password" minlength="16" autocomplete="current-password" required>'+
+      '<button type="submit">이 범위로 승인</button></form>',status);
   }
 
   async function approve(request,jobId){
@@ -190,7 +195,7 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
     let form;try{form=new URLSearchParams(new TextDecoder('utf-8',{fatal:true}).decode(await readBody(request,8000)));}catch{return page('<h1>잘못된 승인 양식</h1>',400);}
     let preview;try{preview=queue.approvalPreview(jobId);}catch{return page('<h1>작업을 찾을 수 없습니다.</h1>',404);}
     if(preview.state!=='AWAITING_APPROVAL')return page('<h1>이미 처리되었거나 만료된 승인 요청입니다.</h1><p>현재 상태: '+escapeHtml(preview.state)+'</p>',409);
-    if(!ticketOK(form.get('ticket'),jobId))return approvalPage(preview,'승인 양식이 만료되었습니다. 다시 입력하세요.');
+    if(!ticketOK(form.get('ticket'),jobId)){approvalRejected(jobId,'FORM_TICKET_INVALID_OR_EXPIRED');return approvalPage(preview,'승인 양식이 유효하지 않거나 만료되었습니다. 새 양식이 표시되었습니다.',409,form);}
     const ip=(request.headers.get('x-forwarded-for')||'local').split(',')[0].trim().slice(0,60),key=preview.tenantId+'|'+ip;
     // Per client and per job: a spoofed X-Forwarded-For cannot buy unlimited guesses for one job.
     const jobKey='job|'+jobId;
@@ -198,7 +203,11 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
     let g=failures.get(jobKey);if(!g||g.until<nowS())g={count:0,until:nowS()+900};
     if(f.count>=5||g.count>=10)return page('<h1>암호 시도 횟수 초과</h1><p>잠시 뒤 다시 시도하세요.</p>',429);
     const approver=approverMap.get(preview.tenantId+'|'+preview.ownerId);
-    if(!passwordOK(approver,form.get('password')||'')){f.count++;g.count++;failures.set(key,f);failures.set(jobKey,g);return approvalPage(preview,'승인 암호가 일치하지 않습니다.');}
+    if(!passwordOK(approver,form.get('password')||'')){
+      f.count++;g.count++;failures.set(key,f);failures.set(jobKey,g);
+      approvalRejected(jobId,approver?'OWNER_CREDENTIAL_REJECTED':'OWNER_APPROVER_NOT_CONFIGURED');
+      return approvalPage(preview,'승인 암호가 일치하지 않습니다. 계속 실패하면 재입력을 멈추고 설정을 확인하세요.',401,form);
+    }
     failures.delete(key);
     let grant=null;
     if(form.get('standing')==='1'){
@@ -226,8 +235,11 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
   return async function handle(request){
     const url=new URL(request.url),path=url.pathname,method=request.method.toUpperCase();
     try{
-      if(url.search||url.hash)return json({error:'NOT_FOUND'},404);
       const approveMatch=/^\/v2\/approve\/([0-9a-f-]{36})$/.exec(path);
+      if(method==='GET'&&approveMatch&&UUID.test(approveMatch[1])&&!url.hash&&url.searchParams.size===1&&url.searchParams.get('utm_source')==='chatgpt.com'){
+        return new Response(null,{status:303,headers:{location:path,'cache-control':'no-store','referrer-policy':'no-referrer'}});
+      }
+      if(url.search||url.hash)return json({error:'NOT_FOUND'},404);
       if(approveMatch&&UUID.test(approveMatch[1])){
         if(method==='GET'){
           let preview;try{preview=queue.approvalPreview(approveMatch[1]);}catch{return page('<h1>작업을 찾을 수 없습니다.</h1>',404);}

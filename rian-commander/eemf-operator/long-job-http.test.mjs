@@ -177,8 +177,21 @@ test('approval page: exact scope, origin check, CSRF ticket, wrong password, the
  assert.match(p.html,/pcA/);assert.match(p.html,/최근 14일, 최대 1000건/);assert.match(p.html,/메일 발송·삭제/);
  assert.equal((await f.submit(s.job_id,{ticket:p.ticket,password:f.pwA},'https://evil.example')).status,403);
  assert.equal((await f.submit(s.job_id,{ticket:p.ticket,password:f.pwA},null)).status,403);
- assert.match((await f.submit(s.job_id,{ticket:'forged.1.2.3',password:f.pwA})).html,/만료/);
- assert.match((await f.submit(s.job_id,{ticket:p.ticket,password:f.pwB})).html,/일치하지 않습니다/,'tenant B password cannot approve tenant A');
+ const badTicket=await f.submit(s.job_id,{ticket:'forged.1.2.3',password:f.pwA});
+ assert.equal(badTicket.status,409);assert.match(badTicket.html,/만료/);
+ const badPassword=await f.submit(s.job_id,{ticket:p.ticket,password:f.pwB,standing:'1',minutes:'60',runs:'3'});
+ assert.equal(badPassword.status,401);assert.match(badPassword.html,/일치하지 않습니다/,'tenant B password cannot approve tenant A');
+ assert.match(badPassword.html,/승인되지 않았습니다/);
+ assert.match(badPassword.html,/name="standing" value="1" style="width:auto" checked/);
+ assert.match(badPassword.html,/name="minutes" type="number" min="1" max="1440" value="60"/);
+ assert.match(badPassword.html,/name="runs" type="number" min="1" max="50" value="3"/);
+ assert.ok(!badPassword.html.includes(f.pwB),'submitted credential is never echoed');
+ const link=ORIGIN+'/v2/approve/'+s.job_id;
+ const tracked=await f.handler(new Request(link+'?utm_source=chatgpt.com'));
+ assert.equal(tracked.status,303);assert.equal(tracked.headers.get('location'),'/v2/approve/'+s.job_id);
+ for(const suffix of ['?utm_source=other','?utm_source=chatgpt.com&next=https://evil.example','?utm_source=chatgpt.com&utm_source=chatgpt.com'])
+   assert.equal((await f.handler(new Request(link+suffix))).status,404);
+ assert.equal((await f.handler(new Request(link+'?utm_source=chatgpt.com',{method:'POST',body:new URLSearchParams({ticket:p.ticket,password:f.pwA}),headers:{origin:ORIGIN}}))).status,404);
  assert.equal((await f.tool('oa','rian_v2_job_status',{job_id:s.job_id})).state,'AWAITING_APPROVAL');
  const ok=await f.submit(s.job_id,{ticket:p.ticket,password:f.pwA,standing:'1',minutes:'1440',runs:'3'});
  assert.equal(ok.status,200);assert.match(ok.html,/승인 완료/);assert.match(ok.html,/반복 승인 3회/);
