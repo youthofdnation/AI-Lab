@@ -101,6 +101,8 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
     {status,headers:{'content-type':'text/html; charset=utf-8','cache-control':'no-store','referrer-policy':'same-origin','x-content-type-options':'nosniff','content-security-policy':"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}});
   const approvalUrl=id=>publicOrigin+'/v2/approve/'+id;
   const withApproval=s=>s.state==='AWAITING_APPROVAL'?{...s,approval_url:approvalUrl(s.job_id)}:s;
+  const serviceHost=new URL(publicOrigin).host;
+  const approverFor=preview=>approverMap.get(preview.tenantId+'|'+preview.ownerId);
 
   async function callTool(actor,name,args,clientRef){
     if(!args||typeof args!=='object'||Array.isArray(args))throw Error('INVALID_ARGUMENTS');
@@ -164,13 +166,22 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
 
   // Explicit failure response without disclosing credentials or form contents.
   const approvalRejected=(jobId,reason)=>console.warn('RIAN_APPROVAL_REJECTED '+JSON.stringify({job_id:jobId,reason}));
+  const alertBox=(msg,detail)=>'<p role="alert" style="border:2px solid #ffbd83;padding:12px;color:#ffbd83"><strong>'+escapeHtml(msg)+'</strong><br>'+escapeHtml(detail)+'</p>';
+  // Without an approver for this job's owner no password can ever match. Say so before anything
+  // is typed (no password field) and keep these requests out of the password attempt counters.
+  function approverMissingPage(preview){
+    approvalRejected(preview.jobId,'OWNER_APPROVER_NOT_CONFIGURED');
+    return page('<h1>이 서비스에서는 아직 승인할 수 없습니다</h1>'+
+      alertBox('이 작업 소유자의 승인자가 이 서비스에 등록되어 있지 않습니다. 어떤 암호를 입력해도 승인되지 않으니 입력하지 마세요.','작업은 실행되지 않았습니다. 서비스 관리자가 승인자 설정(RIAN_STAGE_APPROVERS_JSON)을 확인해야 합니다.')+
+      '<p>대상 PC: <strong>'+escapeHtml(preview.device)+'</strong><br>작업: <strong>'+escapeHtml(preview.label)+'</strong><br>오류 코드: <code>OWNER_APPROVER_NOT_CONFIGURED</code></p>',503);
+  }
   function approvalPage(preview,msg='',status=200,submitted=null){
     const exp=nowS()+600,ticket=formTicket(preview.jobId,exp);
     const when=t=>new Date(t*1000).toLocaleString('ko-KR',{timeZone:'Asia/Seoul'});
     const chosen=(key,fallback,max)=>{const n=Number(submitted?.get(key));return Number.isInteger(n)&&n>=1&&n<=max?n:fallback;};
     const repeat=preview.grantable&&submitted?.get('standing')==='1';
     return page('<h1>'+ (msg?'승인되지 않았습니다':'RIAN Commander V2 작업 승인')+'</h1>'+
-      (msg?'<p role="alert" style="border:2px solid #ffbd83;padding:12px;color:#ffbd83"><strong>'+escapeHtml(msg)+'</strong><br>작업은 실행되지 않았습니다.</p>':'')+
+      (msg?alertBox(msg,'작업은 실행되지 않았습니다.'):'')+
       '<p>대상 PC: <strong>'+escapeHtml(preview.device)+'</strong><br>작업: <strong>'+escapeHtml(preview.label)+'</strong></p>'+
       '<ul>'+preview.lines.map(l=>'<li>'+escapeHtml(l)+'</li>').join('')+'</ul>'+
       '<p>정확한 매개변수: <code>'+escapeHtml(JSON.stringify(preview.params))+'</code><br>최대 실행 시간: '+Math.round(preview.maxRuntimeSeconds/60)+'분 · 승인 요청 만료: '+escapeHtml(when(preview.approvalExpiresAt))+' (한국시간)</p>'+
@@ -181,7 +192,7 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
         '<label for="minutes">기간(분, 1~1440)</label><input id="minutes" name="minutes" type="number" min="1" max="1440" value="'+chosen('minutes',1440,1440)+'">'+
         '<label for="runs">추가 실행 횟수 (1~50)</label><input id="runs" name="runs" type="number" min="1" max="50" value="'+chosen('runs',10,50)+'"></fieldset>'
         :'<p>이 작업은 반복 승인 대상이 아니며 이번 1건만 승인됩니다.</p>')+
-      '<p>이 Mac 스테이징 서비스에 등록된 소유자 승인 암호가 필요합니다. ChatGPT 로그인 암호나 다른 장치의 승인 암호와 동일하다고 가정하지 마세요.</p><label for="password">소유자 승인 암호</label><input id="password" name="password" type="password" minlength="16" autocomplete="current-password" required>'+
+      '<p>이 승인 서비스(<code>'+escapeHtml(serviceHost)+'</code>)에 등록된 소유자 승인 암호가 필요합니다. ChatGPT 로그인 암호나 다른 서비스의 승인 암호와 같다고 가정하지 마세요.</p><label for="password">소유자 승인 암호</label><input id="password" name="password" type="password" minlength="16" autocomplete="current-password" required>'+
       '<button type="submit">이 범위로 승인</button></form>',status);
   }
 
@@ -195,6 +206,8 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
     let form;try{form=new URLSearchParams(new TextDecoder('utf-8',{fatal:true}).decode(await readBody(request,8000)));}catch{return page('<h1>잘못된 승인 양식</h1>',400);}
     let preview;try{preview=queue.approvalPreview(jobId);}catch{return page('<h1>작업을 찾을 수 없습니다.</h1>',404);}
     if(preview.state!=='AWAITING_APPROVAL')return page('<h1>이미 처리되었거나 만료된 승인 요청입니다.</h1><p>현재 상태: '+escapeHtml(preview.state)+'</p>',409);
+    const approver=approverFor(preview);
+    if(!approver)return approverMissingPage(preview);
     if(!ticketOK(form.get('ticket'),jobId)){approvalRejected(jobId,'FORM_TICKET_INVALID_OR_EXPIRED');return approvalPage(preview,'승인 양식이 유효하지 않거나 만료되었습니다. 새 양식이 표시되었습니다.',409,form);}
     const ip=(request.headers.get('x-forwarded-for')||'local').split(',')[0].trim().slice(0,60),key=preview.tenantId+'|'+ip;
     // Per client and per job: a spoofed X-Forwarded-For cannot buy unlimited guesses for one job.
@@ -202,22 +215,25 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
     let f=failures.get(key);if(!f||f.until<nowS())f={count:0,until:nowS()+600};
     let g=failures.get(jobKey);if(!g||g.until<nowS())g={count:0,until:nowS()+900};
     if(f.count>=5||g.count>=10)return page('<h1>암호 시도 횟수 초과</h1><p>잠시 뒤 다시 시도하세요.</p>',429);
-    const approver=approverMap.get(preview.tenantId+'|'+preview.ownerId);
     if(!passwordOK(approver,form.get('password')||'')){
       f.count++;g.count++;failures.set(key,f);failures.set(jobKey,g);
-      approvalRejected(jobId,approver?'OWNER_CREDENTIAL_REJECTED':'OWNER_APPROVER_NOT_CONFIGURED');
-      return approvalPage(preview,'승인 암호가 일치하지 않습니다. 계속 실패하면 재입력을 멈추고 설정을 확인하세요.',401,form);
+      approvalRejected(jobId,'OWNER_CREDENTIAL_REJECTED');
+      return approvalPage(preview,'승인 암호가 일치하지 않습니다. 브라우저 자동완성이나 다른 서비스의 암호가 들어갔을 수 있으니 같은 값을 반복해서 보내지 마세요.',401,form);
     }
     failures.delete(key);
+    // A stale form can still carry the repeat option for a job that cannot hold a grant (storage
+    // inventory without a client reference): approve this one run only, never a broader grant.
+    const repeatRequested=form.get('standing')==='1';
     let grant=null;
-    if(form.get('standing')==='1'){
+    if(repeatRequested&&preview.grantable){
       const minutes=Number(form.get('minutes')),maxRuns=Number(form.get('runs'));
       grant={minutes,maxRuns};
     }
     try{
       const r=queue.approve({approver:{tenantId:preview.tenantId,ownerId:preview.ownerId},jobId,grant});
       return page('<h1>승인 완료</h1><p>작업이 대기열에 들어갔습니다. PC 에이전트가 가져가 실행하며, ChatGPT에서 rian_v2_job_status로 진행률과 결과를 확인할 수 있습니다.</p>'+
-        (r.grantId?'<p>반복 승인 '+escapeHtml(String(grant.maxRuns))+'회 / '+escapeHtml(String(grant.minutes))+'분이 같은 범위에 한해 적용됩니다. ChatGPT의 rian_v2_revoke_grant로 즉시 취소할 수 있습니다.</p>':''));
+        (r.grantId?'<p>반복 승인 '+escapeHtml(String(grant.maxRuns))+'회 / '+escapeHtml(String(grant.minutes))+'분이 같은 범위에 한해 적용됩니다. ChatGPT의 rian_v2_revoke_grant로 즉시 취소할 수 있습니다.</p>':'')+
+        (repeatRequested&&!preview.grantable?'<p>이 작업은 반복 승인 대상이 아니어서 이번 1건만 승인했습니다.</p>':''));
     }catch(e){return page('<h1>승인하지 못했습니다</h1><p>'+escapeHtml(publicError(e))+'</p>',409);}
   }
 
@@ -244,6 +260,7 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
         if(method==='GET'){
           let preview;try{preview=queue.approvalPreview(approveMatch[1]);}catch{return page('<h1>작업을 찾을 수 없습니다.</h1>',404);}
           if(preview.state!=='AWAITING_APPROVAL')return page('<h1>이미 처리되었거나 만료된 승인 요청입니다.</h1><p>현재 상태: '+escapeHtml(preview.state)+'</p>',409);
+          if(!approverFor(preview))return approverMissingPage(preview);
           return approvalPage(preview);
         }
         if(method==='POST')return await approve(request,approveMatch[1]);
