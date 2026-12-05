@@ -131,6 +131,13 @@ jobs:
           console.log("::notice::COMPACT_UTF8_IMPORT_PASS");
           JS
           bun import-check.mjs
+      - name: Preserve reviewed compact candidate for an explicit deployment
+        uses: actions/upload-artifact@v4
+        with:
+          name: rian-owner-compact-${{ github.sha }}
+          path: rian-commander/eemf-operator/compact/rian-owner-compact.js
+          if-no-files-found: error
+          retention-days: 7
 
   staging-image:
     runs-on: ubuntu-latest
