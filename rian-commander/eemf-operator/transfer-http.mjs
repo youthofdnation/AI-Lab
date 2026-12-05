@@ -75,10 +75,11 @@ export function createTransferHandler({directory,intents,direct=null,publicOrigi
       if(actor.kind!=='agent')throw Error('ACCESS_DENIED');
       if(direct?.registry&&path==='/v2/direct-requests/registry/observe'&&method==='POST')return json(direct.registry.observe(actor,await body(request,96*1024)));
       if(direct&&path==='/v2/direct-requests/next'&&method==='GET')return json(direct.next(actor));
-      const d=/^\/v2\/direct-requests\/([0-9a-f-]{36})\/(manifest|project-manifest|progress|active|ack|renew|pause)$/.exec(path);
+      const d=/^\/v2\/direct-requests\/([0-9a-f-]{36})\/(manifest|project-manifest|progress|active|ack|renew|receipt|pause)$/.exec(path);
       if(direct&&d){
         if(d[2]==='active'&&method==='GET')return json(direct.active({actor,id:d[1]}));
-        if(method!=='POST'||d[2]==='active')return json({error:'NOT_FOUND'},404);
+        if(d[2]==='receipt'&&method==='GET')return json(direct.receipt({actor,id:d[1]}));
+        if(method!=='POST'||d[2]==='active'||d[2]==='receipt')return json({error:'NOT_FOUND'},404);
         const x=await body(request,d[2]==='project-manifest'?192*1024:4096);
         if(d[2]==='project-manifest'){
           exact(x,['entries']);

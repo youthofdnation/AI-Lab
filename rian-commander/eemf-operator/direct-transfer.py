@@ -8,6 +8,7 @@ authenticated TLS socket bound to an approved tailnet address.
 """
 
 import base64
+from contextlib import nullcontext
 import hashlib
 import hmac
 import http.client
@@ -83,15 +84,17 @@ class ControlClient:
         return result.get("state") == "DELIVERED"
 
 
-def run_source_once(control, source_roots, tls_context, *, tailscale_binary=None, peers=None, bytes_per_second=0, releases=None, peer_active=None, source_verified=None):
+def run_source_once(control, source_roots, tls_context, *, tailscale_binary=None, peers=None, bytes_per_second=0, releases=None, peer_active=None, source_verified=None, cancel_event=None):
     """Process one exact V2 direct task under separately configured local roots."""
     task = control.request("GET", "/v2/direct-requests/next")
     if task.get("kind") == "idle":
         return {"state": "IDLE"}
     try:
-        return _source_task(control,task,source_roots,tls_context,tailscale_binary,peers,bytes_per_second,releases,peer_active,source_verified)
+        return _source_task(control,task,source_roots,tls_context,tailscale_binary,peers,bytes_per_second,releases,peer_active,source_verified,cancel_event)
     except (OSError,http.client.HTTPException,DirectError) as exc:
         code = str(exc) if isinstance(exc,DirectError) else "NETWORK_UNAVAILABLE"
+        if code == "RECONNECT_LIMIT_REACHED":
+            code = "NETWORK_UNAVAILABLE"
         reportable = {"DIRECT_CONNECTIVITY_UNVERIFIED","INSUFFICIENT_SPACE","EXTERNAL_MOUNT_ATTESTATION_FAILED",
                       "DESTINATION_MOUNT_LOST","TRANSFER_IO_ERROR","RELEASE_NOT_APPROVED","RELEASE_HASH_MISMATCH",
                       "SOURCE_HASH_MISMATCH","SOURCE_CHANGED","SOURCE_FILE_INVALID","SOURCE_ROOT_NOT_APPROVED",
@@ -102,7 +105,7 @@ def run_source_once(control, source_roots, tls_context, *, tailscale_binary=None
         raise
 
 
-def _source_task(control,task,source_roots,tls_context,tailscale_binary,peers,bytes_per_second,releases,peer_active,source_verified):
+def _source_task(control,task,source_roots,tls_context,tailscale_binary,peers,bytes_per_second,releases,peer_active,source_verified,cancel_event):
     root_id = task.get("source_root_id")
     if not isinstance(source_roots, dict) or root_id not in source_roots:
         raise DirectError("SOURCE_ROOT_NOT_APPROVED")
@@ -175,7 +178,8 @@ def _source_task(control,task,source_roots,tls_context,tailscale_binary,peers,by
 
     return send_file(address=task["target_endpoint"], tls_context=tls_context, grant=task["grant"],
                      source_root=source_roots[root_id], relative_path=relative, progress=progress,
-                     tailscale_binary=tailscale_binary, peer_certificate=peer, renew=renew, bytes_per_second=bytes_per_second, peer_active=peer_active, source_verified=verify_source)
+                     tailscale_binary=tailscale_binary, peer_certificate=peer, renew=renew, bytes_per_second=bytes_per_second, peer_active=peer_active, cancel_event=cancel_event, source_verified=verify_source,
+                     delivery_receipt=lambda: control.request("GET", "/v2/direct-requests/" + request_id + "/receipt"))
 
 
 def tailnet_preflight(address, *, tailscale_binary=None):
@@ -194,7 +198,10 @@ def tailnet_preflight(address, *, tailscale_binary=None):
     except (OSError, subprocess.TimeoutExpired, ValueError):
         raise DirectError("DIRECT_CONNECTIVITY_UNVERIFIED") from None
     lines = [line for line in result.stdout.splitlines() if "pong from " in line]
-    if result.returncode != 0 or not lines or "via DERP" in lines[-1] or "direct connection not established" in result.stdout:
+    # A successful ping alone can also mean DERP or a peer relay. Require the
+    # observed UDP endpoint, not merely the absence of the word DERP.
+    endpoint = re.search(r" via (\d{1,3}(?:\.\d{1,3}){3}:\d+|\[[0-9a-fA-F:]+\]:\d+)(?: |$)", lines[-1]) if lines else None
+    if result.returncode != 0 or not endpoint or "direct connection not established" in result.stdout:
         raise DirectError("DIRECT_CONNECTIVITY_UNVERIFIED")
     endpoint = re.search(r"\bvia (?:\[([0-9a-fA-F:]+)\]|([0-9.]+)):(\d+)(?:\s|$)",lines[-1])
     if not endpoint or not 0 < int(endpoint.group(3)) < 65536:
@@ -406,6 +413,7 @@ class DirectReceiver(ThreadingHTTPServer):
         self.on_delivered = on_delivered
         self.peer_active = peer_active
         self.local_hashes = {}
+        self.resume_scans = {}
         self.revoked = set()
         self.lock = threading.RLock()
         super().__init__(address, _Handler)
@@ -567,13 +575,32 @@ class _Handler(BaseHTTPRequestHandler):
             valid = 0
             ledger = meta.with_suffix(".hashes")
             if part.is_file() and ledger.is_file():
+                windowed = self.headers.get("X-RIAN-Verify-Windows") == "1"
+                scan_key = grant["id"]
+                scans = self.server.resume_scans
+                if windowed:
+                    def stamp(path):
+                        st = path.stat()
+                        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                    identity = (stamp(part), stamp(ledger), data["next"])
+                    previous = scans.pop(scan_key, None)
+                    if previous and previous[0] == identity:
+                        valid = previous[1]
+                limit = min(data["next"], valid + max(1, LOCAL_VERIFY_WINDOW // CHUNK)) if windowed else data["next"]
                 with part.open("rb") as payload, ledger.open("rb") as hashes:
-                    while valid < data["next"]:
+                    payload.seek(valid * CHUNK)
+                    hashes.seek(valid * 32)
+                    while valid < limit:
                         length = min(CHUNK, grant["size"] - valid * CHUNK)
                         block = payload.read(length)
                         if len(block) != length or hashlib.sha256(block).digest() != hashes.read(32):
                             break
                         valid += 1
+                if valid == limit and valid < data["next"]:
+                    if len(scans) >= 64:
+                        scans.pop(next(iter(scans)))
+                    scans[scan_key] = (identity, valid)
+                    return None
             if valid != data["next"]:
                 expected = min(valid * CHUNK, grant["size"])
                 if part.is_file():
@@ -685,6 +712,8 @@ class _Handler(BaseHTTPRequestHandler):
                     raise DirectError("DESTINATION_EXISTS")
                 if self.command == "GET" and operation == "status" and index == "0":
                     j = self._journal(g, part, meta, verify_prefix=True)
+                    if j is None:
+                        return self._reply(200, {"state": "LOCAL_VERIFYING"})
                     remaining = g["size"] - min(j["next"] * CHUNK, g["size"])
                     if shutil.disk_usage(self.server.root).free < remaining + CHUNK:
                         raise DirectError("INSUFFICIENT_SPACE")
@@ -696,6 +725,8 @@ class _Handler(BaseHTTPRequestHandler):
                     length = int(self.headers.get("Content-Length", "-1"))
                     if n != j["next"] or expected <= 0 or length != expected:
                         raise DirectError("CHUNK_POSITION_INVALID")
+                    if shutil.disk_usage(self.server.root).free < expected + CHUNK:
+                        raise DirectError("INSUFFICIENT_SPACE")
                     block = self.rfile.read(length)
                     if len(block) != length or hashlib.sha256(block).hexdigest() != self.headers.get("X-Chunk-SHA256"):
                         raise DirectError("CHUNK_HASH_MISMATCH")
@@ -719,7 +750,16 @@ class _Handler(BaseHTTPRequestHandler):
                     if g["size"] == 0 and not part.exists():
                         with part.open("xb"):
                             pass
-                    if j["next"] != (g["size"] + CHUNK - 1) // CHUNK or file_sha(part) != g["sha256"]:
+                    if j["next"] != (g["size"] + CHUNK - 1) // CHUNK:
+                        raise DirectError("FULL_FILE_HASH_MISMATCH")
+                    if self.headers.get("X-RIAN-Verify-Windows") == "1":
+                        verification = self._verify_window(g, token, part)
+                        if verification == "LOCAL_VERIFYING":
+                            return self._reply(200, {"state": verification})
+                        verified = verification == "VERIFIED"
+                    else:
+                        verified = file_sha(part) == g["sha256"]
+                    if not verified:
                         raise DirectError("FULL_FILE_HASH_MISMATCH")
                     self._still_authorized(g, token)
                     final.parent.mkdir(parents=True, exist_ok=True)
@@ -738,32 +778,89 @@ class _Handler(BaseHTTPRequestHandler):
                     return self._reply(200, {"state": "DELIVERED", "sha256": g["sha256"]})
             raise DirectError("INVALID_ROUTE")
         except DirectError as exc:
+            # A denied PUT may have an unread body; never parse it as another
+            # request on this connection.
+            self.close_connection = True
             self._reply(409 if str(exc) in {"DESTINATION_EXISTS", "CHUNK_POSITION_INVALID"} else 403, {"error": str(exc)})
         except (OSError, ValueError, json.JSONDecodeError):
+            self.close_connection = True
             self._reply(500, {"error": "TRANSFER_IO_ERROR"})
 
     do_GET = do_PUT = do_POST = _serve
 
 
 def send_file(*, address, tls_context, grant, source_root, relative_path, timeout=60,
-              stop_after_chunks=None, progress=None, tailscale_binary=None, peer_certificate=None, renew=None, bytes_per_second=0, peer_active=None, source_verified=None):
-    """Stream one scoped source through an already authorized mTLS/Tailnet route."""
+              stop_after_chunks=None, progress=None, tailscale_binary=None,
+              rate_limit_bps=None, telemetry=None, cancel_event=None,
+              max_reconnects=3, retry_delay=1.0, delivery_receipt=None,
+              peer_certificate=None, renew=None, bytes_per_second=0, peer_active=None, source_verified=None):
+    """Bounded streaming; reconcile durable receiver position after a lost ACK.
+
+    Reconnection never expands approval or retries an authorization/integrity
+    denial. Lease renewal, when supplied by the existing control plane, must
+    preserve all scope fields. Legacy progress callbacks remain supported. Telemetry is metadata
+    only; ``sent_bytes`` includes retries and ``committed_bytes`` does not.
+    """
+    if (type(max_reconnects) is not int or not 0 <= max_reconnects <= 10 or
+            not 0 <= retry_delay <= 30 or not 0 < timeout <= 60 or
+            (rate_limit_bps is not None and (type(rate_limit_bps) is not int or rate_limit_bps <= 0))):
+        raise DirectError("INVALID_TRANSFER_LIMITS")
+    if tls_context.verify_mode != ssl.CERT_REQUIRED or not tls_context.check_hostname:
+        raise DirectError("VERIFIED_PEER_TLS_REQUIRED")
+    if type(bytes_per_second) is not int or bytes_per_second < 0:
+        raise DirectError("INVALID_RATE_LIMIT")
+    if bytes_per_second:
+        rate_limit_bps = min(rate_limit_bps, bytes_per_second) if rate_limit_bps else bytes_per_second
     url = urlsplit(address)
     if url.scheme != "https" or not url.hostname or url.path or url.query or url.fragment or url.username:
         raise DirectError("HTTPS_PEER_REQUIRED")
     ip = ipaddress.ip_address(url.hostname)
     if ip not in TAILNET and not ip.is_loopback:
         raise DirectError("TAILNET_PEER_REQUIRED")
-    if tls_context.verify_mode != ssl.CERT_REQUIRED or not tls_context.check_hostname:
-        raise DirectError("VERIFIED_SERVER_TLS_REQUIRED")
-    if type(bytes_per_second) is not int or bytes_per_second < 0:
-        raise DirectError("INVALID_RATE_LIMIT")
-    if not ip.is_loopback:
-        if not peer_certificate:
-            raise DirectError("PEER_CERTIFICATE_PIN_REQUIRED")
+    if not ip.is_loopback and not peer_certificate:
+        raise DirectError("PEER_CERTIFICATE_PIN_REQUIRED")
+    path_kind = tailnet_preflight(address, tailscale_binary=tailscale_binary)
     raw = json.loads(_unb64(grant.split(".", 1)[0]))
     if raw["relative_path"] != relative_path:
         raise DirectError("SOURCE_SCOPE_MISMATCH")
+    started_at = time.monotonic()
+    sent_bytes = committed_bytes = resumed_bytes = reconnects = 0
+    last_path_check = started_at
+    last_renew_check = float('-inf')
+
+    def check_scope():
+        nonlocal grant, raw, last_renew_check
+        if cancel_event is not None and cancel_event.is_set():
+            raise DirectError("TRANSFER_CANCELLED")
+        if renew and time.time() + 60 >= raw["expires"] and time.monotonic() - last_renew_check >= 5:
+            refreshed = renew(raw)
+            new = json.loads(_unb64(refreshed.split(".", 1)[0]))
+            if ({k:v for k,v in new.items() if k != "expires"} != {k:v for k,v in raw.items() if k != "expires"} or
+                    type(new.get("expires")) is not int or not time.time() < new["expires"] <= time.time() + 900):
+                raise DirectError("RENEWAL_SCOPE_MISMATCH")
+            grant, raw, last_renew_check = refreshed, new, time.monotonic()
+        if time.time() >= raw["expires"]:
+            raise DirectError("GRANT_EXPIRED")
+
+    def wait_bounded(seconds):
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            check_scope()
+            time.sleep(max(0, min(0.1, until - time.monotonic())))
+        check_scope()
+
+    def report(state):
+        if telemetry is None:
+            return
+        elapsed = time.monotonic() - started_at
+        speed = max(0, committed_bytes - resumed_bytes) / elapsed if elapsed > 0 else 0
+        telemetry({"state": state, "transport": path_kind, "size_bytes": raw["size"],
+                   "committed_bytes": committed_bytes, "sent_bytes": sent_bytes,
+                   "resumed_bytes": resumed_bytes, "reconnects": reconnects,
+                   "elapsed_seconds": elapsed, "bytes_per_second": speed,
+                   "eta_seconds": (raw["size"] - committed_bytes) / speed if speed else None})
+
+    check_scope()
     directory = raw.get("entry_type") == "directory"
     path = scoped_path(source_root, relative_path, source=not directory)
     if directory and not path.is_dir():
@@ -771,75 +868,144 @@ def send_file(*, address, tls_context, grant, source_root, relative_path, timeou
     before = path.stat(follow_symlinks=False)
     if not directory and (not stat.S_ISREG(before.st_mode) or before.st_size != raw["size"] or file_sha(path) != raw["sha256"]):
         raise DirectError("SOURCE_HASH_MISMATCH")
-    conn = http.client.HTTPSConnection(url.hostname, url.port, context=tls_context, timeout=timeout)
+    conn = None
     base = "/direct/v1/" + raw["id"]
 
-    last_route_probe = 0.0
-
     def call(method, route, data=None, digest=None):
-        nonlocal grant, raw, last_route_probe
+        nonlocal conn, last_path_check
+        check_scope()
         if source_verified:
             source_verified()
-        if not ip.is_loopback and (conn.sock is None or time.monotonic() - last_route_probe >= 5):
+        if not ip.is_loopback and (conn is None or conn.sock is None or time.monotonic() - last_path_check >= 5):
             tailnet_preflight(address, tailscale_binary=tailscale_binary)
-            last_route_probe = time.monotonic()
-        if renew and time.time() + 60 >= raw["expires"]:
-            refreshed = renew(raw)
-            new = json.loads(_unb64(refreshed.split(".",1)[0]))
-            if {k:v for k,v in new.items() if k!="expires"} != {k:v for k,v in raw.items() if k!="expires"}:
-                raise DirectError("RENEWAL_SCOPE_MISMATCH")
-            grant, raw = refreshed,new
+            last_path_check = time.monotonic()
+        if conn is None:
+            conn = http.client.HTTPSConnection(url.hostname, url.port, context=tls_context,
+                                               timeout=min(timeout, max(0.1, raw["expires"] - time.time())))
         if conn.sock is None:
             conn.connect()
-            if peer_certificate and hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()!=peer_certificate:
+            if peer_certificate and hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest() != peer_certificate:
                 raise DirectError("PEER_CERTIFICATE_MISMATCH")
         if peer_active and not peer_active(conn.sock.getpeercert(binary_form=True)):
             raise DirectError("PEER_CERTIFICATE_REVOKED")
-        headers = {"X-RIAN-Grant": grant, "Content-Length": str(len(data) if data else 0)}
+        headers = {"X-RIAN-Grant": grant, "X-RIAN-Verify-Windows": "1", "Content-Length": str(len(data) if data else 0)}
         if digest:
             headers["X-Chunk-SHA256"] = digest
         conn.request(method, base + route, body=data, headers=headers)
         reply = conn.getresponse()
-        obj = json.loads(reply.read(4096))
+        body = reply.read(4097)
+        if len(body) > 4096:
+            raise DirectError("INVALID_PEER_RESPONSE")
+        try:
+            obj = json.loads(body)
+        except ValueError:
+            raise DirectError("INVALID_PEER_RESPONSE") from None
+        if not isinstance(obj, dict):
+            raise DirectError("INVALID_PEER_RESPONSE")
         if reply.status != 200:
             raise DirectError(obj.get("error", "PEER_ERROR"))
         return obj
 
+    def position(status):
+        index = status.get("next")
+        if (status.get("state") not in ("READY", "STORED", "ALREADY_PRESENT") or
+                type(index) is not int or not 0 <= index <= (raw["size"] + CHUNK - 1) // CHUNK):
+            raise DirectError("INVALID_PEER_POSITION")
+        return index
+
     try:
-        status = call("GET", "/status/0")
-        while status["state"]=="LOCAL_VERIFYING":
-            status=call("GET","/status/0")
-        if status["state"] == "ALREADY_PRESENT":
-            return status
-        index = status["next"]
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        with os.fdopen(os.open(path, flags), "rb") as src:
-            opened = os.fstat(src.fileno())
-            if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
-                raise DirectError("SOURCE_CHANGED")
-            src.seek(index * CHUNK)
-            while index * CHUNK < raw["size"]:
-                if stop_after_chunks is not None and index >= stop_after_chunks:
-                    return {"state": "INTERRUPTED", "next": index}
-                block = src.read(min(CHUNK, raw["size"] - index * CHUNK))
-                if not block:
+        with nullcontext(None) if directory else os.fdopen(os.open(path, flags), "rb") as src:
+            if src is not None:
+                opened = os.fstat(src.fileno())
+                if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
                     raise DirectError("SOURCE_CHANGED")
-                if bytes_per_second:
-                    time.sleep(len(block)/bytes_per_second)
-                started = time.perf_counter()
-                status = call("PUT", "/chunk/" + str(index), block, hashlib.sha256(block).hexdigest())
-                if progress is not None:
-                    progress(index, len(block), time.perf_counter() - started)
-                index = status["next"]
-        after = path.stat(follow_symlinks=False)
-        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
-            raise DirectError("SOURCE_CHANGED")
-        return call("POST", "/commit/0")
+            while True:
+                try:
+                    # Status can acknowledge a verified duplicate or an empty directory.
+                    committing = True
+                    status = call("GET", "/status/0")
+                    while status.get("state") == "LOCAL_VERIFYING":
+                        status = call("GET", "/status/0")
+                    committing = False
+                    index = position(status)
+                    committed_bytes = min(index * CHUNK, raw["size"])
+                    if reconnects == 0:
+                        resumed_bytes = committed_bytes
+                    if status["state"] == "ALREADY_PRESENT":
+                        report("ALREADY_PRESENT")
+                        return status
+                    if directory:
+                        raise DirectError("INVALID_DIRECTORY_ACK")
+                    report("TRANSFERRING")
+                    src.seek(index * CHUNK)
+                    while index * CHUNK < raw["size"]:
+                        check_scope()
+                        if stop_after_chunks is not None and index >= stop_after_chunks:
+                            report("INTERRUPTED")
+                            return {"state": "INTERRUPTED", "next": index}
+                        block = src.read(min(CHUNK, raw["size"] - index * CHUNK))
+                        if len(block) != min(CHUNK, raw["size"] - index * CHUNK):
+                            raise DirectError("SOURCE_CHANGED")
+                        if rate_limit_bps:
+                            # Count attempted payload too, including retries. One
+                            # chunk is the largest burst; never buffer a whole file.
+                            wait_bounded(max(0, (sent_bytes + len(block)) / rate_limit_bps -
+                                             (time.monotonic() - started_at)))
+                        started = time.perf_counter()
+                        sent_bytes += len(block)
+                        status = call("PUT", "/chunk/" + str(index), block, hashlib.sha256(block).hexdigest())
+                        if position(status) != index + 1:
+                            raise DirectError("INVALID_PEER_POSITION")
+                        committed_bytes = min((index + 1) * CHUNK, raw["size"])
+                        if progress is not None:
+                            progress(index, len(block), time.perf_counter() - started)
+                        index += 1
+                        report("TRANSFERRING")
+                    after = path.stat(follow_symlinks=False)
+                    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+                        raise DirectError("SOURCE_CHANGED")
+                    report("VERIFYING")
+                    committing = True
+                    result = call("POST", "/commit/0")
+                    while result.get("state") == "LOCAL_VERIFYING":
+                        result = call("POST", "/commit/0")
+                    if result.get("state") != "DELIVERED" or result.get("sha256") != raw["sha256"]:
+                        raise DirectError("INVALID_DELIVERY_ACK")
+                    report("DELIVERED")
+                    return result
+                except ssl.SSLCertVerificationError:
+                    raise DirectError("PEER_CERTIFICATE_REJECTED") from None
+                except (OSError, http.client.HTTPException):
+                    if conn is not None:
+                        conn.close()
+                        conn = None
+                    if committing and delivery_receipt is not None:
+                        receipt = delivery_receipt()
+                        if receipt.get("state") == "DELIVERED":
+                            if (receipt.get("request_id") != raw["id"] or
+                                    receipt.get("sha256") != raw["sha256"] or
+                                    receipt.get("size_bytes") != raw["size"] or
+                                    receipt.get("target_device") != raw["target_device"]):
+                                raise DirectError("DELIVERY_RECEIPT_MISMATCH")
+                            committed_bytes = raw["size"]
+                            report("DELIVERED")
+                            return {"state": "DELIVERED", "sha256": raw["sha256"],
+                                    "confirmed_by": "CONTROL_PLANE_RECEIPT"}
+                    check_scope()
+                    if reconnects >= max_reconnects:
+                        raise DirectError("RECONNECT_LIMIT_REACHED") from None
+                    reconnects += 1
+                    report("RECONNECTING")
+                    wait_bounded(min(30, retry_delay * 2 ** (reconnects - 1)))
+                    tailnet_preflight(address, tailscale_binary=tailscale_binary)
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
-def send_batch(*, address, tls_context, source_root, files, progress=None, tailscale_binary=None):
+def send_batch(*, address, tls_context, source_root, files, progress=None, tailscale_binary=None,
+               rate_limit_bps=None, telemetry=None, cancel_event=None):
     """Send individually approved files; each grant binds its preserved path."""
     if not isinstance(files, list) or not files or len(files) > 10000:
         raise DirectError("INVALID_BATCH")
@@ -852,7 +1018,8 @@ def send_batch(*, address, tls_context, source_root, files, progress=None, tails
         path = str(safe_relative(item["relative_path"]))
         result = send_file(address=address, tls_context=tls_context, grant=item["grant"],
                            source_root=source_root, relative_path=path, progress=progress,
-                           tailscale_binary=tailscale_binary)
+                           tailscale_binary=tailscale_binary, rate_limit_bps=rate_limit_bps,
+                           telemetry=telemetry, cancel_event=cancel_event)
         if result["state"] not in ("DELIVERED", "ALREADY_PRESENT"):
             return {"state": "PARTIAL", "files": results, "pending": path}
         digest = json.loads(_unb64(item["grant"].split(".", 1)[0]))["sha256"]

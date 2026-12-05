@@ -104,7 +104,8 @@ def start(config, bearer):
             while not stop.is_set():
                 try:
                     d.run_source_once(ctrl,src["roots"],tls,tailscale_binary=src["tailscale_binary"],
-                                      peers=src["peers"],bytes_per_second=limit,releases=src.get("releases"),peer_active=check_peer,source_verified=source_verified)
+                                      peers=src["peers"],bytes_per_second=limit,releases=src.get("releases"),peer_active=check_peer,cancel_event=stop,
+                                      source_verified=source_verified)
                     delay = 2
                 except (OSError,ValueError,d.DirectError,ConnectionError,d.http.client.HTTPException):
                     logging.warning("DIRECT_SOURCE_TASK_PAUSED")
