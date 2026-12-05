@@ -18,6 +18,10 @@ function fields(obj,names){
 const keyOf=r=>JSON.stringify([r.model_id,r.version]);
 const eligible=r=>['RIAN','LICENSED'].includes(r.ownership)&&label(r.license)&&label(r.rights_ref);
 
+function transferPolicy(r,s,t){
+  return digest([r.rights_ref,r.license,r.ownership,r.central_device,s.device,s.root,s.role,s.volume_id,t.device,t.root,t.role,t.volume_id]);
+}
+
 function releaseRecord(r,locations){
   valid(tag(r.model_id)&&tag(r.version)&&label(r.name)&&label(r.format)&&label(r.precision)&&
     ['MODEL','CHECKPOINT'].includes(r.kind)&&label(r.source)&&label(r.gpu)&&bytes(r.min_vram_bytes)&&
@@ -134,7 +138,7 @@ export class ModelRegistry {
     const directory=layout==='DELIVERED'?[p.project,r.model_id,r.version,r.folder].join('/'):r.folder;
     return this.direct.request({actor,clientRef:ref,sourceDeviceId:s.device,targetDeviceId:t.device,sourceRootId:s.root,
       targetRootId:t.root,sourcePath:directory,project:p.project,version:r.version,modelName:r.model_id,requestKey:args.request_key,
-      registryBinding:{scope:p.scope,key,layout:directory===r.folder?'SOURCE':'DELIVERED',volume:t.volume_id,sourceVolume:s.volume_id}});
+      registryBinding:{scope:p.scope,key,layout:directory===r.folder?'SOURCE':'DELIVERED',volume:t.volume_id,sourceVolume:s.volume_id,policySha:transferPolicy(r,s,t)}});
   }
   #transferState(actor,ref,last){
     if(last.terminal_state)return last.terminal_state;
@@ -145,16 +149,24 @@ export class ModelRegistry {
   }
   bind(id,b){
     this.#store.db.prepare('INSERT INTO model_history(request_id,scope,release_key,created) VALUES(?,?,?,?)').run(id,b.scope,b.key,this.#now());
-    this.#store.db.prepare('INSERT INTO model_requests(request_id,scope,release_key,source_layout,dst_volume,src_volume) VALUES(?,?,?,?,?,?)')
-      .run(id,b.scope,b.key,b.layout,b.volume,b.sourceVolume);
+    this.#store.db.prepare('INSERT INTO model_requests(request_id,scope,release_key,source_layout,dst_volume,src_volume,policy_sha) VALUES(?,?,?,?,?,?,?)')
+      .run(id,b.scope,b.key,b.layout,b.volume,b.sourceVolume,b.policySha);
   }
   binding(id){return this.#store.db.prepare('SELECT m.* FROM model_requests m WHERE m.request_id=coalesce((SELECT project_id FROM direct_members WHERE id=?),?)').get(id,id);}
   policy(row){
     const b=this.binding(row.id);if(!b)return null;
     const p=this.#projects.get(b.scope),r=p?.releases.get(b.release_key),s=p?.locations.get(row.src),t=p?.locations.get(row.dst);
     if(!r||!eligible(r)||s?.root!==row.source_root||t?.root!==row.target_root||s?.volume_id!==b.src_volume||t?.volume_id!==b.dst_volume||
-      !r.allowed_routes.some(([src,dst])=>src===row.src&&dst===row.dst))denied();
+      transferPolicy(r,s,t)!==b.policy_sha||!r.allowed_routes.some(([src,dst])=>src===row.src&&dst===row.dst))denied();
     return {b,p,r,s,t,sourceDir:b.source_layout==='SOURCE'?r.folder:[p.project,r.model_id,r.version,r.folder].join('/')};
+  }
+  approvalScope(row){
+    try{
+      const pol=this.policy(row);
+      if(!pol)return undefined;
+      return {destination:this.destination(pol,pol.sourceDir),source_volume:pol.s.volume_id,target_volume:pol.t.volume_id,
+        source_role:pol.s.role,target_role:pol.t.role,ownership:pol.r.ownership,license:pol.r.license,rights_ref:pol.r.rights_ref,policy_sha:pol.b.policy_sha};
+    }catch(e){if(e.message==='ACCESS_DENIED')return {revoked:true};throw e;}
   }
   destination(pol,path){
     if(path!==pol.sourceDir&&!path.startsWith(pol.sourceDir+'/'))denied();

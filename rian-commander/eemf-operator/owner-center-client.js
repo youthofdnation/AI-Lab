@@ -60,6 +60,10 @@ function render(state){
     '<button data-action="logout">로그아웃</button></section>'+
     (state.transfers?.length?'<section><h2>등록 PC 간 파일 전송</h2><p>원본 경로와 해시 확인 뒤에만 패스키로 승인합니다. 기존 중계 전송의 파일 최대 10개만 일괄 선택할 수 있습니다.</p><button data-action="approve-transfer-batch">선택한 중계 파일 일괄 승인</button>'+
       state.transfers.map(t=>'<article><h3>'+esc(t.source_device)+' → '+esc(t.target_device)+(t.transport==='DIRECT'?' · 직접 mTLS':'')+'</h3><p>원본: <code>'+esc(t.source_path)+'</code>'+
+        (t.model_scope?(t.model_scope.revoked?' · 모델 전송 권한 철회':
+          ' · 수신 경로 <code>'+esc(t.model_scope.destination)+'</code> · 송신 볼륨 '+esc(t.model_scope.source_volume)+
+          ' · 수신 볼륨 '+esc(t.model_scope.target_volume)+' · 사용 권한 '+esc(t.model_scope.ownership)+' / '+esc(t.model_scope.license)+
+          ' · 반출 근거 '+esc(t.model_scope.rights_ref)):'')+
         (t.project?'<details><summary>'+esc(t.project)+'/'+esc(t.version)+'/'+(t.model_name?' · '+esc(t.model_name):'')+' · '+esc(t.completed_entries)+' / '+esc(t.entry_count)+'개 항목</summary>'+
           (t.entries||[]).map(e=>'<p>'+esc(e.type)+' <code>'+esc(e.path)+'</code> · '+esc(e.size)+' B · '+esc(e.sha256)+'</p>').join('')+'</details>':'')+
         (t.transport==='DIRECT'?' · 같은 파일 이어받기 승인 24시간 · 속도 '+esc(t.bytes_per_second||0)+' B/s · 예상 잔여 '+esc(t.eta_seconds??'—')+'초 · 송신 폴더 범위: '+esc(t.source_root_id)+' · 수신 폴더 범위: '+esc(t.target_root_id)+

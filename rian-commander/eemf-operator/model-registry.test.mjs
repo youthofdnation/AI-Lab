@@ -96,6 +96,8 @@ test('SALPION API and Commander transfer two checkpoint versions and an executio
     await assert.rejects(second.cancel(id));
     assert.equal((await peer('drain',source,version)).body_bytes,0);
     assert.equal((await salpion.status(id)).state,'AWAITING_APPROVAL');
+    const scope=direct.preview(owner,id).model_scope;
+    assert.equal(scope.destination,'demo/model/'+version+'/'+version);assert.equal(scope.target_volume,target+'-vol');
     direct.approve(owner,id);  // test owner decision; production uses the existing passkey ceremony
     const receipt=await peer('drain',source,version);
     assert.equal(receipt.chunks,chunks);
@@ -125,6 +127,7 @@ test('SALPION API and Commander transfer two checkpoint versions and an executio
   const reopen=projects=>new DirectTransferControl({store,directory:service.transferDirectory,secret:Buffer.from(seed.secret,'hex'),
     routes:JSON.parse(env.RIAN_STAGE_DIRECT_ROUTES_JSON),registry:projects?new ModelRegistry({store,directory:service.transferDirectory,projects}):null});
   for(const reopened of [reopen(null),reopen([{...project,releases:project.releases.map(r=>({...r,rights_ref:null}))}]),
+                        reopen([{...project,releases:project.releases.map(r=>({...r,rights_ref:'different-authorization'}))}]),
                         reopen([{...project,locations:project.locations.map(n=>n.device==='compute'?{...n,volume_id:'replacement'}:n)}])]){
     assert.equal(reopened.active({actor:agent('compute'),id:sending.request_id}).active,false);
     assert.equal(reopened.next(agent('central')).kind,'idle');

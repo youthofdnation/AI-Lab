@@ -101,7 +101,7 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
     client_ref:p.client_ref,src:p.source_device,dst:p.target_device,path:p.source_path,
     name:p.name,size:p.size_bytes,sha:p.sha256,expires:p.expires_at,state:p.state,
     project:p.project,version:p.version,model_name:p.model_name,entry_count:p.entry_count,max_job_seconds:p.max_job_seconds,transport:p.transport,source_root:p.source_root_id,target_root:p.target_root_id,
-    source_cert:p.source_cert_sha256,target_endpoint:p.target_endpoint}));
+    source_cert:p.source_cert_sha256,target_endpoint:p.target_endpoint,model_scope:p.model_scope}));
   const transferBatchPreview=(s,ids)=>{
     if(!transferIntents)throw Error('TRANSFER_NOT_CONFIGURED');
     if(!Array.isArray(ids)||ids.length<2||ids.length>10||ids.some(id=>typeof id!=='string'||!UUID.test(id))||new Set(ids).size!==ids.length)

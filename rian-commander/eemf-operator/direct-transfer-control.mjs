@@ -81,7 +81,7 @@ export class DirectTransferControl {
     return {request_id:row.id,transport:'DIRECT',state:this.#state(row),source_device:row.src,
       target_device:row.dst,source_root_id:row.source_root,target_root_id:row.target_root,
       source_cert_sha256:row.source_cert_sha256,target_endpoint:row.target_endpoint,
-      ...(includePath?{source_path:this.#path(row)}:{}),
+      ...(includePath?{source_path:this.#path(row),model_scope:this.registry?.approvalScope(row)}:{}),
       ...(group?{...group,entry_count:entries.length,completed_entries:entries.filter(e=>e.state==='DELIVERED').length,
         ...(includePath?{entries:entries.map(e=>({path:this.#path(e),type:e.entry_type,size:e.size,sha256:e.sha256}))}:{})}:{}),name:row.name,size_bytes:row.size,
       sha256:row.sha256,progress_bytes:progress,bytes_per_second:rate,eta_seconds:progress===row.size?0:rate?Math.ceil((row.size-progress)/rate):null,max_job_seconds:86400,expires_at:row.expires,error:row.error,

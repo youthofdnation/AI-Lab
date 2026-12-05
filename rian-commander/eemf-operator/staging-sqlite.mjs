@@ -82,6 +82,8 @@ export class StagingSqlite {
         'CREATE INDEX IF NOT EXISTS idx_direct_transfer_agent ON direct_transfer_intents(tenant,src,state,created)'
       ];
       this.#db.exec(ddl.join(';')+';');
+      const modelColumns=this.#db.prepare('PRAGMA table_info(model_requests)').all().map(c=>c.name);
+      if(!modelColumns.includes('policy_sha'))this.#db.exec('ALTER TABLE model_requests ADD COLUMN policy_sha TEXT');
       const directColumns=this.#db.prepare('PRAGMA table_info(direct_transfer_intents)').all().map(c=>c.name);
       for(const col of ['approved_until','updated_at','bytes_per_second','retry_after']){
         if(!directColumns.includes(col))this.#db.exec('ALTER TABLE direct_transfer_intents ADD COLUMN '+col+' INTEGER NOT NULL DEFAULT 0');
