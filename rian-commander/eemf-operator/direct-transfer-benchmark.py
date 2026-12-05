@@ -54,6 +54,7 @@ def run(size_gb, work_root, result_path, rate_mib_s=128):
     output = {"size_bytes": size, "size_decimal_gb": size_gb, "transport": "LOOPBACK_TEST",
               "physical_device_transfer": False, "tls": "mutual TLS", "rate_limit_mib_s": rate_mib_s,
               "started_at_utc": datetime.now(timezone.utc).isoformat(), "state": "GENERATING"}
+    output["data_plane_sha256_at_start"] = hashlib.sha256(Path(direct.__file__).read_bytes()).hexdigest()
 
     def monitor():
         proc.cpu_percent()
