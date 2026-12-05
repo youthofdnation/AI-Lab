@@ -14,15 +14,15 @@ import {createLongJobHandler,hashApprovalPassword,clientRefFor} from './long-job
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const ORIGIN='https://rian-commander-tenant-staging.example.test';
 const policyUrl=request=>ORIGIN+'/v2/policy/'+request.request_id; // legacy password recovery page, not issued by MCP
-function fixture(t,clock=()=>Date.now()){
+function fixture(t,clock=()=>Date.now(),{allowAiInventory=false}={}){
  const dir=mkdtempSync(join(tmpdir(),'rian-ljhttp-'));
  const tkn=Object.fromEntries(['oa','oa2','ob','aa','ab'].map(x=>[x,randomBytes(40).toString('base64url')]));
  const directory=new TenantDirectory({devices:[{id:'pcA',tenantId:'A'},{id:'pcB',tenantId:'B'}],
   principals:[['oa','A','owner'],['oa2','A','owner'],['ob','B','owner'],['aa','A','agent','pcA'],['ab','B','agent','pcB']]
    .map(([id,tenantId,kind,deviceId])=>({id,tenantId,kind,...(deviceId?{deviceId}:{}),tokenSha256:sha(tkn[id])}))});
  const store=new StagingSqlite({filename:join(dir,'s.db'),encryptionKeyHex:randomBytes(32).toString('hex')});
- const queue=new LongJobQueue({directory,store,clock,kinds:new LongJobKinds({allowDiagnostics:true,allowMailReviewTools:true}),
-  deviceKinds:{pcA:['diag.wait','mail.sync','mail.search','mail.read','mail.status','mail.recent','mail.review_pending']}});
+ const queue=new LongJobQueue({directory,store,clock,kinds:new LongJobKinds({allowAiInventory,allowDiagnostics:true,allowMailReviewTools:true}),
+  deviceKinds:{pcA:[...(allowAiInventory?['ai.inventory']:[]),'diag.wait','mail.sync','mail.search','mail.read','mail.status','mail.recent','mail.review_pending']}});
  const pwA='synthetic-owner-A-password-'+randomBytes(4).toString('hex'),pwB='synthetic-owner-B-password-'+randomBytes(4).toString('hex');
  const approvers=[{tenantId:'A',ownerId:'oa',...hashApprovalPassword(pwA)},{tenantId:'B',ownerId:'ob',...hashApprovalPassword(pwB)}];
  const handler=createLongJobHandler({directory,queue,approvers,publicOrigin:ORIGIN,formSecret:randomBytes(48).toString('hex'),clock});
@@ -51,6 +51,21 @@ function fixture(t,clock=()=>Date.now()){
  };
  return {tkn,rpc,tool,agentCall,approvePage,submit,pwA,pwB,queue,directory,handler};
 }
+
+test('AI inventory MCP exposes only device/profile pin and requires the existing owner approval',async t=>{
+ const f=fixture(t,()=>Date.now(),{allowAiInventory:true});
+ const list=await f.rpc('oa','tools/list');
+ const spec=list.body.result.tools.find(t=>t.name==='rian_v2_ai_inventory');
+ assert.deepEqual(spec.inputSchema.required,['device','profile_sha256']);
+ assert.equal(spec.inputSchema.additionalProperties,false);
+ const result=await f.tool('oa','rian_v2_ai_inventory',{device:'pcA',profile_sha256:'a'.repeat(64)});
+ assert.equal(result.state,'AWAITING_APPROVAL');
+ assert.equal(result.approval_url,ORIGIN+'/v2/permissions');
+ const wrong=await f.tool('oa','rian_v2_ai_inventory',{device:'pcA',profile_sha256:'a'.repeat(64),argv:['powershell']});
+ assert.match(wrong.error,/INVALID_ARGUMENTS/);
+ const other=await f.tool('ob','rian_v2_ai_inventory',{device:'pcA',profile_sha256:'a'.repeat(64)});
+ assert.ok(other.error);
+});
 
 test('MCP: tools list has no approve tool; start returns job_id + approval_url immediately',async t=>{
  const f=fixture(t);

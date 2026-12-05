@@ -26,6 +26,44 @@ function fixture(t){
 }
 const start=(q,actor,device,kind,params,requestKey)=>q.request({actor,deviceId:device,kind,params,requestKey});
 
+test('AI inventory standing approval binds owner, device, OAuth and complete profile hash and can be revoked',t=>{
+ const f=fixture(t),options={kinds:new LongJobKinds({allowAiInventory:true}),deviceKinds:{pcA:['ai.inventory']}};
+ let q=f.open(options);
+ const request={actor:f.actors.oa,deviceId:'pcA',kind:'ai.inventory',params:{profile_sha256:'a'.repeat(64)},clientRef:'a'.repeat(32)};
+ assert.throws(()=>q.request({...request,deviceId:'pcA2'}),/KIND_NOT_ALLOWED_FOR_DEVICE/);
+ assert.throws(()=>q.request({...request,actor:f.actors.ob}));
+ for(const key of ['path','argv','pid','install'])assert.throws(()=>q.request({...request,params:{...request.params,[key]:'x'}}));
+ const first=q.request(request);
+ const approved=q.approve({approver:f.owner.A,jobId:first.job_id,grant:{minutes:1440,maxRuns:50}});
+ const finish=()=>{const j=q.claim({actor:f.actors.aa,deviceId:'pcA'}).job;
+   q.complete({actor:f.actors.aa,jobId:j.jobId,leaseToken:j.leaseToken,outcome:'SUCCEEDED',exitCode:0,output:'{"schema":"rian-ai-inventory-v1"}'});};
+ finish(); f.close(); q=f.open(options);
+ assert.equal(q.request(request).approval_required,false); finish();
+ const changed=q.request({...request,params:{profile_sha256:'b'.repeat(64)}});
+ assert.equal(changed.approval_required,true); q.cancel({actor:f.actors.oa,jobId:changed.job_id});
+ const otherClient=q.request({...request,clientRef:'b'.repeat(32)});
+ assert.equal(otherClient.approval_required,true); q.cancel({actor:f.actors.oa,jobId:otherClient.job_id});
+ q.revokeGrant({actor:f.actors.oa,grantId:approved.grantId});
+ assert.equal(q.request(request).approval_required,true);
+});
+
+test('upgrade revokes legacy unbound inventory grant and cancels only its queued automatic job',t=>{
+ const f=fixture(t),options={kinds:new LongJobKinds({allowStorageInventory:true}),deviceKinds:{pcA:['storage.inventory']}};
+ let q=f.open(options);
+ const request={actor:f.actors.oa,deviceId:'pcA',kind:'storage.inventory',params:{},clientRef:'a'.repeat(32)};
+ const first=q.request(request);
+ const approved=q.approve({approver:f.owner.A,jobId:first.job_id,grant:{minutes:60,maxRuns:10}});
+ const claimed=q.claim({actor:f.actors.aa,deviceId:'pcA'}).job;
+ q.complete({actor:f.actors.aa,jobId:claimed.jobId,leaseToken:claimed.leaseToken,outcome:'SUCCEEDED',exitCode:0,output:'{}'});
+ const queued=q.request(request);
+ f.store().db.exec('ALTER TABLE long_job_grants DROP COLUMN client_ref');
+ f.close(); q=f.open(options);
+ assert.equal(q.get({actor:f.actors.oa,jobId:queued.job_id}).state,'CANCELLED');
+ assert.equal(q.get({actor:f.actors.oa,jobId:first.job_id}).state,'SUCCEEDED');
+ assert.equal(f.store().db.prepare('SELECT state FROM long_job_grants WHERE id=?').get(approved.grantId).state,'REVOKED');
+ assert.equal(q.request(request).approval_required,true);
+});
+
 test('inventory grant requires explicit device, exact empty parameters and original OAuth connection',t=>{
  const f=fixture(t),q=f.open({kinds:new LongJobKinds({allowStorageInventory:true}),deviceKinds:{pcA:['storage.inventory']}});
  const request={actor:f.actors.oa,deviceId:'pcA',kind:'storage.inventory',params:{},clientRef:'a'.repeat(32)};

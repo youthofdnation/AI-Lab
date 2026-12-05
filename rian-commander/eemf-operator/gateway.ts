@@ -574,7 +574,7 @@ export function classifyEemfFailure(response){
  if(!response||typeof response!=="object"||Array.isArray(response))return "INVALID_AGENT_RESULT";
  if(response.ok===true)return "NONE";
  const explicit=response.reason_code||response.error?.code;
- if(typeof explicit==="string"&&/^(AGENT_POLICY_DENIED|EXECUTABLE_NOT_FOUND)$/.test(explicit))return explicit;
+ if(typeof explicit==="string"&&/^(AGENT_POLICY_DENIED|EXECUTABLE_NOT_FOUND|AGENT_EXECUTION_DISABLED|AGENT_SHELL_DISABLED|AGENT_COMMAND_DENIED|POWERSHELL_EXECUTION_POLICY_DENIED)$/.test(explicit))return explicit;
  const v=[response.error,response.message,response.reason,response.result?.error,response.result?.message];
  const d=v.map(x=>typeof x==="string"?x:typeof x?.message==="string"?x.message:typeof x?.code==="string"?x.code:"").join(" ").slice(0,3000).toLowerCase();
  if(/job[ _-]pending\b/.test(d))return "RELAY_JOB_PENDING_UNCONFIRMED";
@@ -582,7 +582,14 @@ export function classifyEemfFailure(response){
  if(/queue[ _-]full\b/.test(d))return "RELAY_QUEUE_CAPACITY";
  if(/device[ _-]offline\b/.test(d))return "DEVICE_OFFLINE";
  if(/(commandnotfound|executable[_ -]not[_ -]found|not recognized|not_in_path|executable missing|file not found: (bun|node|python|git)|cannot find.*(bun|node|python|git))/.test(d))return "EXECUTABLE_NOT_FOUND";
- if(/(disabled|can_exec.*false|not enabled)/.test(d))return "AGENT_EXECUTION_DISABLED";
+ // A shell restriction is not a device-wide execution switch. Never advise
+ // enabling all commands based on a generic "disabled" exception string.
+ if(/(can_exec[^.\n]{0,40}(false|disabled|not enabled))/.test(d))return "AGENT_EXECUTION_DISABLED";
+ if(/(executionpolicy|execution policy|running scripts is disabled|authorizationmanager check failed|pssecurityexception)/.test(d))return "POWERSHELL_EXECUTION_POLICY_DENIED";
+ if(/((shell|powershell|cmd\.exe)[^.\n]{0,80}(disabled|not allowed|not permitted|blocked|denied)|(disabled|blocked)[^.\n]{0,40}(shell|powershell))/.test(d))return "AGENT_SHELL_DISABLED";
+ if(/((command|executable)[^.\n]{0,80}(not allowed|not permitted|blocked|denied))/.test(d))return "AGENT_COMMAND_DENIED";
+ if(/\b(command execution|agent execution|execution) (?:is )?(disabled|not enabled)\b/.test(d))return "AGENT_EXECUTION_DISABLED";
+ if(/(disabled|not enabled)/.test(d))return "AGENT_FEATURE_DISABLED_UNCONFIRMED";
  if(/(not allowed|not permitted|blocked|denied|unauthorized|policy)/.test(d))return "AGENT_POLICY_DENIED";
  if(/(working directory|cwd|path not found|cannot find path|directory does not exist)/.test(d))return "WORKDIR_UNAVAILABLE";
  if(/(timed out|timeout|deadline exceeded)/.test(d))return "EXECUTION_TIMEOUT";
@@ -591,6 +598,8 @@ export function classifyEemfFailure(response){
  return "AGENT_REJECTED_UNCLASSIFIED";
 }
 export function eemfFailureGuidance(code){
+ if(code==="AGENT_SHELL_DISABLED"||code==="AGENT_COMMAND_DENIED"||code==="POWERSHELL_EXECUTION_POLICY_DENIED")return "승인은 접수됐지만 해당 명령 유형이 장치 정책에서 거절됐습니다. 전체 실행 권한을 켜거나 실행 정책을 우회하지 말고 등록된 한정 조회 기능을 확인하세요.";
+ if(code==="AGENT_FEATURE_DISABLED_UNCONFIRMED")return "비활성화 대상이 확인되지 않았습니다. 장치 상태와 명령별 사유를 대조하세요. 전체 can_exec 설정 변경이나 반복 승인은 하지 마세요.";
  if(["RELAY_JOB_PENDING_UNCONFIRMED","RELAY_JOB_EXPIRED_UNCONFIRMED","TRANSPORT_FAILURE"].includes(code))return "실행 여부 미확인: 중복 실행 금지. 작업 ID 확인 필요.";
  if(code==="AGENT_POLICY_DENIED"||code==="AGENT_EXECUTION_DISABLED")return "PC 실행 허용 정책과 별도 승인 범위를 확인하세요.";
  if(code==="EXECUTABLE_NOT_FOUND")return "실행 파일 및 PATH 확인 필요.";
