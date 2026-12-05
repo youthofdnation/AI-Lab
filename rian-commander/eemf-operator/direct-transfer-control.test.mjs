@@ -10,6 +10,7 @@ import {DirectTransferControl,validateDirectRoute} from './direct-transfer-contr
 import {DurableTenantArtifactBroker} from './durable-tenant-artifacts.mjs';
 import {TransferIntents} from './transfer-intents.mjs';
 import {createTransferHandler} from './transfer-http.mjs';
+import {readModelTransfer} from './model-transfer-view.mjs';
 
 const sha=x=>createHash('sha256').update(x).digest('hex');
 const route={sourceDeviceId:'SOURCE',targetDeviceId:'TARGET',sourceRootId:'research',targetRootId:'external-1',
@@ -34,6 +35,31 @@ function fixture(t){
   const control=open();
   return {control,actors,tokens,directory,store,secret,reopen:()=>{store.close();return open();},advance:n=>{now+=n*1000;}};
 }
+
+test('shared model view requires authenticated receipt and never implies install permission',t=>{
+  const f=fixture(t),c=f.control,a=f.actors,ref='c'.repeat(32);
+  const req=c.request({actor:a.owner,sourceDeviceId:'SOURCE',targetDeviceId:'TARGET',
+    sourceRootId:'research',targetRootId:'external-1',sourcePath:'models/nano.bin',
+    requestKey:'model-view-test-001',clientRef:ref});
+  const model={name:'test-model',version:'test-v1',sha256:sha('data'),size_bytes:4};
+  c.manifest({actor:a.source,id:req.request_id,sizeBytes:4,sha256:model.sha256});
+  c.approve(a.owner,req.request_id);
+  const args={control:c,actor:a.owner,requestId:req.request_id,clientRef:ref,model};
+  assert.equal(readModelTransfer(args).destination.state,'TRANSFER_NOT_COMPLETE');
+  assert.throws(()=>readModelTransfer({...args,actor:a.other}),/DIRECT_NOT_FOUND/);
+  assert.throws(()=>readModelTransfer({...args,clientRef:'d'.repeat(32)}),/DIRECT_NOT_FOUND/);
+  c.acknowledge({actor:a.target,id:req.request_id,sha256:model.sha256});
+  assert.equal(c.active({actor:a.target,id:req.request_id}).active,false);
+  assert.equal(c.receipt({actor:a.source,id:req.request_id}).state,'DELIVERED');
+  assert.throws(()=>c.receipt({actor:a.target,id:req.request_id}),/ACCESS_DENIED/);
+  assert.throws(()=>c.receipt({actor:a.other,id:req.request_id}),/DIRECT_NOT_FOUND/);
+  const view=readModelTransfer(args);
+  assert.equal(view.destination.state,'RECEIVED_HASH_VERIFIED');
+  assert.equal(view.destination.current_presence,'NOT_RECHECKED');
+  assert.equal(view.installation.requires_separate_approval,true);
+  assert.equal(view.execution.state,'NOT_AUTHORIZED_BY_TRANSFER');
+  assert.equal(readModelTransfer({...args,model:{...model,sha256:'b'.repeat(64)}}).destination.state,'MANIFEST_MISMATCH');
+});
 
 test('direct grant binds source certificate, path and root; cancel denies active check',t=>{
   const f=fixture(t),c=f.control,a=f.actors;

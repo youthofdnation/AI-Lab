@@ -1,0 +1,4 @@
+.test-deps/
+.synthetic-transfer/
+__pycache__/
+*.pyc
