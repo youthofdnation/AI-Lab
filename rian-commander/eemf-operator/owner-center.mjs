@@ -266,6 +266,14 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
         return html('<main><h1>휴대폰 소유자 확인 실패</h1><p>계정 또는 인증 결과가 일치하지 않습니다. 권한은 변경되지 않았습니다.</p><a href="/v2/permissions">관리센터로 돌아가기</a></main>',401);
       }
     }
+    // ChatGPT may append this tracking parameter to the fixed browser entry URL.
+    // Strip only this exact harmless parameter from a GET landing-page request.
+    // OAuth callbacks retain their existing checks; APIs and arbitrary queries stay denied.
+    if(method==='GET'&&path==='/v2/permissions'&&!url.hash&&
+      url.searchParams.size===1&&url.searchParams.get('utm_source')==='chatgpt.com'){
+      return new Response(null,{status:303,headers:{location:'/v2/permissions',
+        'cache-control':'no-store','referrer-policy':'no-referrer'}});
+    }
     if(url.search||url.hash)return fail('NOT_FOUND',404);
     if(method==='GET'&&path==='/v2/permissions/vendor.js')return new Response(BROWSER,{headers:{'content-type':'text/javascript; charset=utf-8','cache-control':'public, max-age=86400','x-content-type-options':'nosniff'}});
     if(method==='GET'&&path==='/v2/permissions/app.js')return new Response(CLIENT,{headers:{'content-type':'text/javascript; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'}});

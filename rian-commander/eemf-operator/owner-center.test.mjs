@@ -80,6 +80,21 @@ test('the fixed permission address is wired into the actual staging HTTP service
   await new Promise(resolve=>service.server.listen(0,'127.0.0.1',resolve));
   t.after(()=>new Promise(resolve=>service.server.close(resolve)));
   const port=service.server.address().port;
+  const baseUrl='http://127.0.0.1:'+port;
+  const tracked=await fetch(baseUrl+'/v2/permissions?utm_source=chatgpt.com',{redirect:'manual'});
+  assert.equal(tracked.status,303);
+  assert.equal(tracked.headers.get('location'),'/v2/permissions');
+  assert.equal(tracked.headers.get('cache-control'),'no-store');
+  assert.equal(tracked.headers.get('set-cookie'),null,'landing redirect creates no owner session');
+  const followed=await fetch(baseUrl+'/v2/permissions?utm_source=chatgpt.com');
+  assert.equal(followed.status,200);
+  assert.match(await followed.text(),/권한 관리센터/);
+  for(const path of ['/v2/permissions?utm_source=other','/v2/permissions?utm_source=chatgpt.com&next=https://attacker.example',
+    '/v2/permissions?utm_source=chatgpt.com&utm_source=chatgpt.com','/v2/permissions/api/state?utm_source=chatgpt.com',
+    '/v2/permissions/vendor.js?utm_source=chatgpt.com']){
+    assert.equal((await fetch(baseUrl+path,{redirect:'manual'})).status,404,path);
+  }
+  assert.equal((await fetch(baseUrl+'/v2/permissions?utm_source=chatgpt.com',{method:'POST',redirect:'manual'})).status,404);
   const page=await fetch('http://127.0.0.1:'+port+'/v2/permissions');
   assert.equal(page.status,200);assert.match(await page.text(),/권한 관리센터/);
   const script=await fetch('http://127.0.0.1:'+port+'/v2/permissions/vendor.js');
