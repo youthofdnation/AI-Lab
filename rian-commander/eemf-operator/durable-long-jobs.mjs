@@ -84,6 +84,8 @@ export class LongJobQueue {
     }
   }
   #kindAllowed(deviceId,kind){
+    if(kind==='storage.inventory'&&!this.#deviceKinds.get(deviceId)?.has(kind))return false;
+
     if(this.#fleet){if(this.#fleet.isDenied(deviceId))return false;return !!this.#deviceKinds.get(deviceId)?.has(kind);}
     const allowed=this.#deviceKinds.get(deviceId);return !allowed||allowed.has(kind);
   }
@@ -217,7 +219,9 @@ export class LongJobQueue {
     if(!this.#kindAllowed(deviceId,kind))throw Error(this.#fleet&&this.#fleet.ids().includes(deviceId)&&this.#fleet.device(deviceId).status==='QUARANTINED'?'DEVICE_QUARANTINED':'KIND_NOT_ALLOWED_FOR_DEVICE');
     if(requestKey!==undefined&&requestKey!==null&&(typeof requestKey!=='string'||!KEY.test(requestKey)))throw Error('INVALID_REQUEST_KEY');
     if(clientRef!==null&&(typeof clientRef!=='string'||!/^[a-f0-9]{16,64}$/.test(clientRef)))throw Error('INVALID_CLIENT_REF');
-    const {kind:spec,params:safe,specSha}=this.#kinds.canonical(deviceId,kind,params);
+    const {kind:spec,params:safe,specSha:canonicalSha}=this.#kinds.canonical(deviceId,kind,params);
+    const specSha=kind==='storage.inventory'?sha(JSON.stringify([canonicalSha,clientRef])):canonicalSha;
+
     const fl=this.#fleetRequest(deviceId,kind,spec,fleet,safe);
     const now=this.#now(),db=this.#db();
     return this.#store.transaction(()=>{
@@ -284,7 +288,7 @@ export class LongJobQueue {
       const kind=this.#kinds.get(j.kind);
       let grantId=null;
       if(grant!==null){
-        if(!kind.grantable)throw Error('GRANT_NOT_ALLOWED_FOR_KIND');
+        if(!kind.grantable||(j.kind==='storage.inventory'&&!j.client_ref))throw Error('GRANT_NOT_ALLOWED_FOR_KIND');
         const {minutes,maxRuns}=grant;
         if(!Number.isInteger(minutes)||minutes<1||minutes>this.#limits.grantMaxMinutes||!Number.isInteger(maxRuns)||maxRuns<1||maxRuns>this.#limits.grantMaxRuns)throw Error('INVALID_GRANT');
         const dup=db.prepare("SELECT id FROM long_job_grants WHERE tenant=? AND owner=? AND device=? AND kind=? AND spec_sha=? AND state='ACTIVE' AND expires>?").get(j.tenant,j.owner,j.device,j.kind,j.spec_sha,now);

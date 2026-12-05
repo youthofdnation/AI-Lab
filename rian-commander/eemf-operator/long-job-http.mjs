@@ -58,7 +58,7 @@ export function hashApprovalPassword(password,saltHex=randomBytes(16).toString('
 
 function tools(kinds){
   const kindNames=kinds.names();
-  return [
+  return [...(kindNames.includes('storage.inventory')?[{name:'rian_v2_storage_inventory',description:'Read disk, partition, mount and volume metadata using the device inventory grant.',inputSchema:{type:'object',properties:{device:{type:'string'},request_key:{type:'string'}},required:['device'],additionalProperties:false}}]:[]),
     {name:'rian_v2_devices',description:'List this tenant\'s registered PCs and whether each V2 agent is online. Read only.',inputSchema:{type:'object',properties:{},additionalProperties:false}},
     {name:'rian_v2_start_job',description:'Start a long-running remote job and return job_id IMMEDIATELY (no 28 s limit). If no exact-scope standing grant exists, the result contains approval_url for the owner to approve once in a browser. Kinds: mail.sync {days 1-14, maxMessages 1-1000} merges new mail into the local index with automatic backup; mail.search {query, limit 1-20} returns metadata only; mail.read {messageId} returns ONE selected message body and always needs its own approval'+(kindNames.includes('diag.wait')?'; diag.wait {seconds 1-900} is a synthetic progress-only test job':'')+(kindNames.includes('salpion.worker.start')?'; salpion.worker.status/start/stop {} checks or controls only the locally pinned Mac Nano worker, with separate owner approval for every start/stop':'')+'. Never sends, deletes or moves mail. Re-sending the same request returns the same job (duplicate prevention).',
       inputSchema:{type:'object',properties:{device:{type:'string'},kind:{type:'string',enum:kindNames},params:{type:'object'},request_key:{type:'string',pattern:'^[A-Za-z0-9_-]{16,80}$'}},required:['device','kind','params'],additionalProperties:false}},
@@ -110,6 +110,10 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
       exact(args,['device','request_key'],['device']);
       if(typeof args.device!=='string'||args.device==='auto'||!args.device.length||args.device.length>80)throw Error('INVALID_ARGUMENTS');
       return withApproval(queue.request({actor,deviceId:args.device,kind:'fleet.inventory',params:{},requestKey:args.request_key,clientRef}));
+    }
+    if(name==='rian_v2_storage_inventory' && queue.kinds.names().includes('storage.inventory')){
+      exact(args,['device','request_key'],['device']);
+      return withApproval(queue.request({actor,deviceId:args.device,kind:'storage.inventory',params:{},requestKey:args.request_key,clientRef}));
     }
     if(name==='rian_v2_start_job'){
       exact(args,['device','kind','params','request_key',...(queue.fleet?['fleet']:[])],['device','kind','params']);

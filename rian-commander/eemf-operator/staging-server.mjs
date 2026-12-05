@@ -21,7 +21,7 @@ function parseJson(text,label){
 /** Reads only explicit configuration; there is no global admin token fallback. */
 export function stagingConfigFromEnv(env){
   const artifactsEnabled=env.RIAN_STAGE_API_ENABLED==='1',jobsEnabled=env.RIAN_STAGE_JOBS_ENABLED==='1';
-  const cfg={artifactsEnabled,jobsEnabled,allowDiagnostics:env.RIAN_STAGE_ALLOW_DIAGNOSTICS==='1'};
+  const cfg={allowStorageInventory:env.RIAN_STAGE_STORAGE_INVENTORY==="1",artifactsEnabled,jobsEnabled,allowDiagnostics:env.RIAN_STAGE_ALLOW_DIAGNOSTICS==='1'};
   if(artifactsEnabled||jobsEnabled){
     cfg.principals=parseJson(env.RIAN_STAGE_PRINCIPALS_JSON,'TENANT_CONFIGURATION');
     cfg.devices=parseJson(env.RIAN_STAGE_DEVICES_JSON,'TENANT_CONFIGURATION');
@@ -34,6 +34,13 @@ export function stagingConfigFromEnv(env){
     cfg.formSecret=env.RIAN_STAGE_FORM_SECRET||'';
     // RIAN AI Fleet: the roster, roles, denylist and quarantine come only from this variable.
     if(env.RIAN_STAGE_ALLOW_FLEET==='1')cfg.fleetPolicy=parseJson(env.RIAN_STAGE_FLEET_POLICY_JSON,'FLEET_POLICY');
+  }
+  if(cfg.allowStorageInventory && env.RIAN_STAGE_STORAGE_INVENTORY_DEVICE){
+    const roster=cfg.fleetPolicy?.devices??cfg.devices;
+    const member=roster?.find(d=>d.id===env.RIAN_STAGE_STORAGE_INVENTORY_DEVICE);
+    if(!member || !Array.isArray(member.allowedKinds) || (cfg.fleetPolicy && member.status!=='ACTIVE'))
+      throw Error('INVENTORY_DEVICE_NOT_ACTIVE_OR_ALLOWLIST_MISSING');
+    member.allowedKinds=[...new Set([...member.allowedKinds,'storage.inventory'])];
   }
   return cfg;
 }
@@ -51,7 +58,7 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     // Optional per-device allowlist: RIAN_STAGE_DEVICES_JSON [{id,tenantId,allowedKinds:["diag.wait"]}]
     const deviceKinds=new Map((config.devices||[]).filter(d=>d&&d.allowedKinds!==undefined).map(d=>[d.id,d.allowedKinds]));
     const allowFleet=config.fleetPolicy!==undefined;
-    const kinds=new LongJobKinds({allowDiagnostics:config.allowDiagnostics===true,allowFleet});
+    const kinds=new LongJobKinds({allowStorageInventory:config.allowStorageInventory===true,allowDiagnostics:config.allowDiagnostics===true,allowFleet});
     let fleet=null;
     if(allowFleet){
       fleet=new FleetPolicy(config.fleetPolicy,{knownKinds:new Set(kinds.names())});
