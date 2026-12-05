@@ -1,0 +1,183 @@
+"""Loopback mTLS process test for the Commander V2 direct data plane."""
+import hashlib
+import importlib.util
+import ipaddress
+import os
+from pathlib import Path
+import ssl
+import tempfile
+import threading
+import time
+import unittest
+import json
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
+
+spec = importlib.util.spec_from_file_location("direct_transfer", Path(__file__).with_name("direct-transfer.py"))
+direct = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(direct)
+
+
+def cert(name, key, issuer, issuer_key, *, server=False):
+    now = datetime.now(timezone.utc)
+    builder = (x509.CertificateBuilder().subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)]))
+               .issuer_name(issuer).public_key(key.public_key()).serial_number(x509.random_serial_number())
+               .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(days=1))
+               .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH if server else x509.oid.ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False))
+    if server:
+        builder = builder.add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
+    return builder.sign(issuer_key, hashes.SHA256())
+
+
+class DirectTransferTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name)
+        self.source, self.dest = base / "source", base / "dest"
+        self.source.mkdir()
+        self.dest.mkdir()
+        ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test-ca")])
+        now = datetime.now(timezone.utc)
+        ca = (x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name)
+              .public_key(ca_key.public_key()).serial_number(x509.random_serial_number())
+              .not_valid_before(now - timedelta(minutes=1)).not_valid_after(now + timedelta(days=1))
+              .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True).sign(ca_key, hashes.SHA256()))
+        (base / "ca.pem").write_bytes(ca.public_bytes(serialization.Encoding.PEM))
+        certs = {}
+        for name, is_server in (("server", True), ("client", False)):
+            key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            issued = cert(name, key, ca_name, ca_key, server=is_server)
+            (base / (name + ".pem")).write_bytes(issued.public_bytes(serialization.Encoding.PEM))
+            (base / (name + ".key")).write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                                       serialization.NoEncryption()))
+            certs[name] = issued
+        self.client_sha = hashlib.sha256(certs["client"].public_bytes(serialization.Encoding.DER)).hexdigest()
+        server_tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=str(base / "ca.pem"))
+        server_tls.load_cert_chain(base / "server.pem", base / "server.key")
+        server_tls.verify_mode = ssl.CERT_REQUIRED
+        self.client_tls = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=str(base / "ca.pem"))
+        self.client_tls.load_cert_chain(base / "client.pem", base / "client.key")
+        self.secret = os.urandom(32)
+        anchor = Path(self.tmp.name).anchor
+        self.server = direct.DirectReceiver(("127.0.0.1", 0), tls_context=server_tls, secret=self.secret,
+                                            target_device="eem", root_id="external-1", destination_root=self.dest,
+                                            mount_anchor=anchor, allow_loopback=True)
+        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.url = "https://127.0.0.1:" + str(self.server.server_address[1])
+
+    def grant(self, relative, *, expires=None):
+        path = self.source / relative
+        claims = {"id": str(uuid4()), "source_device": "mac", "target_device": "eem", "root_id": "external-1",
+                  "relative_path": relative, "size": path.stat().st_size, "sha256": direct.file_sha(path),
+                  "expires": expires or int(time.time()) + 600, "source_cert_sha256": self.client_sha}
+        return direct.issue_grant(self.secret, claims), claims
+
+    def test_resume_scope_revocation_and_no_overwrite(self):
+        relative = "Project/model.bin"
+        path = self.source / relative
+        path.parent.mkdir()
+        with open(path, "wb") as stream:
+            stream.write(os.urandom(direct.CHUNK * 2 + 37))
+        grant, claims = self.grant(relative)
+        args = dict(address=self.url, tls_context=self.client_tls, grant=grant, source_root=self.source, relative_path=relative)
+        interrupted = direct.send_file(**args, stop_after_chunks=1)
+        self.assertEqual(interrupted, {"state": "INTERRUPTED", "next": 1})
+        part = self.dest / ".rian-direct-incomplete" / (claims["id"] + ".part")
+        with open(part, "ab") as stream:
+            stream.write(b"uncommitted-tail")
+        self.assertEqual(direct.send_file(**args)["state"], "DELIVERED")
+        self.assertEqual(direct.file_sha(path), direct.file_sha(self.dest / relative))
+        self.assertEqual(direct.send_file(**args)["state"], "ALREADY_PRESENT")
+        self.assertEqual(direct.file_sha(path), claims["sha256"])
+        self.server.revoked.add(claims["id"])
+        with self.assertRaises(direct.DirectError):
+            direct.send_file(**args)
+        self.assertEqual(direct.file_sha(self.dest / relative), claims["sha256"])
+
+    def test_existing_different_file_is_preserved(self):
+        (self.source / "conflict.bin").write_bytes(b"approved-source")
+        (self.dest / "conflict.bin").write_bytes(b"preexisting-other")
+        grant, _ = self.grant("conflict.bin")
+        with self.assertRaises(direct.DirectError):
+            direct.send_file(address=self.url, tls_context=self.client_tls, grant=grant,
+                             source_root=self.source, relative_path="conflict.bin")
+        self.assertEqual((self.dest / "conflict.bin").read_bytes(), b"preexisting-other")
+
+    def test_path_and_expired_grant_denied(self):
+        for value in ("../secret", "safe/../../secret", "D:/work", "safe/.ssh/key", "safe/file.pst"):
+            with self.assertRaises(direct.DirectError):
+                direct.safe_relative(value)
+        (self.source / "tiny.bin").write_bytes(b"test")
+        grant, _ = self.grant("tiny.bin", expires=int(time.time()) - 1)
+        with self.assertRaises(direct.DirectError):
+            direct.send_file(address=self.url, tls_context=self.client_tls, grant=grant,
+                             source_root=self.source, relative_path="tiny.bin")
+        self.assertFalse((self.dest / "tiny.bin").exists())
+
+    def test_folder_manifest_and_batch_preserve_tree(self):
+        folder = self.source / "Research" / "sub"
+        folder.mkdir(parents=True)
+        (folder / "a.bin").write_bytes(b"first")
+        (folder / "b.bin").write_bytes(b"second")
+        manifest = direct.inspect_tree(self.source, "Research")
+        self.assertEqual([m["relative_path"] for m in manifest],
+                         ["Research/sub/a.bin", "Research/sub/b.bin"])
+        items = [{"relative_path": m["relative_path"], "grant": self.grant(m["relative_path"])[0]}
+                 for m in manifest]
+        result = direct.send_batch(address=self.url, tls_context=self.client_tls, source_root=self.source, files=items)
+        self.assertEqual(result["state"], "DELIVERED")
+        self.assertEqual((self.dest / "Research" / "sub" / "a.bin").read_bytes(), b"first")
+        self.assertEqual((self.dest / "Research" / "sub" / "b.bin").read_bytes(), b"second")
+
+    def test_revoked_while_paused_blocks_resume(self):
+        path = self.source / "paused.bin"
+        path.write_bytes(os.urandom(direct.CHUNK + 17))
+        grant, claims = self.grant("paused.bin")
+        args = dict(address=self.url, tls_context=self.client_tls, grant=grant,
+                    source_root=self.source, relative_path="paused.bin")
+        self.assertEqual(direct.send_file(**args, stop_after_chunks=1)["state"], "INTERRUPTED")
+        self.server.grant_active = lambda _id: False
+        with self.assertRaises(direct.DirectError):
+            direct.send_file(**args)
+        self.assertFalse((self.dest / "paused.bin").exists())
+        self.server.grant_active = lambda _id: True
+        self.assertEqual(direct.send_file(**args)["state"], "DELIVERED")
+        self.assertEqual(direct.file_sha(self.dest / "paused.bin"), claims["sha256"])
+
+    @unittest.skipUnless(os.environ.get("RIAN_DIRECT_BENCHMARK_MIB"), "opt-in synthetic benchmark")
+    def test_synthetic_benchmark(self):
+        size_mib = int(os.environ["RIAN_DIRECT_BENCHMARK_MIB"])
+        path = self.source / "synthetic.bin"
+        block = os.urandom(direct.CHUNK)
+        with open(path, "wb") as stream:
+            for _ in range(size_mib // 4):
+                stream.write(block)
+            stream.write(block[:(size_mib % 4) * 1024 * 1024])
+        grant, claims = self.grant("synthetic.bin")
+        wall, cpu = time.perf_counter(), time.process_time()
+        rates = []
+        result = direct.send_file(address=self.url, tls_context=self.client_tls, grant=grant,
+                                  source_root=self.source, relative_path="synthetic.bin",
+                                  progress=lambda _i, n, seconds: rates.append(n / seconds / 1024**2))
+        seconds, cpu_seconds = time.perf_counter() - wall, time.process_time() - cpu
+        self.assertEqual(result["state"], "DELIVERED")
+        self.assertEqual(direct.file_sha(self.dest / "synthetic.bin"), claims["sha256"])
+        print(json.dumps({"synthetic_mib": size_mib, "seconds": round(seconds, 3),
+                          "average_mib_s": round(size_mib / seconds, 2),
+                          "fastest_chunk_mib_s": round(max(rates), 2), "cpu_seconds": round(cpu_seconds, 3),
+                          "sha256": claims["sha256"], "source_preserved": path.exists(),
+                          "transport": "loopback-mtls"}), flush=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
