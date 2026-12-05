@@ -43,10 +43,11 @@ jobs:
       - name: Mail index and agent with synthetic data only
         working-directory: rian-commander/eemf-operator
         run: |
-          python -m py_compile rian_mail_index.py rian-v2-agent.py tenant-artifact-agent.py
+          python -m py_compile rian_mail_index.py rian-v2-agent.py tenant-artifact-agent.py install-storage-inventory.py
           python rian_mail_index.test.py -v
           python rian-v2-agent.test.py -v
           python tenant-artifact-agent.test.py -v
+          python install-storage-inventory.test.py -v
 
   process-e2e:
     strategy:
