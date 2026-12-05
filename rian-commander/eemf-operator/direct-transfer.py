@@ -18,10 +18,13 @@ from pathlib import Path, PurePosixPath
 import shutil
 import ssl
 import stat
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
+import urllib.error
+import urllib.request
 from uuid import UUID, uuid4
 
 CHUNK = 4 * 1024 * 1024
@@ -31,6 +34,106 @@ TAILNET = ipaddress.ip_network("100.64.0.0/10")
 
 class DirectError(Exception):
     pass
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise DirectError("CONTROL_REDIRECT_DENIED")
+
+
+class ControlClient:
+    """Existing Railway V2 control API; JSON metadata only, never file bytes."""
+
+    def __init__(self, origin, bearer, *, allow_test_loopback=False):
+        url = urlsplit(origin)
+        local = allow_test_loopback and url.scheme == "http" and url.hostname in ("127.0.0.1", "localhost")
+        if (url.scheme != "https" and not local) or not url.hostname or url.path not in ("", "/") or url.query or url.fragment or url.username:
+            raise DirectError("HTTPS_CONTROL_REQUIRED")
+        if not isinstance(bearer, str) or not 40 <= len(bearer) <= 256 or not all(c.isalnum() or c in "_-" for c in bearer):
+            raise DirectError("DEVICE_BEARER_REQUIRED")
+        self.origin, self.bearer = origin.rstrip("/"), bearer
+        self.opener = urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+
+    def request(self, method, path, data=None):
+        if not path.startswith("/v2/direct-requests/") or "?" in path or "#" in path or "//" in path:
+            raise DirectError("INVALID_CONTROL_PATH")
+        payload = None if data is None else json.dumps(data, separators=(",", ":")).encode("utf-8")
+        req = urllib.request.Request(self.origin + path, data=payload, method=method,
+                                     headers={"Authorization": "Bearer " + self.bearer,
+                                              "Content-Type": "application/json", "Cache-Control": "no-store"})
+        try:
+            with self.opener.open(req, timeout=20) as response:
+                obj = json.loads(response.read(4096))
+                if not isinstance(obj, dict):
+                    raise DirectError("INVALID_CONTROL_RESPONSE")
+                return obj
+        except urllib.error.HTTPError:
+            raise DirectError("CONTROL_DENIED") from None
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            raise DirectError("CONTROL_UNAVAILABLE") from None
+
+    def active(self, transfer_id, grant_sha256):
+        result = self.request("GET", "/v2/direct-requests/" + str(UUID(transfer_id)) + "/active")
+        return result.get("active") is True and result.get("grant_sha256") == grant_sha256
+
+    def delivered(self, transfer_id, digest):
+        result = self.request("POST", "/v2/direct-requests/" + str(UUID(transfer_id)) + "/ack", {"sha256": digest})
+        return result.get("state") == "DELIVERED"
+
+
+def run_source_once(control, source_roots, tls_context, *, tailscale_binary=None):
+    """Process one exact V2 direct task under separately configured local roots."""
+    task = control.request("GET", "/v2/direct-requests/next")
+    if task.get("kind") == "idle":
+        return {"state": "IDLE"}
+    root_id = task.get("source_root_id")
+    if not isinstance(source_roots, dict) or root_id not in source_roots:
+        raise DirectError("SOURCE_ROOT_NOT_APPROVED")
+    relative = task.get("source_path")
+    path = scoped_path(source_roots[root_id], relative, source=True)
+    request_id = str(UUID(task["request_id"]))
+    if task.get("kind") == "direct_inspect":
+        size = path.stat(follow_symlinks=False).st_size
+        if not 1 <= size <= MAX_FILE:
+            raise DirectError("SOURCE_FILE_INVALID")
+        return control.request("POST", "/v2/direct-requests/" + request_id + "/manifest",
+                               {"size_bytes": size, "sha256": file_sha(path)})
+    if task.get("kind") != "direct_send":
+        raise DirectError("UNEXPECTED_DIRECT_TASK")
+    tailnet_preflight(task["target_endpoint"], tailscale_binary=tailscale_binary)
+    last_report = 0.0
+
+    def progress(index, count, _seconds):
+        nonlocal last_report
+        now = time.monotonic()
+        total = min((index + 1) * CHUNK, path.stat().st_size)
+        if total == path.stat().st_size or total % (64 * 1024**2) == 0 or now - last_report >= 5:
+            control.request("POST", "/v2/direct-requests/" + request_id + "/progress", {"bytes": total})
+            last_report = now
+
+    return send_file(address=task["target_endpoint"], tls_context=tls_context, grant=task["grant"],
+                     source_root=source_roots[root_id], relative_path=relative, progress=progress)
+
+
+def tailnet_preflight(address, *, tailscale_binary=None):
+    """Require an observed direct tailnet path; never silently use DERP/Funnel."""
+    url = urlsplit(address)
+    if url.hostname in ("127.0.0.1", "localhost"):
+        return "LOOPBACK_TEST"
+    if not tailscale_binary or not Path(tailscale_binary).is_absolute() or not Path(tailscale_binary).is_file():
+        raise DirectError("TAILSCALE_BINARY_REQUIRED")
+    try:
+        ip = ipaddress.ip_address(url.hostname)
+        if ip not in TAILNET:
+            raise DirectError("TAILNET_PEER_REQUIRED")
+        result = subprocess.run([tailscale_binary, "ping", "--c", "3", str(ip)],
+                                capture_output=True, text=True, timeout=20, check=False)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        raise DirectError("DIRECT_CONNECTIVITY_UNVERIFIED") from None
+    lines = [line for line in result.stdout.splitlines() if "pong from " in line]
+    if result.returncode != 0 or not lines or "via DERP" in lines[-1] or "direct connection not established" in result.stdout:
+        raise DirectError("DIRECT_CONNECTIVITY_UNVERIFIED")
+    return "DIRECT"
 
 
 def _b64(raw):
@@ -147,7 +250,8 @@ def verify_grant(secret, token, target_device, root_id, peer_cert_sha, revoked):
 
 class DirectReceiver(ThreadingHTTPServer):
     def __init__(self, address, *, tls_context, secret, target_device, root_id, destination_root,
-                 mount_anchor, grant_active=None, mount_verified=None, allow_loopback=False):
+                 mount_anchor, grant_active=None, mount_verified=None, on_delivered=None,
+                 allow_loopback=False):
         ip = ipaddress.ip_address(address[0])
         if ip not in TAILNET and not (allow_loopback and ip.is_loopback):
             raise DirectError("TAILNET_BIND_REQUIRED")
@@ -159,6 +263,8 @@ class DirectReceiver(ThreadingHTTPServer):
             raise DirectError("CONTROL_PLANE_CHECK_REQUIRED")
         if not allow_loopback and not callable(mount_verified):
             raise DirectError("EXTERNAL_MOUNT_ATTESTATION_REQUIRED")
+        if not allow_loopback and not callable(on_delivered):
+            raise DirectError("DELIVERY_AUDIT_REQUIRED")
         anchor = Path(mount_anchor).resolve(strict=True)
         root = Path(destination_root).resolve(strict=True)
         if not os.path.ismount(anchor) or not root.is_dir() or not root.is_relative_to(anchor) or root.stat().st_dev != anchor.stat().st_dev:
@@ -169,6 +275,7 @@ class DirectReceiver(ThreadingHTTPServer):
         self.root, self.anchor = root, anchor
         self.grant_active = grant_active
         self.mount_verified = mount_verified
+        self.on_delivered = on_delivered
         self.revoked = set()
         self.lock = threading.RLock()
         super().__init__(address, _Handler)
@@ -204,6 +311,17 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+
+    def _confirm_delivery(self, grant):
+        if self.server.on_delivered is None:
+            return
+        try:
+            if self.server.on_delivered(grant["id"], grant["sha256"]) is not True:
+                raise DirectError("CONTROL_PLANE_UNAVAILABLE")
+        except DirectError:
+            raise
+        except Exception:
+            raise DirectError("CONTROL_PLANE_UNAVAILABLE") from None
 
     def _paths(self, grant):
         final = scoped_path(self.server.root, grant["relative_path"])
@@ -263,7 +381,7 @@ class _Handler(BaseHTTPRequestHandler):
                              hashlib.sha256(peer).hexdigest(), self.server.revoked)
             if self.server.grant_active is not None:
                 try:
-                    if self.server.grant_active(g["id"]) is not True:
+                    if self.server.grant_active(g["id"], hashlib.sha256(token.encode("ascii")).hexdigest()) is not True:
                         raise DirectError("GRANT_REVOKED")
                 except DirectError:
                     raise
@@ -276,6 +394,7 @@ class _Handler(BaseHTTPRequestHandler):
             with self.server.lock:
                 if final.exists():
                     if final.is_file() and final.stat().st_size == g["size"] and file_sha(final) == g["sha256"]:
+                        self._confirm_delivery(g)
                         return self._reply(200, {"state": "ALREADY_PRESENT", "next": (g["size"] + CHUNK - 1) // CHUNK})
                     raise DirectError("DESTINATION_EXISTS")
                 if self.command == "GET" and operation == "status" and index == "0":
@@ -316,6 +435,7 @@ class _Handler(BaseHTTPRequestHandler):
                         raise DirectError("DESTINATION_EXISTS") from None
                     part.unlink()
                     meta.unlink()
+                    self._confirm_delivery(g)
                     return self._reply(200, {"state": "DELIVERED", "sha256": g["sha256"]})
             raise DirectError("INVALID_ROUTE")
         except DirectError as exc:

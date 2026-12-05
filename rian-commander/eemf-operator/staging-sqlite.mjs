@@ -65,7 +65,10 @@ export class StagingSqlite {
         'CREATE INDEX IF NOT EXISTS idx_transfer_intents_agent ON transfer_intents(tenant,state,src,dst,created)',
         'CREATE TABLE IF NOT EXISTS transfer_agent_seen (tenant TEXT NOT NULL, device TEXT NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY(tenant,device))',
         'CREATE TABLE IF NOT EXISTS transfer_role_seen (tenant TEXT NOT NULL, device TEXT NOT NULL, role TEXT NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY(tenant,device,role))',
-        'CREATE TABLE IF NOT EXISTS transfer_batches (tenant TEXT NOT NULL, owner TEXT NOT NULL, request_key TEXT NOT NULL, spec_sha TEXT NOT NULL, request_ids TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(tenant,owner,request_key))'
+        'CREATE TABLE IF NOT EXISTS transfer_batches (tenant TEXT NOT NULL, owner TEXT NOT NULL, request_key TEXT NOT NULL, spec_sha TEXT NOT NULL, request_ids TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(tenant,owner,request_key))',
+        // Direct mode stores only encrypted scope metadata and progress, never file bytes.
+        'CREATE TABLE IF NOT EXISTS direct_transfer_intents (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, owner TEXT NOT NULL, client_ref TEXT NOT NULL, src TEXT NOT NULL, dst TEXT NOT NULL, source_root TEXT NOT NULL, target_root TEXT NOT NULL, source_cert_sha256 TEXT NOT NULL, target_endpoint TEXT NOT NULL, path_cipher BLOB NOT NULL, path_iv BLOB NOT NULL, path_tag BLOB NOT NULL, name TEXT NOT NULL, size INTEGER, sha256 TEXT, state TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, request_key TEXT NOT NULL, progress INTEGER NOT NULL DEFAULT 0, error TEXT, UNIQUE(tenant,owner,request_key))',
+        'CREATE INDEX IF NOT EXISTS idx_direct_transfer_agent ON direct_transfer_intents(tenant,src,state,created)'
       ];
       this.#db.exec(ddl.join(';')+';');
       const policyRequestColumns=this.#db.prepare('PRAGMA table_info(read_policy_requests)').all().map(c=>c.name);
@@ -124,6 +127,7 @@ export class StagingSqlite {
       this.db.prepare('DELETE FROM transfers WHERE expires <= ?').run(now);
       // Retain encrypted request metadata for seven days after its 24-hour approval window.
       this.db.prepare('DELETE FROM transfer_intents WHERE expires < ?').run(now-7*86400);
+      this.db.prepare('DELETE FROM direct_transfer_intents WHERE expires < ?').run(now-7*86400);
       this.db.prepare('DELETE FROM transfer_agent_seen WHERE seen < ?').run(now-7*86400);
       this.db.prepare('DELETE FROM transfer_role_seen WHERE seen < ?').run(now-7*86400);
       this.db.prepare('DELETE FROM transfer_batches WHERE created < ?').run(now-7*86400);

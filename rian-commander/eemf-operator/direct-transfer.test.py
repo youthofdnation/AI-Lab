@@ -10,6 +10,8 @@ import threading
 import time
 import unittest
 import json
+from unittest.mock import patch
+from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -146,13 +148,54 @@ class DirectTransferTest(unittest.TestCase):
         args = dict(address=self.url, tls_context=self.client_tls, grant=grant,
                     source_root=self.source, relative_path="paused.bin")
         self.assertEqual(direct.send_file(**args, stop_after_chunks=1)["state"], "INTERRUPTED")
-        self.server.grant_active = lambda _id: False
+        self.server.grant_active = lambda _id, _grant_sha: False
         with self.assertRaises(direct.DirectError):
             direct.send_file(**args)
         self.assertFalse((self.dest / "paused.bin").exists())
-        self.server.grant_active = lambda _id: True
+        self.server.grant_active = lambda _id, _grant_sha: True
         self.assertEqual(direct.send_file(**args)["state"], "DELIVERED")
         self.assertEqual(direct.file_sha(self.dest / "paused.bin"), claims["sha256"])
+
+    def test_control_task_runner_sends_only_manifest_and_progress(self):
+        relative = "scope/sample.bin"
+        path = self.source / relative
+        path.parent.mkdir()
+        path.write_bytes(os.urandom(1024))
+        grant, claims = self.grant(relative)
+
+        class Control:
+            def __init__(self):
+                self.stage = 0
+                self.posted = []
+
+            def request(self, method, route, data=None):
+                if method == "GET":
+                    self.stage += 1
+                    return {"kind": "direct_inspect" if self.stage == 1 else "direct_send",
+                            "request_id": claims["id"], "source_root_id": "research", "source_path": relative,
+                            "target_endpoint": self_url, "grant": grant}
+                self.posted.append((route, data))
+                return {"state": "AWAITING_APPROVAL"}
+
+        self_url = self.url
+        control = Control()
+        self.assertEqual(direct.run_source_once(control, {"research": self.source}, self.client_tls)["state"],
+                         "AWAITING_APPROVAL")
+        self.assertEqual(control.posted[0][1], {"size_bytes": 1024, "sha256": claims["sha256"]})
+        self.assertEqual(direct.run_source_once(control, {"research": self.source}, self.client_tls)["state"],
+                         "DELIVERED")
+        self.assertTrue(any(route.endswith("/progress") for route, _ in control.posted))
+        self.assertEqual(direct.file_sha(self.dest / relative), claims["sha256"])
+
+    def test_tailnet_preflight_distinguishes_derp_and_direct(self):
+        address = "https://100.112.91.106:38443"
+        with patch.object(direct.subprocess, "run", return_value=SimpleNamespace(
+                returncode=1, stdout="pong from target via DERP(tok)\ndirect connection not established\n")):
+            with self.assertRaises(direct.DirectError):
+                direct.tailnet_preflight(address, tailscale_binary=__file__)
+        with patch.object(direct.subprocess, "run", return_value=SimpleNamespace(
+                returncode=0, stdout="pong from target via 192.0.2.1:41641\n")):
+            self.assertEqual(direct.tailnet_preflight(address, tailscale_binary=__file__), "DIRECT")
 
     @unittest.skipUnless(os.environ.get("RIAN_DIRECT_BENCHMARK_MIB"), "opt-in synthetic benchmark")
     def test_synthetic_benchmark(self):

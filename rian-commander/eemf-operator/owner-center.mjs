@@ -99,14 +99,16 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
     kind:p.kind,params:p.params,state:p.state,renewable:p.renewable}));
   const transferDigest=p=>sha(JSON.stringify({id:p.request_id,tenant:p.tenant,owner:p.owner,
     client_ref:p.client_ref,src:p.source_device,dst:p.target_device,path:p.source_path,
-    name:p.name,size:p.size_bytes,sha:p.sha256,expires:p.expires_at,state:p.state}));
+    name:p.name,size:p.size_bytes,sha:p.sha256,expires:p.expires_at,state:p.state,
+    transport:p.transport,source_root:p.source_root_id,target_root:p.target_root_id,
+    source_cert:p.source_cert_sha256,target_endpoint:p.target_endpoint}));
   const transferBatchPreview=(s,ids)=>{
     if(!transferIntents)throw Error('TRANSFER_NOT_CONFIGURED');
     if(!Array.isArray(ids)||ids.length<2||ids.length>10||ids.some(id=>typeof id!=='string'||!UUID.test(id))||new Set(ids).size!==ids.length)
       throw Error('INVALID_TRANSFER_BATCH');
     const previews=[...ids].sort().map(id=>transferIntents.preview(actor(s),id));
     const first=previews[0];
-    if(previews.some(p=>p.state!=='AWAITING_APPROVAL'||p.tenant!==s.tenant||p.owner!==s.owner||
+    if(previews.some(p=>p.transport==='DIRECT'||p.state!=='AWAITING_APPROVAL'||p.tenant!==s.tenant||p.owner!==s.owner||
        p.source_device!==first.source_device||p.target_device!==first.target_device||p.client_ref!==first.client_ref))
       throw Error('TRANSFER_BATCH_SCOPE_MISMATCH');
     if(new Set(previews.map(p=>p.name.toLowerCase())).size!==previews.length)throw Error('DUPLICATE_DESTINATION_NAME');
@@ -201,7 +203,7 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
         if(!transferIntents)throw Error('TRANSFER_NOT_CONFIGURED');
         const p=transferIntents.preview(actor(s),x.transfer_id);
         if(p.state!=='AWAITING_APPROVAL')throw Error('APPROVAL_NOT_PENDING');
-        kind='approve_transfer';requestId=p.request_id;scopeHash=transferDigest(p);
+        kind=p.transport==='DIRECT'?'approve_direct':'approve_transfer';requestId=p.request_id;scopeHash=transferDigest(p);
       }else if(x.request_id){
         const p=queue.readPolicyPreview(x.request_id);
         if(p.tenant!==s.tenant||p.owner!==s.owner||!(p.state==='PENDING'||p.renewable))throw Error('APPROVAL_NOT_PENDING');
@@ -216,11 +218,11 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       const options=await authenticationOptions(keys);
       const c=auth.createChallenge({kind,challenge:options.challenge,tenant:s.tenant,owner:s.owner,
         sessionSha:s.sha,requestId,scopeHash,scopeJson});
-      return json({challenge_id:c.id,optionsJSON:options});
+      return json({challenge_id:c.id,kind,optionsJSON:options});
     }
     if(path==='/v2/permissions/api/approve/verify'){
       exact(x,['challenge_id','response','kind'],['challenge_id','response','kind']);
-      if(!['approve_policy','approve_job','approve_transfer','approve_transfer_batch'].includes(x.kind))throw Error('INVALID_APPROVAL_TARGET');
+      if(!['approve_policy','approve_job','approve_transfer','approve_direct','approve_transfer_batch'].includes(x.kind))throw Error('INVALID_APPROVAL_TARGET');
       const c=auth.consumeChallenge({id:x.challenge_id,kind:x.kind,tenant:s.tenant,owner:s.owner,sessionSha:s.sha});
       await verifyAssertion(x.response,c.challenge,s.tenant,s.owner);
       if(c.kind==='approve_transfer_batch'){
@@ -239,9 +241,10 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
         }
         return json({state:blocked.length?(admitted.length?'PARTIAL':'BLOCKED'):'TRANSFERRING',admitted,blocked});
       }
-      if(c.kind==='approve_transfer'){
+      if(c.kind==='approve_transfer'||c.kind==='approve_direct'){
         if(!transferIntents)throw Error('TRANSFER_NOT_CONFIGURED');
         const p=transferIntents.preview(actor(s),c.request_id);
+        if((p.transport==='DIRECT')!==(c.kind==='approve_direct'))throw Error('TRANSFER_SCOPE_CHANGED');
         if(p.state!=='AWAITING_APPROVAL'||transferDigest(p)!==c.scope_hash)throw Error('TRANSFER_SCOPE_CHANGED');
         return json(transferIntents.approve(actor(s),c.request_id));
       }

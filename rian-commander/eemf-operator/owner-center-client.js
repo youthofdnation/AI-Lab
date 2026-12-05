@@ -58,13 +58,15 @@ function render(state){
       state.passkeys.map(k=>'<p>패스키 …'+esc(k.id_suffix)+' · '+esc(when(k.created_at))+
         ' <button data-action="revoke-passkey" data-id="'+esc(k.id)+'">패스키 철회</button></p>').join(''):'')+
     '<button data-action="logout">로그아웃</button></section>'+
-    (state.transfers?.length?'<section><h2>등록 PC 간 파일 전송</h2><p>파일별 설정된 크기 한도 내에서 전송합니다. 원본 경로와 해시 확인 뒤에만 패스키로 승인합니다. 같은 경로의 파일 최대 10개를 선택하면 한 번에 인증할 수 있습니다.</p><button data-action="approve-transfer-batch">선택한 파일 일괄 승인</button>'+
-      state.transfers.map(t=>'<article><h3>'+esc(t.source_device)+' → '+esc(t.target_device)+'</h3><p>원본: <code>'+esc(t.source_path)+
-        '</code> · 크기: '+esc(t.size_bytes??'확인 중')+' bytes · SHA-256: <code>'+esc(t.sha256??'확인 중')+
+    (state.transfers?.length?'<section><h2>등록 PC 간 파일 전송</h2><p>원본 경로와 해시 확인 뒤에만 패스키로 승인합니다. 기존 중계 전송의 파일 최대 10개만 일괄 선택할 수 있습니다.</p><button data-action="approve-transfer-batch">선택한 중계 파일 일괄 승인</button>'+
+      state.transfers.map(t=>'<article><h3>'+esc(t.source_device)+' → '+esc(t.target_device)+(t.transport==='DIRECT'?' · 직접 mTLS':'')+'</h3><p>원본: <code>'+esc(t.source_path)+'</code>'+
+        (t.transport==='DIRECT'?' · 송신 폴더 범위: '+esc(t.source_root_id)+' · 수신 폴더 범위: '+esc(t.target_root_id)+
+          ' · 수신 주소: '+esc(t.target_endpoint)+' · 송신 인증서 SHA-256: <code>'+esc(t.source_cert_sha256)+'</code>':'')+
+        ' · 크기: '+esc(t.size_bytes??'확인 중')+' bytes · SHA-256: <code>'+esc(t.sha256??'확인 중')+
         '</code></p><p>상태: '+esc(t.state)+' · 송신 에이전트: '+(t.source_agent_online?'온라인':'오프라인')+
         ' · 수신 에이전트: '+(t.target_agent_online?'온라인':'오프라인')+' · 만료: '+esc(when(t.expires_at))+
         (t.error?' · 오류: '+esc(t.error):'')+'</p>'+
-        (t.state==='AWAITING_APPROVAL'?'<label><input type="checkbox" name="transfer_selected" value="'+esc(t.request_id)+'"> 이 파일을 일괄 승인 목록에 포함</label><button data-action="approve-transfer" data-id="'+esc(t.request_id)+'">이 파일만 패스키로 승인</button>':'')+
+        (t.state==='AWAITING_APPROVAL'?(t.transport==='DIRECT'?'':'<label><input type="checkbox" name="transfer_selected" value="'+esc(t.request_id)+'"> 이 파일을 일괄 승인 목록에 포함</label>')+'<button data-action="approve-transfer" data-id="'+esc(t.request_id)+'">이 파일만 패스키로 승인</button>':'')+
         (['INSPECTING','AWAITING_APPROVAL','TRANSFERRING'].includes(t.state)?'<button data-action="cancel-transfer" data-id="'+esc(t.request_id)+'">전송 취소</button>':'')+
         '</article>').join('')+'</section>':'')+
     '<section><h2>승인 대기 <small>자동 갱신</small></h2>'+
@@ -140,7 +142,7 @@ async function approveTransfer(id){
   notify('표시된 원본 경로·크기·해시의 파일 한 개에 대한 패스키 인증을 시작합니다.');
   const options=await post('approve/options',{transfer_id:id});
   const response=await webauthn.startAuthentication({optionsJSON:options.optionsJSON});
-  const result=await post('approve/verify',{challenge_id:options.challenge_id,response,kind:'approve_transfer'});
+  const result=await post('approve/verify',{challenge_id:options.challenge_id,response,kind:options.kind||'approve_transfer'});
   notify('파일 전송 승인 완료 · '+result.state+' · 요청 '+result.request_id);
   await refresh(true);
 }

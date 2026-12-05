@@ -1,6 +1,7 @@
 /** Exact registered-device transfer tools and agent task API. Owner approval is browser-only. */
 import {TenantDirectory} from './tenant-artifact-core.mjs';
 import {TransferIntents} from './transfer-intents.mjs';
+import {DirectTransferControl} from './direct-transfer-control.mjs';
 import {publicError} from './long-job-http.mjs';
 
 const HEADERS={'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'};
@@ -20,8 +21,13 @@ const TOOLS=[
   {name:'rian_v2_transfer_status',description:'Check exact transfer progress for this owner and OAuth connection. No approval can be given through this tool.',inputSchema:{type:'object',properties:{request_id:{type:'string'}},required:['request_id'],additionalProperties:false}},
   {name:'rian_v2_cancel_transfer',description:'Cancel one pending or active exact-file transfer; a delivered file remains in the approved destination inbox.',inputSchema:{type:'object',properties:{request_id:{type:'string'}},required:['request_id'],additionalProperties:false}}
 ];
-export function createTransferHandler({directory,intents,publicOrigin}){
+const DIRECT_TOOLS=[
+  {name:'rian_v2_direct_routes',description:'List only explicitly enrolled direct routes and their scoped source/destination roots. Read only.',inputSchema:{type:'object',properties:{},additionalProperties:false}},
+  {name:'rian_v2_request_direct_transfer',description:'Prepare one exact scoped file for direct mTLS transfer. Source inspection and separate owner passkey approval are required. File bytes never pass through Railway.',inputSchema:{type:'object',properties:{source_device:{type:'string'},target_device:{type:'string'},source_root_id:{type:'string'},target_root_id:{type:'string'},source_path:{type:'string'},request_key:{type:'string'}},required:['source_device','target_device','source_root_id','target_root_id','source_path','request_key'],additionalProperties:false}}
+];
+export function createTransferHandler({directory,intents,direct=null,publicOrigin}){
   if(!(directory instanceof TenantDirectory)||!(intents instanceof TransferIntents)||!/^https:\/\/[^/?#]+$/.test(publicOrigin)&&!/^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/.test(publicOrigin))throw Error('INVALID_TRANSFER_HANDLER');
+  if(direct!==null&&!(direct instanceof DirectTransferControl))throw Error('INVALID_DIRECT_CONFIG');
   const center=publicOrigin+'/v2/permissions';
   return async request=>{
     try{
@@ -34,18 +40,24 @@ export function createTransferHandler({directory,intents,publicOrigin}){
         if(x.method==='notifications/initialized')return new Response(null,{status:202});
         let result;
         if(x.method==='initialize')result={protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'rian-transfer-stage',version:'1.0.0'}};
-        else if(x.method==='tools/list')result={tools:TOOLS};
+        else if(x.method==='tools/list')result={tools:direct?[...TOOLS,...DIRECT_TOOLS]:TOOLS};
         else if(x.method==='ping')result={};
         else if(x.method==='tools/call'){
           try{
             const name=x.params?.name,args=x.params?.arguments??{},ref=request.headers.get('x-rian-client-ref');
-            exact(args,name==='rian_v2_transfer_routes'?[]:name==='rian_v2_request_transfer_batch'?['source_device','target_device','source_paths','request_key']:name==='rian_v2_request_transfer'?['source_device','target_device','source_path','request_key']:['request_id']);
+            exact(args,name==='rian_v2_transfer_routes'||name==='rian_v2_direct_routes'?[]:
+              name==='rian_v2_request_transfer_batch'?['source_device','target_device','source_paths','request_key']:
+              name==='rian_v2_request_transfer'?['source_device','target_device','source_path','request_key']:
+              name==='rian_v2_request_direct_transfer'?['source_device','target_device','source_root_id','target_root_id','source_path','request_key']:['request_id']);
             let out;
             if(name==='rian_v2_transfer_routes')out=intents.routes(actor,ref);
+            else if(name==='rian_v2_direct_routes'&&direct)out={routes:direct.routes(actor)};
             else if(name==='rian_v2_request_transfer_batch')out=intents.requestBatch({actor,sourceDeviceId:args.source_device,targetDeviceId:args.target_device,sourcePaths:args.source_paths,requestKey:args.request_key,clientRef:ref});
             else if(name==='rian_v2_request_transfer')out=intents.request({actor,sourceDeviceId:args.source_device,targetDeviceId:args.target_device,sourcePath:args.source_path,requestKey:args.request_key,clientRef:ref});
-            else if(name==='rian_v2_transfer_status')out=intents.status({actor,id:args.request_id,clientRef:ref});
-            else if(name==='rian_v2_cancel_transfer')out=intents.cancel(actor,args.request_id,ref);
+            else if(name==='rian_v2_request_direct_transfer'&&direct)out=direct.request({actor,sourceDeviceId:args.source_device,targetDeviceId:args.target_device,
+              sourceRootId:args.source_root_id,targetRootId:args.target_root_id,sourcePath:args.source_path,requestKey:args.request_key,clientRef:ref});
+            else if(name==='rian_v2_transfer_status')out=direct?.owns(args.request_id)?direct.status({actor,id:args.request_id,clientRef:ref}):intents.status({actor,id:args.request_id,clientRef:ref});
+            else if(name==='rian_v2_cancel_transfer')out=direct?.owns(args.request_id)?direct.cancel(actor,args.request_id,ref):intents.cancel(actor,args.request_id,ref);
             else throw Error('UNKNOWN_TOOL');
             result={content:[{type:'text',text:JSON.stringify({...out,management_url:center})}]};
           }catch(e){result={isError:true,content:[{type:'text',text:publicError(e)}]};}
@@ -53,6 +65,23 @@ export function createTransferHandler({directory,intents,publicOrigin}){
         return json({jsonrpc:'2.0',id,result});
       }
       if(actor.kind!=='agent')throw Error('ACCESS_DENIED');
+      if(direct&&path==='/v2/direct-requests/next'&&method==='GET')return json(direct.next(actor));
+      const d=/^\/v2\/direct-requests\/([0-9a-f-]{36})\/(manifest|progress|active|ack)$/.exec(path);
+      if(direct&&d){
+        if(d[2]==='active'&&method==='GET')return json(direct.active({actor,id:d[1]}));
+        if(method!=='POST'||d[2]==='active')return json({error:'NOT_FOUND'},404);
+        const x=await body(request);
+        if(d[2]==='manifest'){
+          exact(x,['size_bytes','sha256']);
+          return json(direct.manifest({actor,id:d[1],sizeBytes:x.size_bytes,sha256:x.sha256}));
+        }
+        if(d[2]==='progress'){
+          exact(x,['bytes']);
+          return json(direct.progress({actor,id:d[1],bytes:x.bytes}));
+        }
+        exact(x,['sha256']);
+        return json(direct.acknowledge({actor,id:d[1],sha256:x.sha256}));
+      }
       const poll=/^\/v2\/transfer-requests\/next(?:\/(source|destination))?$/.exec(path);
       if(poll&&method==='GET')return json(intents.next(actor,poll[1]||null));
       const m=/^\/v2\/transfer-requests\/([0-9a-f-]{36})\/(manifest|fail)$/.exec(path);
