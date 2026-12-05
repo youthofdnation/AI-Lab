@@ -11,6 +11,7 @@ on:
       - 'rian-commander/eemf-operator/staging-entry.mjs'
       - 'rian-commander/eemf-operator/Dockerfile.staging'
       - 'rian-commander/eemf-operator/tenant-artifact-agent*.py'
+      - 'rian-commander/eemf-operator/direct-transfer*.py'
       - 'rian-commander/eemf-operator/long-job-*.mjs'
       - '.github/workflows/rian-tenant-artifacts.yml'
   pull_request:
@@ -23,6 +24,7 @@ on:
       - 'rian-commander/eemf-operator/staging-entry.mjs'
       - 'rian-commander/eemf-operator/Dockerfile.staging'
       - 'rian-commander/eemf-operator/tenant-artifact-agent*.py'
+      - 'rian-commander/eemf-operator/direct-transfer*.py'
       - 'rian-commander/eemf-operator/long-job-*.mjs'
       - '.github/workflows/rian-tenant-artifacts.yml'
   workflow_dispatch:
@@ -105,17 +107,29 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned synthetic mTLS test dependency
+        run: python3 -m pip install cryptography==50.0.2
       - name: Validate standalone Python agent and synthetic transfer recovery
         run: |
           python3 -m py_compile rian-commander/eemf-operator/tenant-artifact-agent.py
           python3 rian-commander/eemf-operator/tenant-artifact-agent.test.py -v
+          python3 rian-commander/eemf-operator/direct-transfer.test.py -v
   agent-tests-windows:
     runs-on: windows-latest
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned synthetic mTLS test dependency
+        run: python -m pip install cryptography==50.0.2
       - name: Validate Windows Python agent without installing anything
         shell: pwsh
         run: |
           python -m py_compile rian-commander/eemf-operator/tenant-artifact-agent.py
           python rian-commander/eemf-operator/tenant-artifact-agent.test.py -v
+          python rian-commander/eemf-operator/direct-transfer.test.py -v
