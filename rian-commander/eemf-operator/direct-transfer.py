@@ -87,6 +87,21 @@ def run_source_once(control, source_roots, tls_context, *, tailscale_binary=None
     task = control.request("GET", "/v2/direct-requests/next")
     if task.get("kind") == "idle":
         return {"state": "IDLE"}
+    try:
+        return _source_task(control,task,source_roots,tls_context,tailscale_binary,peers,bytes_per_second,releases,peer_active)
+    except (OSError,http.client.HTTPException,DirectError) as exc:
+        code = str(exc) if isinstance(exc,DirectError) else "NETWORK_UNAVAILABLE"
+        reportable = {"DIRECT_CONNECTIVITY_UNVERIFIED","INSUFFICIENT_SPACE","EXTERNAL_MOUNT_ATTESTATION_FAILED",
+                      "DESTINATION_MOUNT_LOST","TRANSFER_IO_ERROR","RELEASE_NOT_APPROVED","RELEASE_HASH_MISMATCH",
+                      "SOURCE_HASH_MISMATCH","SOURCE_CHANGED","SOURCE_FILE_INVALID","SOURCE_ROOT_NOT_APPROVED",
+                      "PEER_NOT_ENROLLED","PEER_CERTIFICATE_MISMATCH","PEER_CERTIFICATE_REVOKED","DESTINATION_EXISTS",
+                      "SYMLINK_NOT_ALLOWED","RELEASE_SIZE_LIMIT","SENSITIVE_PATH_DENIED","NETWORK_UNAVAILABLE"}
+        if code in reportable:
+            control.request("POST","/v2/direct-requests/"+str(UUID(task["request_id"]))+"/pause",{"code":code})
+        raise
+
+
+def _source_task(control,task,source_roots,tls_context,tailscale_binary,peers,bytes_per_second,releases,peer_active):
     root_id = task.get("source_root_id")
     if not isinstance(source_roots, dict) or root_id not in source_roots:
         raise DirectError("SOURCE_ROOT_NOT_APPROVED")
@@ -679,10 +694,10 @@ def send_file(*, address, tls_context, grant, source_root, relative_path, timeou
                     raise DirectError("SOURCE_CHANGED")
                 if bytes_per_second:
                     time.sleep(len(block)/bytes_per_second)
-                started = time.monotonic()
+                started = time.perf_counter()
                 status = call("PUT", "/chunk/" + str(index), block, hashlib.sha256(block).hexdigest())
                 if progress is not None:
-                    progress(index, len(block), time.monotonic() - started)
+                    progress(index, len(block), time.perf_counter() - started)
                 index = status["next"]
         after = path.stat(follow_symlinks=False)
         if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):

@@ -95,6 +95,21 @@ test('receiver acknowledgement is exact and expiry is enforced',t=>{
 
 });
 
+test('a paused source task releases the queue and retains its verified scope on retry',t=>{
+  const f=fixture(t),c=f.control,a=f.actors;
+  const input={actor:a.owner,sourceDeviceId:'SOURCE',targetDeviceId:'TARGET',sourceRootId:'research',
+    targetRootId:'external-1',sourcePath:'test.bin',requestKey:'temporary-outage-synthetic',clientRef:'b'.repeat(32)};
+  const id=c.request(input).request_id;
+  assert.throws(()=>c.pause({actor:a.target,id,code:'NETWORK_UNAVAILABLE'}));
+  c.pause({actor:a.source,id,code:'NETWORK_UNAVAILABLE'});
+  assert.equal(c.next(a.source).kind,'idle');
+  f.advance(31);
+  assert.equal(c.next(a.source).request_id,id);
+  c.pause({actor:a.source,id,code:'RELEASE_NOT_APPROVED'});
+  assert.equal(c.next(a.source).kind,'idle');
+  assert.equal(c.status({actor:a.owner,id,clientRef:input.clientRef}).state,'FAILED');
+});
+
 test('direct state and scoped grant survive control-plane restart',t=>{
   const f=fixture(t),a=f.actors;
   const r=f.control.request({actor:a.owner,sourceDeviceId:'SOURCE',targetDeviceId:'TARGET',

@@ -75,7 +75,7 @@ export class StagingSqlite {
       ];
       this.#db.exec(ddl.join(';')+';');
       const directColumns=this.#db.prepare('PRAGMA table_info(direct_transfer_intents)').all().map(c=>c.name);
-      for(const col of ['approved_until','updated_at','bytes_per_second']){
+      for(const col of ['approved_until','updated_at','bytes_per_second','retry_after']){
         if(!directColumns.includes(col))this.#db.exec('ALTER TABLE direct_transfer_intents ADD COLUMN '+col+' INTEGER NOT NULL DEFAULT 0');
       }
       const policyRequestColumns=this.#db.prepare('PRAGMA table_info(read_policy_requests)').all().map(c=>c.name);

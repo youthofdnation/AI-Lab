@@ -24,4 +24,4 @@ For batch transfer, provision the data owner's export decision locally under `so
 
 ## Validation
 
-Run `node --test direct-transfer-control.test.mjs`, `python storage-inventory.test.py` and `python direct-transfer.test.py`. The optional `direct-benchmark.py` runs generated synthetic data on loopback after checking free space for both copies. It supports decimal GB and binary GiB, a forced disconnect after acknowledged chunks and receiver restart. Full machine measurements, hardware enrollment and route approval are separate from these tests.
+Run `node --test direct-transfer-control.test.mjs`, `python storage-inventory.test.py` and `python direct-transfer.test.py`. The optional `direct-benchmark.py` runs generated synthetic data on loopback after checking free space for both copies. It supports decimal GB and binary GiB, a forced network disconnect after acknowledged chunks and a fresh receiver OS process on the same loopback endpoint. Full machine measurements, hardware enrollment and route approval are separate from these tests.

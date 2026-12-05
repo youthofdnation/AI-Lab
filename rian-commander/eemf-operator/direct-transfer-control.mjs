@@ -64,6 +64,8 @@ export class DirectTransferControl {
     const group=this.#project(row.id);
     const entries=group?this.#members(row.id):[];
 
+    const progress=group?entries.reduce((sum,e)=>sum+e.progress,0):row.progress;
+    const rate=group?entries.filter(e=>e.state==='TRANSFERRING'&&e.updated_at>this.#now()-30).reduce((sum,e)=>sum+e.bytes_per_second,0):row.bytes_per_second;
     const seen=this.#store.db.prepare("SELECT device,role,seen FROM transfer_role_seen WHERE tenant=? AND ((device=? AND role='source') OR (device=? AND role='destination'))")
       .all(row.tenant,row.src,row.dst);
     const online=(device,role)=>seen.some(x=>x.device===device&&x.role===role&&x.seen>this.#now()-30);
@@ -73,7 +75,7 @@ export class DirectTransferControl {
       ...(includePath?{source_path:this.#path(row)}:{}),
       ...(group?{...group,entry_count:entries.length,completed_entries:entries.filter(e=>e.state==='DELIVERED').length,
         ...(includePath?{entries:entries.map(e=>({path:this.#path(e),type:e.entry_type,size:e.size,sha256:e.sha256}))}:{})}:{}),name:row.name,size_bytes:row.size,
-      sha256:row.sha256,progress_bytes:row.progress,bytes_per_second:row.bytes_per_second,eta_seconds:row.bytes_per_second?Math.ceil((row.size-row.progress)/row.bytes_per_second):null,max_job_seconds:86400,expires_at:row.expires,error:row.error,
+      sha256:row.sha256,progress_bytes:progress,bytes_per_second:rate,eta_seconds:progress===row.size?0:rate?Math.ceil((row.size-progress)/rate):null,max_job_seconds:86400,expires_at:row.expires,error:row.error,
       source_agent_online:online(row.src,'source'),target_agent_online:online(row.dst,'destination'),
       approval_required:this.#state(row)==='AWAITING_APPROVAL'};
   }
@@ -220,8 +222,8 @@ export class DirectTransferControl {
     this.#directory.assertActor(actor);
     if(actor.kind!=='agent')throw Error('ACCESS_DENIED');
     this.#seen(actor,'source');
-    const row=this.#store.db.prepare("SELECT * FROM direct_transfer_intents WHERE tenant=? AND src=? AND max(expires,approved_until)>? AND state IN ('INSPECTING','TRANSFERRING') AND (state='INSPECTING' OR id NOT IN (SELECT id FROM direct_projects)) ORDER BY created,rowid LIMIT 1")
-      .get(actor.tenantId,actor.deviceId,this.#now());
+    const row=this.#store.db.prepare("SELECT * FROM direct_transfer_intents WHERE tenant=? AND src=? AND max(expires,approved_until)>? AND state IN ('INSPECTING','TRANSFERRING') AND retry_after<=? AND (state='INSPECTING' OR id NOT IN (SELECT id FROM direct_projects)) ORDER BY created,rowid LIMIT 1")
+      .get(actor.tenantId,actor.deviceId,this.#now(),this.#now());
     if(!row)return {kind:'idle'};
     const group=this.#project(row.id);
     if(group)return {kind:'direct_inspect_project',request_id:row.id,source_root_id:row.source_root,source_path:this.#path(row),...group};
@@ -237,9 +239,32 @@ export class DirectTransferControl {
       this.#directory.assertAgent(actor,row.tenant,row.src);
       this.#route(row);
       if(this.#project(id)||row.state!=='TRANSFERRING'||row.approved_until<=this.#now()||row.sha256!==sha256)throw Error('DIRECT_RENEWAL_DENIED');
+      this.#seen(actor,'source');
       this.#store.db.prepare('UPDATE direct_transfer_intents SET expires=? WHERE id=?').run(Math.min(this.#now()+900,row.approved_until),id);
       this.#store.audit(row.tenant,actor.id,id,'DIRECT_LEASE_RENEWED',this.#now());
       return {grant:this.#grant(this.#row(actor,id))};
+    });
+  }
+  pause({actor,id,code}){
+    const transient=['NETWORK_UNAVAILABLE','DIRECT_CONNECTIVITY_UNVERIFIED','CONTROL_UNAVAILABLE','INSUFFICIENT_SPACE',
+      'EXTERNAL_MOUNT_ATTESTATION_FAILED','DESTINATION_MOUNT_LOST','TRANSFER_IO_ERROR'];
+    const permanent=['RELEASE_NOT_APPROVED','RELEASE_HASH_MISMATCH','SOURCE_HASH_MISMATCH','SOURCE_CHANGED','SOURCE_FILE_INVALID',
+      'SOURCE_ROOT_NOT_APPROVED','PEER_NOT_ENROLLED','PEER_CERTIFICATE_MISMATCH','PEER_CERTIFICATE_REVOKED','DESTINATION_EXISTS',
+      'SYMLINK_NOT_ALLOWED','RELEASE_SIZE_LIMIT','SENSITIVE_PATH_DENIED'];
+    if(!transient.includes(code)&&!permanent.includes(code))throw Error('INVALID_DIRECT_ERROR');
+    return this.#store.transaction(()=>{
+      const row=this.#row(actor,id);this.#directory.assertAgent(actor,row.tenant,row.src);
+      if(!['INSPECTING','TRANSFERRING'].includes(this.#state(row)))throw Error('DIRECT_STATE_CHANGED');
+      const failed=permanent.includes(code);
+      this.#store.db.prepare('UPDATE direct_transfer_intents SET state=?,error=?,retry_after=?,bytes_per_second=0 WHERE id=?')
+        .run(failed?'FAILED':row.state,code,this.#now()+30,id);
+      const member=this.#store.db.prepare('SELECT project_id FROM direct_members WHERE id=?').get(id);
+      if(failed&&member){
+        this.#store.db.prepare("UPDATE direct_transfer_intents SET state='FAILED',error=? WHERE id=?").run(code,member.project_id);
+        this.#store.db.prepare("UPDATE direct_transfer_intents SET state='CANCELLED' WHERE state='TRANSFERRING' AND id IN (SELECT id FROM direct_members WHERE project_id=?)").run(member.project_id);
+      }
+      if(row.error!==code)this.#store.audit(row.tenant,actor.id,id,failed?'DIRECT_FAILED':'DIRECT_RETRY_SCHEDULED',this.#now());
+      return {state:failed?'FAILED':'PAUSED'};
     });
   }
   active({actor,id}){
@@ -257,7 +282,8 @@ export class DirectTransferControl {
     if(this.#project(id)||this.#state(row)!=='TRANSFERRING'||row.expires<=this.#now()||!Number.isSafeInteger(bytes)||bytes<row.progress||bytes>row.size)
       throw Error('INVALID_DIRECT_PROGRESS');
     return this.#store.transaction(()=>{
-      const changed=this.#store.db.prepare("UPDATE direct_transfer_intents SET progress=?,updated_at=?,bytes_per_second=? WHERE id=? AND state='TRANSFERRING' AND progress<=?")
+      this.#seen(actor,'source');
+      const changed=this.#store.db.prepare("UPDATE direct_transfer_intents SET progress=?,updated_at=?,bytes_per_second=?,error=NULL WHERE id=? AND state='TRANSFERRING' AND progress<=?")
         .run(bytes,this.#now(),Math.round((bytes-row.progress)/Math.max(1,this.#now()-row.updated_at)),id,bytes);
       if(changed.changes!==1)throw Error('INVALID_DIRECT_PROGRESS');
       return this.#summary(this.#row(actor,id));
@@ -269,7 +295,7 @@ export class DirectTransferControl {
     if(row.state==='DELIVERED'&&sha256===row.sha256)return this.#summary(row);
     if(this.#project(id)||this.#state(row)!=='TRANSFERRING'||row.expires<=this.#now()||sha256!==row.sha256)throw Error('DIRECT_ACK_DENIED');
     return this.#store.transaction(()=>{
-      const changed=this.#store.db.prepare("UPDATE direct_transfer_intents SET state='DELIVERED',progress=size WHERE id=? AND state='TRANSFERRING'").run(id);
+      const changed=this.#store.db.prepare("UPDATE direct_transfer_intents SET state='DELIVERED',progress=size,error=NULL WHERE id=? AND state='TRANSFERRING'").run(id);
       if(changed.changes!==1)throw Error('DIRECT_STATE_CHANGED');
       const member=this.#store.db.prepare('SELECT project_id FROM direct_members WHERE id=?').get(id);
       if(member){

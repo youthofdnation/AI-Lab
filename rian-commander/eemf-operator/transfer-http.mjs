@@ -72,7 +72,7 @@ export function createTransferHandler({directory,intents,direct=null,publicOrigi
       }
       if(actor.kind!=='agent')throw Error('ACCESS_DENIED');
       if(direct&&path==='/v2/direct-requests/next'&&method==='GET')return json(direct.next(actor));
-      const d=/^\/v2\/direct-requests\/([0-9a-f-]{36})\/(manifest|project-manifest|progress|active|ack|renew)$/.exec(path);
+      const d=/^\/v2\/direct-requests\/([0-9a-f-]{36})\/(manifest|project-manifest|progress|active|ack|renew|pause)$/.exec(path);
       if(direct&&d){
         if(d[2]==='active'&&method==='GET')return json(direct.active({actor,id:d[1]}));
         if(method!=='POST'||d[2]==='active')return json({error:'NOT_FOUND'},404);
@@ -84,6 +84,10 @@ export function createTransferHandler({directory,intents,direct=null,publicOrigi
         if(d[2]==='manifest'){
           exact(x,['size_bytes','sha256']);
           return json(direct.manifest({actor,id:d[1],sizeBytes:x.size_bytes,sha256:x.sha256}));
+        }
+        if(d[2]==='pause'){
+          exact(x,['code']);
+          return json(direct.pause({actor,id:d[1],code:x.code}));
         }
         if(d[2]==='progress'){
           exact(x,['bytes']);
