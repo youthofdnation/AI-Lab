@@ -144,7 +144,7 @@ export class LongJobQueue {
     // A kind's own data class is the floor: a caller cannot relabel private work as synthetic.
     const declaredClass=spec.dataClass??'private';
     const dataClass=r.dataClass===undefined?declaredClass:r.dataClass;
-    if((kind==='storage.inventory'||declaredClass==='private') && dataClass!==declaredClass)throw Error('INVALID_FLEET_REQUEST');
+    if((kind==='storage.inventory'||spec.dataClass==='private') && dataClass!==declaredClass)throw Error('INVALID_FLEET_REQUEST');
     this.#fleet.assertDispatchable(deviceId,kind,{needsGpu,dataClass});
     // Work units: the kind knows its size (e.g. hash units); the caller may only state it for kinds that do not.
     const units=typeof spec.workUnits==='function'?spec.workUnits(params):n(r.workUnits,1,1,1_000_000);

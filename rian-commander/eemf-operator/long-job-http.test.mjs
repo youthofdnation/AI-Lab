@@ -24,7 +24,7 @@ function fixture(t, withFleet=false, withStorage=false){
  const kinds=new LongJobKinds({allowDiagnostics:true,allowFleet:withFleet,allowStorageInventory:withStorage});
  const fleet=withFleet?new FleetPolicy({version:1,denylist:{hostnames:['DENIED-PC']},devices:[
   {id:'pcA',hostname:'pcA',status:withStorage?'ACTIVE':'QUARANTINED',
-   allowedKinds:withStorage?['fleet.inventory','storage.inventory','mail.search','salpion.worker.start']:['fleet.inventory'],
+   allowedKinds:withStorage?['diag.wait','fleet.inventory','storage.inventory','mail.search','salpion.worker.start']:['fleet.inventory'],
    maxConcurrent:1,gpuSlots:0,dataClasses:withStorage?['synthetic','storage_metadata']:['synthetic']},
   {id:'pcB',hostname:'pcB',status:'QUARANTINED',allowedKinds:['fleet.inventory'],maxConcurrent:1,gpuSlots:0,dataClasses:['synthetic']}
  ]},{knownKinds:new Set(kinds.names())}):null;
@@ -123,6 +123,9 @@ test('storage inventory has a device and client bound grant independent of workl
  assert.ok((await start('mail.search',{query:'test'},'storage_metadata')).error);
  assert.ok((await start('fleet.inventory',{},'storage_metadata')).error);
  assert.ok((await start('salpion.worker.start',{},'storage_metadata')).error);
+ const diagnostic=await start('diag.wait',{seconds:1},'synthetic');
+ assert.equal(diagnostic.state,'AWAITING_APPROVAL');
+ await f.tool('oa','rian_v2_cancel_job',{job_id:diagnostic.job_id});
  const initial=await request();
  assert.equal(initial.state,'AWAITING_APPROVAL');
  assert.equal(initial.fleet.data_class,'storage_metadata');
