@@ -130,10 +130,10 @@ test('an exact inspected transfer needs one real WebAuthn assertion and cannot r
     {path:'project/empty',type:'directory',size:0,sha256:sha('')},
     {path:'project/item.bin',type:'file',size:bytes.length,sha256:sha(bytes)}];
   direct.projectManifest({actor:source,id:group.request_id,entries});
-  const batchOptions=await (await post('/v2/permissions/api/approve/options',{transfer_id:group.request_id},cookie)).json();
-  assert.equal(batchOptions.kind,'approve_direct');
-  const groupApproved=await post('/v2/permissions/api/approve/verify',{challenge_id:batchOptions.challenge_id,
-    kind:'approve_direct',response:key.assertion(batchOptions.optionsJSON.challenge,6)},cookie);
+  const projectOptions=await (await post('/v2/permissions/api/approve/options',{transfer_id:group.request_id},cookie)).json();
+  assert.equal(projectOptions.kind,'approve_direct');
+  const groupApproved=await post('/v2/permissions/api/approve/verify',{challenge_id:projectOptions.challenge_id,
+    kind:'approve_direct',response:key.assertion(projectOptions.optionsJSON.challenge,6)},cookie);
   assert.equal(groupApproved.status,200,await groupApproved.clone().text());
   assert.equal(direct.preview(owner,group.request_id).entry_count,3);
   assert.equal(direct.preview(owner,group.request_id).state,'TRANSFERRING');
