@@ -35,6 +35,22 @@ function fixture(t){
   return {control,actors,tokens,directory,store,secret,reopen:()=>{store.close();return open();},advance:n=>{now+=n*1000;}};
 }
 
+test('only the source may reconcile a receipt and a delivered grant stays inactive',t=>{
+  const f=fixture(t),c=f.control,a=f.actors,ref='c'.repeat(32);
+  const req=c.request({actor:a.owner,sourceDeviceId:'SOURCE',targetDeviceId:'TARGET',
+    sourceRootId:'research',targetRootId:'external-1',sourcePath:'models/nano.bin',
+    requestKey:'model-view-test-001',clientRef:ref});
+  const model={name:'test-model',version:'test-v1',sha256:sha('data'),size_bytes:4};
+  c.manifest({actor:a.source,id:req.request_id,sizeBytes:4,sha256:model.sha256});
+  c.approve(a.owner,req.request_id);
+  c.acknowledge({actor:a.target,id:req.request_id,sha256:model.sha256});
+  assert.equal(c.active({actor:a.target,id:req.request_id}).active,false);
+  assert.equal(c.receipt({actor:a.source,id:req.request_id}).state,'DELIVERED');
+  assert.throws(()=>c.receipt({actor:a.target,id:req.request_id}),/ACCESS_DENIED/);
+  assert.throws(()=>c.receipt({actor:a.other,id:req.request_id}),/DIRECT_NOT_FOUND/);
+  assert.throws(()=>c.renew({actor:a.source,id:req.request_id,sha256:model.sha256}),/DIRECT_RENEWAL_DENIED/);
+});
+
 test('direct grant binds source certificate, path and root; cancel denies active check',t=>{
   const f=fixture(t),c=f.control,a=f.actors;
   const input={actor:a.owner,sourceDeviceId:'SOURCE',targetDeviceId:'TARGET',sourceRootId:'research',
@@ -198,6 +214,10 @@ test('MCP and agent endpoints expose direct control metadata but no file bytes',
   assert.equal((await (await call(f.tokens.source,'GET','/v2/direct-requests/next')).json()).kind,'direct_send');
   const progress=await call(f.tokens.source,'POST','/v2/direct-requests/'+id+'/progress',{bytes:2});
   assert.equal((await progress.json()).progress_bytes,2);
+  const receiptPath='/v2/direct-requests/'+id+'/receipt';
+  assert.equal((await (await call(f.tokens.source,'GET',receiptPath)).json()).state,'TRANSFERRING');
+  assert.equal((await call(f.tokens.target,'GET',receiptPath)).status,404);
+  assert.equal((await call(f.tokens.source,'POST',receiptPath,{})).status,404);
   const rejectedBody=await call(f.tokens.source,'POST','/v2/direct-requests/'+id+'/progress',{bytes:3,payload:'sample-file-bytes'});
   assert.notEqual(rejectedBody.status,200);
   assert.notEqual((await call(f.tokens.source,'POST','/v2/direct-requests/'+id+'/chunk',{payload:'sample-file-bytes'})).status,200);

@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 import json
+import socket
 from unittest.mock import patch
 from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
@@ -279,6 +280,191 @@ class DirectTransferTest(unittest.TestCase):
         with patch.object(direct.subprocess, "run", return_value=SimpleNamespace(
                 returncode=0, stdout="pong from target via 192.0.2.1:41641\n")):
             self.assertEqual(direct.tailnet_preflight(address, tailscale_binary=__file__), "DIRECT")
+        for message in ("pong from target via peer-relay device\n", "pong from target\n"):
+            with patch.object(direct.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=message)):
+                with self.assertRaisesRegex(direct.DirectError, "DIRECT_CONNECTIVITY_UNVERIFIED"):
+                    direct.tailnet_preflight(address, tailscale_binary=__file__)
+
+    def file_args(self, size=None):
+        (self.source / "fault.bin").write_bytes(os.urandom(size or direct.CHUNK + 37))
+        grant, claims = self.grant("fault.bin")
+        return dict(address=self.url, tls_context=self.client_tls, grant=grant,
+                    source_root=self.source, relative_path="fault.bin", retry_delay=0), claims
+
+    def test_lost_chunk_ack_resumes_without_duplicate_append(self):
+        args, claims = self.file_args()
+        original = direct._Handler._reply
+        dropped = []
+        events = []
+
+        def lose_reply(handler, code, obj):
+            if obj.get("state") == "STORED" and not dropped:
+                dropped.append(True)
+                handler.close_connection = True
+                handler.connection.shutdown(socket.SHUT_RDWR)
+                handler.connection.close()
+                return
+            return original(handler, code, obj)
+
+        with patch.object(direct._Handler, "_reply", lose_reply):
+            result = direct.send_file(**args, telemetry=events.append)
+        self.assertEqual(result["state"], "DELIVERED")
+        self.assertEqual(direct.file_sha(self.dest / "fault.bin"), claims["sha256"])
+        self.assertEqual(events[-1]["reconnects"], 1)
+        self.assertEqual(events[-1]["sent_bytes"], claims["size"])
+
+    def test_windowed_resume_and_commit_keep_volume_guard(self):
+        args, claims = self.file_args(3 * direct.CHUNK + 17)
+        checked = []
+        def source_guard():
+            checked.append(True)
+        with patch.object(direct, "LOCAL_VERIFY_WINDOW", direct.CHUNK):
+            partial = direct.send_file(**args, stop_after_chunks=3)
+            self.assertEqual(partial["next"], 3)
+            result = direct.send_file(**args, source_verified=source_guard)
+        self.assertEqual(result["state"], "DELIVERED")
+        # Three resume windows, the last chunk, and four commit windows.
+        self.assertGreaterEqual(len(checked), 8)
+        self.assertEqual(direct.file_sha(self.dest / "fault.bin"), claims["sha256"])
+
+    def test_network_failure_has_bounded_retries(self):
+        args, _ = self.file_args(37)
+        with patch.object(direct.http.client.HTTPSConnection, "request", side_effect=ConnectionResetError) as calls:
+            with self.assertRaisesRegex(direct.DirectError, "RECONNECT_LIMIT_REACHED"):
+                direct.send_file(**args, max_reconnects=2)
+        self.assertEqual(calls.call_count, 3)
+        self.assertFalse((self.dest / "fault.bin").exists())
+
+    def test_lost_final_ack_reconciles_control_receipt_without_reopening_grant(self):
+        args, claims = self.file_args(37)
+        delivered = []
+        self.server.grant_active = lambda *_: not delivered
+        self.server.on_delivered = lambda *_: delivered.append(True) or True
+        original = direct._Handler._reply
+
+        def lose_final(handler, code, obj):
+            if obj.get("state") == "DELIVERED":
+                handler.close_connection = True
+                handler.connection.shutdown(socket.SHUT_RDWR)
+                handler.connection.close()
+                return
+            return original(handler, code, obj)
+
+        receipt = lambda: {"request_id": claims["id"], "state": "DELIVERED" if delivered else "TRANSFERRING",
+                           "sha256": claims["sha256"], "size_bytes": claims["size"], "target_device": "eem"}
+        with patch.object(direct._Handler, "_reply", lose_final):
+            result = direct.send_file(**args, delivery_receipt=receipt)
+        self.assertEqual(result["confirmed_by"], "CONTROL_PLANE_RECEIPT")
+        self.assertFalse(self.server.grant_active())
+        self.assertEqual(len(delivered), 1)
+
+    def test_disk_full_after_preflight_keeps_only_committed_chunks(self):
+        args, claims = self.file_args()
+        real_disk = direct.shutil.disk_usage
+        count = [0]
+
+        def space(path):
+            count[0] += 1
+            return real_disk(path) if count[0] <= 2 else SimpleNamespace(free=0)
+
+        with patch.object(direct.shutil, "disk_usage", side_effect=space):
+            with self.assertRaisesRegex(direct.DirectError, "INSUFFICIENT_SPACE"):
+                direct.send_file(**args)
+        self.assertFalse((self.dest / "fault.bin").exists())
+        journal = self.dest / ".rian-direct-incomplete" / (claims["id"] + ".json")
+        self.assertEqual(json.loads(journal.read_text())["next"], 1)
+        self.assertEqual(direct.send_file(**args)["state"], "DELIVERED")
+
+    def test_corruption_after_resume_scan_is_never_published(self):
+        args, claims = self.file_args()
+        part = self.dest / ".rian-direct-incomplete" / (claims["id"] + ".part")
+        def damage(index, _count, _seconds):
+            if index == 0:
+                with part.open("r+b") as stream:
+                    stream.write(b"damaged")
+        with self.assertRaisesRegex(direct.DirectError, "FULL_FILE_HASH_MISMATCH"):
+            direct.send_file(**args, progress=damage)
+        self.assertFalse((self.dest / "fault.bin").exists())
+        self.assertEqual(direct.file_sha(self.source / "fault.bin"), claims["sha256"])
+
+    def test_renewal_preserves_exact_scope_and_pin_is_enforced(self):
+        args, claims = self.file_args(37)
+        claims["expires"] = int(time.time()) + 30
+        args["grant"] = direct.issue_grant(self.secret, claims)
+        renewed = []
+        def renew(old):
+            renewed.append(True)
+            return direct.issue_grant(self.secret, dict(old, expires=int(time.time()) + 600))
+        self.assertEqual(direct.send_file(**args, renew=renew)["state"], "DELIVERED")
+        self.assertEqual(len(renewed), 1)
+        with self.assertRaisesRegex(direct.DirectError, "RENEWAL_SCOPE_MISMATCH"):
+            direct.send_file(**args, renew=lambda old: direct.issue_grant(self.secret,
+                dict(old, relative_path="different.bin", expires=int(time.time()) + 600)))
+        with self.assertRaisesRegex(direct.DirectError, "PEER_CERTIFICATE_MISMATCH"):
+            direct.send_file(**args, renew=renew, peer_certificate="0" * 64)
+
+    def test_revocation_during_final_hash_prevents_atomic_commit(self):
+        args, _ = self.file_args(37)
+        verify = direct._Handler._verify_window
+
+        def revoke_at_hash(handler, grant, token, path):
+            result = verify(handler, grant, token, path)
+            if str(path).endswith(".part"):
+                self.server.grant_active = lambda *_: False
+            return result
+
+        with patch.object(direct._Handler, "_verify_window", revoke_at_hash):
+            with self.assertRaisesRegex(direct.DirectError, "GRANT_REVOKED"):
+                direct.send_file(**args)
+        self.assertFalse((self.dest / "fault.bin").exists())
+
+    def test_expiry_during_final_hash_prevents_atomic_commit(self):
+        args, claims = self.file_args(37)
+        verify, real_time = direct._Handler._verify_window, direct.time.time
+        expired = [False]
+
+        def expire_at_hash(handler, grant, token, path):
+            result = verify(handler, grant, token, path)
+            if str(path).endswith(".part"):
+                expired[0] = True
+            return result
+
+        with patch.object(direct._Handler, "_verify_window", expire_at_hash), patch.object(
+                direct.time, "time", side_effect=lambda: claims["expires"] + 1 if expired[0] else real_time()):
+            with self.assertRaisesRegex(direct.DirectError, "GRANT_DENIED"):
+                direct.send_file(**args)
+        self.assertFalse((self.dest / "fault.bin").exists())
+
+    def test_rate_limit_telemetry_and_cancel(self):
+        args, claims = self.file_args(1024 * 1024)
+        events = []
+        start = time.monotonic()
+        direct.send_file(**args, rate_limit_bps=2 * 1024**2, telemetry=events.append)
+        self.assertGreaterEqual(time.monotonic() - start, 0.48)
+        self.assertEqual(events[-1]["committed_bytes"], claims["size"])
+        self.assertEqual(events[-1]["eta_seconds"], 0)
+        self.assertEqual(events[-1]["transport"], "LOOPBACK_TEST")
+        cancel = threading.Event()
+        cancel.set()
+        with self.assertRaisesRegex(direct.DirectError, "TRANSFER_CANCELLED"):
+            direct.send_file(**args, cancel_event=cancel)
+
+    def test_receiver_restart_resumes_durable_checkpoint(self):
+        args, claims = self.file_args()
+        direct.send_file(**args, stop_after_chunks=1)
+        old = self.server
+        tls_context = old.socket.context
+        old.shutdown()
+        old.server_close()
+        self.server = direct.DirectReceiver(("127.0.0.1", 0), tls_context=tls_context,
+            secret=self.secret, target_device="eem", root_id="external-1", destination_root=self.dest,
+            mount_anchor=self.dest.anchor, allow_loopback=True)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        args["address"] = "https://127.0.0.1:" + str(self.server.server_address[1])
+        self.assertEqual(direct.send_file(**args)["state"], "DELIVERED")
+        self.assertEqual(direct.file_sha(self.dest / "fault.bin"), claims["sha256"])
 
     @unittest.skipUnless(os.environ.get("RIAN_DIRECT_BENCHMARK_MIB"), "opt-in synthetic benchmark")
     def test_synthetic_benchmark(self):

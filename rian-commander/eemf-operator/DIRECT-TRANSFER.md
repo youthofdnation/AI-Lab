@@ -22,6 +22,10 @@ For batch transfer, provision the data owner's export decision locally under `so
 
 `rian_v2_request_direct_project` creates the release request. `rian_v2_direct_assets` pages through inspected files by project and version, including optional model name, hash, size, source, transfer state and acknowledged destination. The catalog records transfer evidence during the control plane's retention period. Model installation and execution use separate approvals.
 
+## Recovering a running transfer
+
+The source rechecks the volume, certificate and authorized network path on reconnect, then asks the receiver for its verified chunk position. The agents can split resume scans and final SHA-256 checks into multiple requests to allow cancellation and scoped lease renewal during long reads. After a lost delivery response, the source can read the authenticated control-plane receipt for the exact request, destination, size and hash. Reading a receipt grants no additional transfer time.
+
 ## Validation
 
 Run `node --test direct-transfer-control.test.mjs`, `python storage-inventory.test.py` and `python direct-transfer.test.py`. The optional `direct-benchmark.py` runs generated synthetic data on loopback after checking free space for both copies. It supports decimal GB and binary GiB, a forced network disconnect after acknowledged chunks and a fresh receiver OS process on the same loopback endpoint. Full machine measurements, hardware enrollment and route approval are separate from these tests.

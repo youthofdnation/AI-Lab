@@ -347,6 +347,13 @@ export class DirectTransferControl {
       return this.#summary(this.#row(actor,id));
     });
   }
+  receipt({actor,id}){
+    const row=this.#row(actor,id);this.#directory.assertAgent(actor,row.tenant,row.src);
+    // Historical destination acknowledgement, not a renewed data-plane grant.
+    // This also reconciles a lost final response after active() becomes false.
+    return {request_id:row.id,state:this.#state(row),target_device:row.dst,
+      size_bytes:row.size,sha256:row.sha256};
+  }
   cancel(actor,id,clientRef=null){
     this.#directory.assertOwner(actor);const row=this.#row(actor,id);
     if(row.owner!==actor.id||(clientRef!==null&&row.client_ref!==clientRef))throw Error('DIRECT_NOT_FOUND');
