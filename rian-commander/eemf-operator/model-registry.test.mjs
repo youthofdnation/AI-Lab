@@ -32,7 +32,7 @@ test('SALPION API and Commander transfer two checkpoint versions and an executio
   const read=async()=>{const {value,done}=await lines.next();assert.ok(!done,'synthetic peer exited early');return JSON.parse(value);};
   const write=x=>python.stdin.write(JSON.stringify(x)+'\n');
   const gone=new Promise(resolve=>python.once('close',resolve));
-  t.after(async()=>{if(python.exitCode===null)python.stdin.end('{"op":"stop"}\n');await gone;});
+  t.after(async()=>{if(!python.stdin.destroyed)python.stdin.end();await gone;});
   const seed=await read(),tokens=Object.fromEntries(['owner','other','compute','central','client','second','native'].map(id=>[id,token()]));
   const pairs=[{sourceDeviceId:'compute',targetDeviceId:'central'},{sourceDeviceId:'central',targetDeviceId:'compute'}];
   const principals=['owner','other','compute','central'].map((id,i)=>({id,tenantId:id==='other'?'B':'A',kind:i<2?'owner':'agent',

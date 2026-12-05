@@ -23,6 +23,9 @@ def reply(obj):
 def run():
     fixture = suite.DirectTransferTest()
     fixture.setUp()
+    # OS-provided temporary roots may be a macOS symlink or a Windows short name.
+    fixture.source=fixture.source.resolve(strict=True)
+    fixture.dest=fixture.dest.resolve(strict=True)
     try:
         native = None
         if os.environ.get("RIAN_REGISTRY_NATIVE_TEST")=="1":
@@ -73,13 +76,14 @@ def run():
                     response["target_endpoint"]=fixture.url  # substitute loopback only inside the fixture
                 return response
             if task["op"]=="observe":
-                report=registry_agent.observe({"root_path":str(source_root),"mount":source_root.anchor,
+                with patch.object(registry_agent,"gpu_sample",return_value=("Synthetic GPU",0)):
+                    report=registry_agent.observe({"root_path":str(source_root),"mount":str(source_root.parent),
                     "role":"COMPUTE" if src=="compute" else "CENTRAL","project":"demo","volume_id":src+"-vol",
                     "root":src,"models":[{"model_id":"model","version":version,"directory":directory,
                     "layout":"SOURCE" if src=="compute" else "DELIVERED","files":["same.bin","delta.bin"]}]},
                     verify_files=True,verifier=lambda *_args,**_kwargs:lambda _mount:True)
                 source.request("POST","/v2/direct-requests/registry/observe",report)
-                reply({"verified":len(report["models"][0]["files"])})
+                reply({"verified":len(report["models"][0]["files"]) if report["models"] else 0})
                 continue
             writes=[]
             original=d.http.client.HTTPSConnection.request
