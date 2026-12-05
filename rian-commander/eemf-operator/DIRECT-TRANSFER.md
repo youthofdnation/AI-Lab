@@ -24,4 +24,32 @@ For batch transfer, provision the data owner's export decision locally under `so
 
 ## Validation
 
+The sender bounds network reconnection to three attempts by default. A lost
+chunk acknowledgement is reconciled against the receiver's durable position;
+authorization, certificate and hash failures are never treated as transient
+network failures. If the receiver acknowledged final delivery to the control
+plane but the final socket response was lost, the source-only `GET
+/v2/direct-requests/{id}/receipt` endpoint confirms the exact ID, destination,
+size and SHA-256. It does not reactivate a completed grant.
+
+The existing profile's `bytes_per_second` cap uses bounded streaming pacing.
+`send_file` also accepts a metadata-only telemetry callback (committed and
+attempted bytes, average rate, ETA, reconnect count and observed transport),
+and an optional cancellation event. Stopping the existing profile passes this
+event through to the sender. Each chunk rechecks destination disk headroom;
+mount, grant and certificate revocation checks remain mandatory before writes
+and after the final full-file hash.
+
+`model-transfer-view.mjs` adapts an existing application model registry to the
+authenticated transfer receipt. It is not another model database. A receipt
+is historical evidence of delivery, not proof that a file still exists or that
+installation or execution is authorized.
+
 Run `node --test direct-transfer-control.test.mjs`, `python storage-inventory.test.py` and `python direct-transfer.test.py`. The optional `direct-benchmark.py` runs generated synthetic data on loopback after checking free space for both copies. It supports decimal GB and binary GiB, a forced network disconnect after acknowledged chunks and a fresh receiver OS process on the same loopback endpoint. Full machine measurements, hardware enrollment and route approval are separate from these tests.
+
+For measured host impact, `direct-transfer-benchmark.py` adds a low-priority,
+rate-limited 1/10/50 decimal GB run, 4GiB available-RAM stop guard, 64GiB disk
+reserve beyond both copies, process RSS/private memory/CPU/I/O sampling, and
+explicit cleanup evidence. It always labels `physical_device_transfer=false`.
+Process I/O counters include cached file and socket operations and must not be
+reported as physical disk throughput.

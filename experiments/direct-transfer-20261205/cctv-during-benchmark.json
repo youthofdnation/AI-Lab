@@ -1,0 +1,10 @@
+{
+  "at": 1796446527.2124712,
+  "supervisor": 16104,
+  "counts": {
+    "NORMAL": 8,
+    "FAILED": 6
+  },
+  "ram_free_mib": 7636.02734375,
+  "commit_free_mib": 35366.04296875
+}
