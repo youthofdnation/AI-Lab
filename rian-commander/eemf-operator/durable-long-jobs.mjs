@@ -142,8 +142,9 @@ export class LongJobQueue {
     const n=(v,d,lo,hi)=>{const x=v===undefined?d:v;if(!Number.isInteger(x)||x<lo||x>hi)throw Error('INVALID_FLEET_REQUEST');return x;};
     const needsGpu=spec.gpu===true;
     // A kind's own data class is the floor: a caller cannot relabel private work as synthetic.
-    const dataClass=r.dataClass===undefined?spec.dataClass||'private':r.dataClass;
-    if(spec.dataClass==='private'&&dataClass!=='private')throw Error('INVALID_FLEET_REQUEST');
+    const declaredClass=spec.dataClass??'private';
+    const dataClass=r.dataClass===undefined?declaredClass:r.dataClass;
+    if((kind==='storage.inventory'||declaredClass==='private') && dataClass!==declaredClass)throw Error('INVALID_FLEET_REQUEST');
     this.#fleet.assertDispatchable(deviceId,kind,{needsGpu,dataClass});
     // Work units: the kind knows its size (e.g. hash units); the caller may only state it for kinds that do not.
     const units=typeof spec.workUnits==='function'?spec.workUnits(params):n(r.workUnits,1,1,1_000_000);
@@ -248,9 +249,11 @@ export class LongJobQueue {
       const row={id,tenant:actor.tenantId};
       const enc=this.#store.encrypt(Buffer.from(JSON.stringify(safe),'utf8'),this.#aad('params',row));
       const state=grant?'QUEUED':'AWAITING_APPROVAL';
+      let queueDeadline=grant?now+this.#limits.queueTtlSeconds:null;
+      if(grant && kind==='storage.inventory')queueDeadline=Math.min(queueDeadline,grant.expires);
       db.prepare('INSERT INTO long_jobs(id,tenant,owner,client_ref,request_key,spec_sha,device,kind,lock_group,params_cipher,params_iv,params_tag,state,grant_id,created,approval_expires,queue_deadline,approved_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
         .run(id,actor.tenantId,actor.id,clientRef,requestKey||null,specSha,deviceId,kind,spec.lockGroup,enc.cipher,enc.iv,enc.tag,state,grant?grant.id:null,now,
-          grant?null:now+this.#limits.approvalTtlSeconds,grant?now+this.#limits.queueTtlSeconds:null,grant?now:null);
+          grant?null:now+this.#limits.approvalTtlSeconds,queueDeadline,grant?now:null);
       if(fl)db.prepare('INSERT INTO fleet_jobs(job_id,priority,needs_gpu,cpu,ram_mib,vram_mib,data_class,work_units) VALUES(?,?,?,?,?,?,?,?)')
         .run(id,fl.priority,fl.needsGpu?1:0,fl.cpu,fl.ramMiB,fl.vramMiB,fl.dataClass,fl.workUnits);
       if(grant){
@@ -338,7 +341,16 @@ export class LongJobQueue {
       const g=this.#db().prepare('SELECT * FROM long_job_grants WHERE id=? AND tenant=? AND owner=?').get(grantId,actor.tenantId,actor.id);
       if(!g)throw Error('GRANT_NOT_FOUND');
       this.#db().prepare("UPDATE long_job_grants SET state='REVOKED',runs_left=0 WHERE id=?").run(g.id);
-      this.#store.audit(g.tenant,actor.id,g.id,'LONG_JOB_GRANT_REVOKED',this.#now());
+      const now=this.#now();
+      if(g.kind==='storage.inventory'){
+        const stopped=this.#db().prepare(`UPDATE long_jobs SET state='CANCELLED',finished=?,lease_sha=NULL
+          WHERE tenant=? AND owner=? AND grant_id=? AND kind='storage.inventory'
+          AND state IN ('QUEUED','RUNNING','CANCEL_REQUESTED') RETURNING id`).all(now,g.tenant,g.owner,g.id);
+        this.#db().prepare(`UPDATE long_jobs SET lease_sha=NULL WHERE tenant=? AND owner=? AND grant_id=?
+          AND kind='storage.inventory' AND state='UNKNOWN_DO_NOT_RETRY'`).run(g.tenant,g.owner,g.id);
+        for(const job of stopped)this.#store.audit(g.tenant,actor.id,job.id,'LONG_JOB_CANCELLED_BY_GRANT_REVOCATION',now);
+      }
+      this.#store.audit(g.tenant,actor.id,g.id,'LONG_JOB_GRANT_REVOKED',now);
       return {grant_id:g.id,state:'REVOKED'};
     });
   }
@@ -373,7 +385,16 @@ export class LongJobQueue {
         this.#audit(j,'system','LONG_JOB_KIND_NOT_ALLOWED_FOR_DEVICE');
         return {job:null};
       }
-      const kind=this.#kinds.get(j.kind),token=randomBytes(32).toString('base64url');
+      const kind=this.#kinds.get(j.kind);
+      if(this.#fleet && j.kind==='storage.inventory'){
+        const recorded=db.prepare('SELECT data_class FROM fleet_jobs WHERE job_id=?').get(j.id);
+        if(recorded?.data_class!==kind.dataClass || !this.#fleet.device(deviceId).dataClasses.includes(kind.dataClass)){
+          db.prepare("UPDATE long_jobs SET state='CANCELLED',finished=? WHERE id=? AND state='QUEUED'").run(now,j.id);
+          this.#audit(j,'system','LONG_JOB_STORAGE_POLICY_CHANGED');
+          return {job:null};
+        }
+      }
+      const token=randomBytes(32).toString('base64url');
       const changed=db.prepare("UPDATE long_jobs SET state='RUNNING',started=?,run_deadline=?,lease_sha=?,lease_until=?,heartbeat_at=? WHERE id=? AND state='QUEUED'")
         .run(now,now+kind.maxRuntimeSeconds,sha(token),now+kind.leaseSeconds,now,j.id);
       if(changed.changes!==1)throw Error('JOB_CLAIM_CONFLICT');

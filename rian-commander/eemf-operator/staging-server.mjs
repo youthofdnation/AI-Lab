@@ -12,7 +12,7 @@ import {createStagingArtifactHandler} from './tenant-artifact-http.mjs';
 import {LongJobQueue} from './durable-long-jobs.mjs';
 import {LongJobKinds} from './long-job-kinds.mjs';
 import {createLongJobHandler} from './long-job-http.mjs';
-import {FleetPolicy} from './fleet-policy.mjs';
+import {FleetPolicy,STORAGE_METADATA} from './fleet-policy.mjs';
 
 const LIMIT=110000;
 function parseJson(text,label){
@@ -40,6 +40,10 @@ export function stagingConfigFromEnv(env){
     const member=roster?.find(d=>d.id===env.RIAN_STAGE_STORAGE_INVENTORY_DEVICE);
     if(!member || !Array.isArray(member.allowedKinds) || (cfg.fleetPolicy && member.status!=='ACTIVE'))
       throw Error('INVENTORY_DEVICE_NOT_ACTIVE_OR_ALLOWLIST_MISSING');
+    if(cfg.fleetPolicy){
+      if(!Array.isArray(member.dataClasses)||!member.dataClasses.length)throw Error('INVENTORY_DEVICE_DATA_CLASSES_MISSING');
+      member.dataClasses=[...new Set([...member.dataClasses,STORAGE_METADATA])];
+    }
     member.allowedKinds=[...new Set([...member.allowedKinds,'storage.inventory'])];
   }
   return cfg;

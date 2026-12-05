@@ -40,6 +40,7 @@ function inventories(queue, actor, owned = ownedIds(queue, actor)) {
 export function fleetRecommend(queue, actor, args, now) {
   const spec = queue.kinds.get(args.kind);
   const {placement, ...req} = args;
+  if (args.kind === 'storage.inventory') req.dataClass ??= spec.dataClass;
   if (req.ramMiB !== undefined && !Number.isInteger(req.ramMiB)) throw Error('INVALID_REQUIREMENTS');
   // The kind's own memory need is the floor, as at request time.
   const ramMiB = Math.max(spec.ramMiB || 0, req.ramMiB ?? 0) || undefined;

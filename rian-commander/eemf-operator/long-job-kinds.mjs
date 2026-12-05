@@ -11,6 +11,7 @@
  * ID per read, metadata-only search). No kind can send, delete or move mail.
  */
 import {createHash} from 'node:crypto';
+import {STORAGE_METADATA} from './fleet-policy.mjs';
 import {planOutlookOperation} from './outlook-ops-scope.mjs';
 
 const sha=x=>createHash('sha256').update(x).digest('hex');
@@ -167,7 +168,7 @@ export class LongJobKinds {
   #kinds;
   constructor({allowStorageInventory=false,allowDiagnostics=false,allowFleet=false}={}){
     this.#kinds=new Map(Object.entries({...MAIL_KINDS,...(allowStorageInventory ? {
-      'storage.inventory': {label:'저장장치 메타데이터 조회',lockGroup:'storage-inventory',maxRuntimeSeconds:180,
+      'storage.inventory': {label:'저장장치 메타데이터 조회',lockGroup:'storage-inventory',maxRuntimeSeconds:180,dataClass:STORAGE_METADATA,
         leaseSeconds:60,grantable:true,validate(params){exactKeys(params,[]);return {};},
         describe:()=>['물리 디스크, 파티션, 마운트된 볼륨의 식별자·파일시스템·용량·암호화 상태 조회']}
     }:{}),...(allowDiagnostics===true?DIAG_KINDS:{}),...(allowFleet===true?FLEET_KINDS:{})}));

@@ -17,7 +17,8 @@
  * Recommendation uses the latest read-only inventory result per device, minus the resources
  * reserved by that device's active jobs. Stale or missing inventory means "do not place here".
  */
-export const DATA_CLASSES = Object.freeze(['public', 'synthetic', 'private']);
+export const STORAGE_METADATA = 'storage_metadata';
+export const DATA_CLASSES = Object.freeze(['public', 'synthetic', 'private', STORAGE_METADATA]);
 export const DEFAULT_RAM_RESERVE_MIB = 2048;
 const STATUS = new Set(['ACTIVE', 'QUARANTINED']);
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
@@ -57,7 +58,7 @@ export class FleetPolicy {
       if (!STATUS.has(x.status)) throw Error('FLEET_POLICY_DEVICE_INVALID');
       const kinds = strList(x.allowedKinds, /^[a-z][a-z0-9_.]{0,63}$/, 'FLEET_POLICY_DEVICE_INVALID');
       if (knownKinds && !kinds.every((k) => knownKinds.has(k))) throw Error('FLEET_POLICY_UNKNOWN_KIND:' + x.id);
-      const dataClasses = strList(x.dataClasses, /^[a-z]+$/, 'FLEET_POLICY_DEVICE_INVALID');
+      const dataClasses = strList(x.dataClasses, /^[a-z_]+$/, 'FLEET_POLICY_DEVICE_INVALID');
       if (!dataClasses.every((c) => DATA_CLASSES.includes(c))) throw Error('FLEET_POLICY_DEVICE_INVALID');
       const privateOk = x.privateDataApproved === true;
       if (dataClasses.includes('private') && !privateOk) throw Error('FLEET_POLICY_PRIVATE_NOT_APPROVED:' + x.id);
@@ -98,6 +99,7 @@ export class FleetPolicy {
     if (!DATA_CLASSES.includes(dataClass)) throw Error('INVALID_DATA_CLASS');
     if (d.status === 'QUARANTINED' && !this.#quarantineKinds.has(kind)) throw Error('DEVICE_QUARANTINED');
     if (!d.allowedKinds.includes(kind)) throw Error('KIND_NOT_ALLOWED_FOR_DEVICE');
+    if ((kind === 'storage.inventory') !== (dataClass === STORAGE_METADATA)) throw Error('DATA_CLASS_NOT_ALLOWED');
     if (!d.dataClasses.includes(dataClass) || (dataClass === 'private' && !d.privateDataApproved)) throw Error('DATA_CLASS_NOT_ALLOWED');
     if (needsGpu && d.gpuSlots < 1) throw Error('NO_GPU_SLOT');
     return d;

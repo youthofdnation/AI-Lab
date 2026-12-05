@@ -9,20 +9,23 @@ import {StagingSqlite} from './staging-sqlite.mjs';
 import {LongJobQueue} from './durable-long-jobs.mjs';
 import {LongJobKinds} from './long-job-kinds.mjs';
 import {FleetPolicy} from './fleet-policy.mjs';
+import {stagingConfigFromEnv} from './staging-server.mjs';
 import {createLongJobHandler,hashApprovalPassword,clientRefFor} from './long-job-http.mjs';
 
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const ORIGIN='https://rian-commander-tenant-staging.example.test';
-function fixture(t, withFleet=false){
+function fixture(t, withFleet=false, withStorage=false){
  const dir=mkdtempSync(join(tmpdir(),'rian-ljhttp-'));
  const tkn=Object.fromEntries(['oa','ob','aa','ab'].map(x=>[x,randomBytes(40).toString('base64url')]));
  const directory=new TenantDirectory({devices:[{id:'pcA',tenantId:'A'},{id:'pcB',tenantId:'B'}],
   principals:[['oa','A','owner'],['ob','B','owner'],['aa','A','agent','pcA'],['ab','B','agent','pcB']]
    .map(([id,tenantId,kind,deviceId])=>({id,tenantId,kind,...(deviceId?{deviceId}:{}),tokenSha256:sha(tkn[id])}))});
  const store=new StagingSqlite({filename:join(dir,'s.db'),encryptionKeyHex:randomBytes(32).toString('hex')});
- const kinds=new LongJobKinds({allowDiagnostics:true,allowFleet:withFleet});
+ const kinds=new LongJobKinds({allowDiagnostics:true,allowFleet:withFleet,allowStorageInventory:withStorage});
  const fleet=withFleet?new FleetPolicy({version:1,denylist:{hostnames:['DENIED-PC']},devices:[
-  {id:'pcA',hostname:'pcA',status:'QUARANTINED',allowedKinds:['fleet.inventory'],maxConcurrent:1,gpuSlots:0,dataClasses:['synthetic']},
+  {id:'pcA',hostname:'pcA',status:withStorage?'ACTIVE':'QUARANTINED',
+   allowedKinds:withStorage?['fleet.inventory','storage.inventory','mail.search','salpion.worker.start']:['fleet.inventory'],
+   maxConcurrent:1,gpuSlots:0,dataClasses:withStorage?['synthetic','storage_metadata']:['synthetic']},
   {id:'pcB',hostname:'pcB',status:'QUARANTINED',allowedKinds:['fleet.inventory'],maxConcurrent:1,gpuSlots:0,dataClasses:['synthetic']}
  ]},{knownKinds:new Set(kinds.names())}):null;
  const queue=new LongJobQueue({directory,store,kinds,fleet});
@@ -34,8 +37,8 @@ function fixture(t, withFleet=false){
   const r=await handler(new Request(ORIGIN+'/v2/mcp',{method:'POST',headers:{authorization:'Bearer '+tkn[who],'content-type':'application/json',...extra},body:JSON.stringify({jsonrpc:'2.0',id:7,method,params})}));
   return {status:r.status,body:r.status===202?null:await r.json()};
  };
- const tool=async(who,name,args)=>{
-  const {body}=await rpc(who,'tools/call',{name,arguments:args});
+ const tool=async(who,name,args,headers={})=>{
+  const {body}=await rpc(who,'tools/call',{name,arguments:args},headers);
   const textOut=body.result.content[0].text;
   return body.result.isError?{error:textOut}:JSON.parse(textOut);
  };
@@ -89,6 +92,63 @@ test('scoped inventory MCP uses existing approval and rejects other arguments or
  const claim=await f.agentCall('aa','/v2/agent/claim',{deviceId:'pcA'});
  assert.equal(claim.body.job.kind,'fleet.inventory');
  assert.deepEqual(claim.body.job.params,{});
+});
+
+test('staging enrolls the metadata class only on the configured active storage device',()=>{
+ const member=id=>({id,hostname:id,status:'ACTIVE',maxConcurrent:1,allowedKinds:['fleet.inventory'],dataClasses:['synthetic']});
+ const fleet={version:1,denylist:{deviceIds:['excluded']},devices:[member('mac'),member('compute')]};
+ const env={RIAN_STAGE_JOBS_ENABLED:'1',RIAN_STAGE_ALLOW_FLEET:'1',RIAN_STAGE_STORAGE_INVENTORY:'1',
+   RIAN_STAGE_STORAGE_INVENTORY_DEVICE:'mac',RIAN_STAGE_FLEET_POLICY_JSON:JSON.stringify(fleet),
+   RIAN_STAGE_DEVICES_JSON:'[]',RIAN_STAGE_PRINCIPALS_JSON:'[{"tenantId":"A"},{"tenantId":"B"}]'};
+ const policy=new FleetPolicy(stagingConfigFromEnv(env).fleetPolicy);
+ assert.deepEqual(policy.device('mac').dataClasses,['synthetic','storage_metadata']);
+ assert.equal(policy.device('mac').privateDataApproved,false);
+ assert.deepEqual(policy.device('compute'),new FleetPolicy(fleet).device('compute'));
+ assert.throws(()=>policy.assertDispatchable('mac','fleet.inventory',{dataClass:'storage_metadata'}),/DATA_CLASS_NOT_ALLOWED/);
+ assert.throws(()=>policy.assertDispatchable('mac','fleet.inventory',{dataClass:'private'}),/DATA_CLASS_NOT_ALLOWED/);
+ assert.throws(()=>policy.assertDispatchable('compute','storage.inventory',{dataClass:'storage_metadata'}),/KIND_NOT_ALLOWED/);
+ const off=stagingConfigFromEnv({...env,RIAN_STAGE_STORAGE_INVENTORY:'0'});
+ assert.deepEqual(off.fleetPolicy,fleet);
+});
+
+test('storage inventory has a device and client bound grant independent of workload data',async t=>{
+ const f=fixture(t,true,true);
+ const ref={'x-rian-client-ref':clientRefFor('first-client')};
+ const request=(headers=ref)=>f.tool('oa','rian_v2_storage_inventory',{device:'pcA'},headers);
+ const start=(kind,params,dataClass)=>f.tool('oa','rian_v2_start_job',{device:'pcA',kind,params,fleet:{dataClass}},ref);
+ assert.equal((await f.tool('ob','rian_v2_storage_inventory',{device:'pcA'},ref)).error,'NOT_FOUND');
+ assert.equal((await f.tool('ob','rian_v2_storage_inventory',{device:'pcB'},ref)).error,'DEVICE_QUARANTINED');
+ assert.equal((await f.tool('oa','rian_v2_storage_inventory',{device:'pcA',path:'/'},ref)).error,'INVALID_ARGUMENTS');
+ for(const label of ['public','private','synthetic'])assert.ok((await start('storage.inventory',{},label)).error);
+ assert.ok((await start('mail.search',{query:'test'},'storage_metadata')).error);
+ assert.ok((await start('fleet.inventory',{},'storage_metadata')).error);
+ assert.ok((await start('salpion.worker.start',{},'storage_metadata')).error);
+ const initial=await request();
+ assert.equal(initial.state,'AWAITING_APPROVAL');
+ assert.equal(initial.fleet.data_class,'storage_metadata');
+ const claim=async()=>(await f.agentCall('aa','/v2/agent/claim',{deviceId:'pcA'})).body.job;
+ assert.equal(await claim(),null);
+ const ticket=(await f.approvePage(initial.job_id)).ticket;
+ const approved=await f.submit(initial.job_id,{ticket,password:f.pwA,standing:'1',minutes:'15',runs:'3'});
+ assert.equal(approved.status,200);
+ const one=await claim();
+ assert.equal(one.kind,'storage.inventory');
+ assert.deepEqual(one.params,{});
+ const complete=job=>f.agentCall('aa','/v2/agent/jobs/'+job.jobId+'/complete',
+   {leaseToken:job.leaseToken,outcome:'SUCCEEDED',exitCode:0,output:'{"ok":true,"disks":[],"volumes":[]}'});
+ assert.equal((await complete(one)).body.state,'SUCCEEDED');
+ const otherClient=await request({'x-rian-client-ref':clientRefFor('second-client')});
+ assert.equal(otherClient.state,'AWAITING_APPROVAL');
+ await f.tool('oa','rian_v2_cancel_job',{job_id:otherClient.job_id});
+ assert.equal((await request()).via_standing_grant,true);
+ const repeated=await claim();
+ const {grants}=await f.tool('oa','rian_v2_list_grants',{});
+ assert.equal(grants.length,1);
+ assert.equal((await f.tool('ob','rian_v2_revoke_grant',{grant_id:grants[0].grant_id})).error,'NOT_FOUND');
+ assert.equal((await f.tool('oa','rian_v2_revoke_grant',{grant_id:grants[0].grant_id})).state,'REVOKED');
+ assert.notEqual((await complete(repeated)).status,200);
+ assert.equal((await f.tool('oa','rian_v2_job_status',{job_id:repeated.jobId})).state,'CANCELLED');
+ assert.equal((await request()).state,'AWAITING_APPROVAL');
 });
 
 test('real browsers can submit the approval form (Origin is not nulled by the referrer policy)',async t=>{
