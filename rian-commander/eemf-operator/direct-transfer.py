@@ -100,7 +100,6 @@ def run_source_once(control, source_roots, tls_context, *, tailscale_binary=None
                                {"size_bytes": size, "sha256": file_sha(path)})
     if task.get("kind") != "direct_send":
         raise DirectError("UNEXPECTED_DIRECT_TASK")
-    tailnet_preflight(task["target_endpoint"], tailscale_binary=tailscale_binary)
     last_report = 0.0
 
     def progress(index, count, _seconds):
@@ -112,7 +111,8 @@ def run_source_once(control, source_roots, tls_context, *, tailscale_binary=None
             last_report = now
 
     return send_file(address=task["target_endpoint"], tls_context=tls_context, grant=task["grant"],
-                     source_root=source_roots[root_id], relative_path=relative, progress=progress)
+                     source_root=source_roots[root_id], relative_path=relative, progress=progress,
+                     tailscale_binary=tailscale_binary)
 
 
 def tailnet_preflight(address, *, tailscale_binary=None):
@@ -447,7 +447,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def send_file(*, address, tls_context, grant, source_root, relative_path, timeout=60,
-              stop_after_chunks=None, progress=None):
+              stop_after_chunks=None, progress=None, tailscale_binary=None):
     """Stream one scoped source through an already authorized mTLS/Tailnet route."""
     url = urlsplit(address)
     if url.scheme != "https" or not url.hostname or url.path or url.query or url.fragment or url.username:
@@ -455,6 +455,8 @@ def send_file(*, address, tls_context, grant, source_root, relative_path, timeou
     ip = ipaddress.ip_address(url.hostname)
     if ip not in TAILNET and not ip.is_loopback:
         raise DirectError("TAILNET_PEER_REQUIRED")
+    if not ip.is_loopback:
+        tailnet_preflight(address, tailscale_binary=tailscale_binary)
     raw = json.loads(_unb64(grant.split(".", 1)[0]))
     if raw["relative_path"] != relative_path:
         raise DirectError("SOURCE_SCOPE_MISMATCH")
@@ -506,7 +508,7 @@ def send_file(*, address, tls_context, grant, source_root, relative_path, timeou
         conn.close()
 
 
-def send_batch(*, address, tls_context, source_root, files, progress=None):
+def send_batch(*, address, tls_context, source_root, files, progress=None, tailscale_binary=None):
     """Send individually approved files; each grant binds its preserved path."""
     if not isinstance(files, list) or not files or len(files) > 10000:
         raise DirectError("INVALID_BATCH")
@@ -518,7 +520,8 @@ def send_batch(*, address, tls_context, source_root, files, progress=None):
     for item in files:
         path = str(safe_relative(item["relative_path"]))
         result = send_file(address=address, tls_context=tls_context, grant=item["grant"],
-                           source_root=source_root, relative_path=path, progress=progress)
+                           source_root=source_root, relative_path=path, progress=progress,
+                           tailscale_binary=tailscale_binary)
         if result["state"] not in ("DELIVERED", "ALREADY_PRESENT"):
             return {"state": "PARTIAL", "files": results, "pending": path}
         digest = json.loads(_unb64(item["grant"].split(".", 1)[0]))["sha256"]
