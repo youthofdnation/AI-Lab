@@ -12,7 +12,8 @@ if(!filename.startsWith('/data/')||filename.includes('..'))throw Error('STAGING_
 const config=stagingConfigFromEnv(process.env);
 const store=new StagingSqlite({filename,encryptionKeyHex:process.env.RIAN_STAGE_STORAGE_KEY||''});
 const bootSequence=store.bootSequence();
-const {server,recovery,artifactsEnabled,jobsEnabled}=createStagingService({store,config,log:x=>console.warn(x)});
+const ownerCenterFactory=config.macOwnerCenterDevice?(await import('./owner-center.mjs')).createOwnerCenter:null;
+const {server,recovery,artifactsEnabled,jobsEnabled}=createStagingService({store,config,ownerCenterFactory,log:x=>console.warn(x)});
 const port=Number(process.env.PORT||3000);
 if(!Number.isInteger(port)||port<1||port>65535)throw Error('INVALID_PORT');
 server.listen(port,'0.0.0.0',()=>{

@@ -72,7 +72,7 @@ function tools(kinds){
 }
 const text=v=>({content:[{type:'text',text:JSON.stringify(v)}]});
 
-export function createLongJobHandler({directory,queue,approvers,publicOrigin,formSecret,clock=()=>Date.now()}){
+export function createLongJobHandler({directory,queue,approvers,publicOrigin,formSecret,ownerCenterDevice=null,clock=()=>Date.now()}){
   if(!(directory instanceof TenantDirectory)||!(queue instanceof LongJobQueue))throw Error('INVALID_LONG_JOB_HANDLER');
   if(typeof publicOrigin!=='string'||!/^https?:\/\/[^/?#]+$/.test(publicOrigin))throw Error('INVALID_PUBLIC_ORIGIN');
   if(!/^https:\/\//.test(publicOrigin)&&!/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(publicOrigin))throw Error('HTTPS_ORIGIN_REQUIRED');
@@ -100,7 +100,7 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
     // approval form POST (Fetch spec), so the Origin check below rejected every real browser.
     {status,headers:{'content-type':'text/html; charset=utf-8','cache-control':'no-store','referrer-policy':'same-origin','x-content-type-options':'nosniff','content-security-policy':"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}});
   const approvalUrl=id=>publicOrigin+'/v2/approve/'+id;
-  const withApproval=s=>s.state==='AWAITING_APPROVAL'?{...s,approval_url:approvalUrl(s.job_id)}:s;
+  const withApproval=s=>s.state==='AWAITING_APPROVAL'?{...s,approval_url:ownerCenterDevice&&s.device===ownerCenterDevice&&s.kind==='storage.inventory'?publicOrigin+'/v2/permissions':approvalUrl(s.job_id)}:s;
   const serviceHost=new URL(publicOrigin).host;
   const approverFor=preview=>approverMap.get(preview.tenantId+'|'+preview.ownerId);
 
@@ -182,6 +182,7 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
     const repeat=preview.grantable&&submitted?.get('standing')==='1';
     return page('<h1>'+ (msg?'승인되지 않았습니다':'RIAN Commander V2 작업 승인')+'</h1>'+
       (msg?alertBox(msg,'작업은 실행되지 않았습니다.'):'')+
+      (ownerCenterDevice&&preview.device===ownerCenterDevice&&preview.kind==='storage.inventory'?'<p><a style="color:#9fcaff" href="/v2/permissions">Google 인증·패스키 권한 관리센터</a></p>':'')+
       '<p>대상 PC: <strong>'+escapeHtml(preview.device)+'</strong><br>작업: <strong>'+escapeHtml(preview.label)+'</strong></p>'+
       '<ul>'+preview.lines.map(l=>'<li>'+escapeHtml(l)+'</li>').join('')+'</ul>'+
       '<p>정확한 매개변수: <code>'+escapeHtml(JSON.stringify(preview.params))+'</code><br>최대 실행 시간: '+Math.round(preview.maxRuntimeSeconds/60)+'분 · 승인 요청 만료: '+escapeHtml(when(preview.approvalExpiresAt))+' (한국시간)</p>'+
