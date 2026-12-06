@@ -396,7 +396,7 @@ class Runner(unittest.TestCase):
         self.assertGreaterEqual(r["paused_seconds"], 1)
         self.assertEqual(json.loads(unxz(r["files"]["env-manifest.json"]["data"]))["pauses"][0]["reason"], "OS_MEMORY_PRESSURE")
         self.assertIn("paused", [p.get("stage") for p in self.progress])
-        levels = iter([1] + [4] * 1000)
+        levels = iter([1, 1] + [4] * 1000)  # critical from the second in-run check, once pytest is running
         r = self.run_shard(paths=("tests/test_slow.py",), memory=lambda: dict(PLENTY, os_level=next(levels)), sleep=lambda s: time.sleep(0.2))
         self.assertEqual((r["ok"], r["error"]), (False, "MEMORY_PRESSURE_CRITICAL"))
         self.assertIsNotNone(r["counts"], "pytest was interrupted, not killed, so its JUnit file exists")
