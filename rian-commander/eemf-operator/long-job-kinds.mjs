@@ -175,17 +175,23 @@ export const FLEET_KIND_NAMES=Object.freeze(Object.keys(FLEET_KINDS));
 export const SALPION_REPO='https://github.com/youthofdnation/rian-vision-reliability';
 const SALPION_VENV='~/salpion-mac/qa-venv';
 const SALPION_EXTRAS=Object.freeze(['dev','video','road-map','api']);
-const SALPION_DEPS=Object.freeze(['imageio-ffmpeg','playwright==1.60.0']);
+// What the 9ffd1d8 suite imports beyond the pyproject extras (av, PIL, scipy, requests to collect; psutil at run time),
+// pinned, macOS arm64 cp312 wheels. "imageio-ffmpeg" as SALPION's contract writes it means the pinned one.
+const SALPION_DEPS=Object.freeze(['imageio-ffmpeg==0.8.2','playwright==1.60.0','av==19.0.2','pillow==12.3.0','scipy==1.18.1',
+  'requests==2.34.2','psutil==7.2.2']);
+const SALPION_DEP_ALIAS=Object.freeze({'imageio-ffmpeg':'imageio-ffmpeg==0.8.2'});
 const SALPION_ENV=Object.freeze({PYTHONPATH:'src',SALPION_QA_BROWSER_CHANNEL:'chromium'});
-const SALPION_LABEL='SALPION 회귀시험 분할 실행 (Mac 전용, 고정 저장소·커밋, 매회 패스키 승인)';
+const SALPION_LABEL='SALPION 회귀시험 분할 실행 (Mac 전용, 고정 저장소·커밋의 시험 코드를 샌드박스에서 실행, 매회 패스키 승인)';
 const TEST_PATH=/^tests(\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}){0,8}$/;
 const PYTEST_EXPR=/^[A-Za-z0-9_ ()[\].:-]{1,200}$/;
-const PYTEST_FLAG=/^(-r[fEsxXpPaA]{1,10}|-q{1,2}|-v{1,2}|-x|--exitfirst|--strict-markers|--tb=(short|long|line|native|no|auto)|--durations=\d{1,3}|--maxfail=\d{1,4}|--color=(yes|no|auto))$/;
+const PYTEST_FLAG=/^(-r[fEsxXpPaA]{1,10}|-q{1,2}|-v{1,2}|-x|--exitfirst|--strict-markers|--continue-on-collection-errors|--tb=(short|long|line|native|no|auto)|--durations=\d{1,3}|--maxfail=\d{1,4}|--color=(yes|no|auto))$/;
+// Only the cache plugin may be switched off: -p no:skipping would disable SALPION's real-model and cloud-egress gates.
+const PLUGINS_OFF=Object.freeze(['no:cacheprovider']);
 function pytestArgsOk(a){
   if(!Array.isArray(a)||a.length>80||!a.every(x=>typeof x==='string'&&x.length<=220))return false;
   for(let i=0;i<a.length;){
     const x=a[i],next=a[i+1];
-    if(x==='-p'&&typeof next==='string'&&/^no:[a-z][a-z0-9_.-]{0,40}$/.test(next))i+=2;
+    if(x==='-p'&&PLUGINS_OFF.includes(next))i+=2;
     else if((x==='-k'||x==='-m')&&typeof next==='string'&&PYTEST_EXPR.test(next))i+=2;
     else if(x.startsWith('--ignore=')&&TEST_PATH.test(x.slice('--ignore='.length)))i+=1;
     else if(PYTEST_FLAG.test(x))i+=1;
@@ -209,8 +215,12 @@ export function validateSalpionShard(p){
   const args=s.pytest_args??[];
   if(!pytestArgsOk(args))fail();
   if((p.python??'3.12')!=='3.12'||(p.venv??SALPION_VENV)!==SALPION_VENV)fail();
-  const list=(v,allowed)=>{const x=v??[...allowed];if(!Array.isArray(x)||!x.every(y=>typeof y==='string'&&allowed.includes(y))||new Set(x).size!==x.length)fail();return [...x];};
-  const extras=list(p.extras,SALPION_EXTRAS),deps=list(p.test_only_deps,SALPION_DEPS);
+  const list=(v,allowed,alias={})=>{
+    const x=Array.isArray(v)?v.map(y=>typeof y==='string'&&Object.hasOwn(alias,y)?alias[y]:y):v??[...allowed];
+    if(!Array.isArray(x)||!x.every(y=>typeof y==='string'&&allowed.includes(y))||new Set(x).size!==x.length)fail();
+    return [...x];
+  };
+  const extras=list(p.extras,SALPION_EXTRAS),deps=list(p.test_only_deps,SALPION_DEPS,SALPION_DEP_ALIAS);
   if(!extras.includes('dev'))fail();  // pytest itself
   const env=p.env??SALPION_ENV;
   if(!isObj(env)||!Object.entries(env).every(([k,v])=>Object.hasOwn(SALPION_ENV,k)&&SALPION_ENV[k]===v))fail();
@@ -219,43 +229,57 @@ export function validateSalpionShard(p){
   exactKeys(l,['timeout_s','max_threads','max_rss_mib','pause_on_memory_pressure'],[]);
   const limits={timeout_s:intIn(l.timeout_s??3600,60,7200),max_threads:intIn(l.max_threads??4,1,8),max_rss_mib:intIn(l.max_rss_mib??8192,1024,16384),
     pause_on_memory_pressure:l.pause_on_memory_pressure??'warn'};
-  if(!['warn','critical'].includes(limits.pause_on_memory_pressure))fail();
+  // SALPION's contract pauses at the warning level; critical pressure stops the run. Not a requester's choice.
+  if(limits.pause_on_memory_pressure!=='warn')fail();
   return {repo:SALPION_REPO,commit:p.commit,shard:{id:s.id,paths:[...s.paths],pytest_args:[...args]},python:'3.12',venv:SALPION_VENV,
     extras,test_only_deps:deps,env:Object.fromEntries(Object.keys(SALPION_ENV).filter(k=>Object.hasOwn(env,k)).map(k=>[k,env[k]])),limits};
 }
+const salpionRuntime=p=>Math.min(14400,7200+p.limits.timeout_s);
 function salpionLines(p,until){
   const s=p.shard,l=p.limits,ign=s.pytest_args.filter(a=>a.startsWith('--ignore=')),opts=s.pytest_args.filter(a=>!a.startsWith('--ignore='));
+  const run=salpionRuntime(p);
   return ['SALPION 회귀시험 분할 "'+s.id+'" — 저장소 youthofdnation/rian-vision-reliability, 커밋 '+p.commit,
     '시험 경로 '+s.paths.length+'개: '+s.paths.slice(0,6).join(', ')+(s.paths.length>6?' 외 '+(s.paths.length-6)+'개':'')+
       (ign.length?' · 제외 '+ign.length+'개':'')+(opts.length?' · pytest 옵션 '+opts.join(' '):''),
+    '⚠ 이 커밋의 시험 코드가 이 Mac에서 실행됨: macOS 샌드박스 안에서만 (RIAN 에이전트·키체인·SSH·Git·클라우드 자격 증명 읽기 금지, 쓰기는 실행 폴더·체크아웃·임시 폴더만, 네트워크는 loopback만). 샌드박스를 쓸 수 없으면 실행하지 않음',
     '이 Mac에서만 실행 (1Q 등 운영 장치에는 배치하지 않음). ~/salpion-mac/ 아래 venv(Python 3.12)와 Chromium만 사용, 시스템 전역 설치 없음',
     '코드: Mac에 이미 있는 GitHub 접근으로 이 저장소의 이 커밋만 받음 (experiments/의 이미지·영상과 모델 가중치는 받지 않음), git이 커밋 SHA 검증',
-    '의존성: pyproject 선택 묶음 '+p.extras.join(', ')+(p.test_only_deps.length?' + '+p.test_only_deps.join(', '):'')+' (PyPI 휠만)'+
-      (p.test_only_deps.includes('playwright==1.60.0')?', Playwright Chromium':'')+' — 준비 단계에만 네트워크, 시험 중에는 loopback만',
-    'Mac에 Python 3.12가 없으면 고정 빌드(python-build-standalone 3.12.16, SHA-256 고정)를 ~/salpion-mac/python에 받음',
-    '자원: 스레드 '+l.max_threads+'개·낮은 우선순위, RAM 예약 '+l.max_rss_mib+' MiB(넘으면 중단), 시작 시 여유 '+(l.max_rss_mib+8192)+' MiB 필요, 메모리 압력 '+
-      (l.pause_on_memory_pressure==='warn'?'경고':'위험')+' 이상이거나 여유 4 GiB 미만이면 일시정지 후 대기(최대 30분), 시험 최대 '+Math.round(l.timeout_s/60)+'분',
-    '결과: 시험별 결과(JUnit), 소요 시간, 실행 환경(env-manifest), 최대 RSS를 작업 결과로 반환, 전체 파일은 Mac ~/salpion-mac/runs/<작업 ID>/에 보관, 자동 재실행 없음',
+    '의존성: pyproject 선택 묶음 '+p.extras.join(', ')+(p.test_only_deps.length?' + '+p.test_only_deps.join(', '):'')+' (PyPI 휠만, Mac 사용자 pip 설정 무시)'+
+      (p.test_only_deps.includes('playwright==1.60.0')?', Playwright Chromium':'')+' — 준비 단계에만 네트워크',
+    'Mac에 Python 3.12가 없으면 고정 빌드(python-build-standalone 3.12.16, SHA-256 고정)를 ~/salpion-mac/python에 받음 · 첫 준비 때 디스크 쓰기 약 2 GB',
+    '자원: 스레드 '+l.max_threads+'개·낮은 우선순위, RAM 예약 '+l.max_rss_mib+' MiB(브라우저 포함 프로세스 트리 합계, 넘으면 중단), 시작 조건 여유 '+(l.max_rss_mib+8192)+
+      ' MiB·CPU 80% 이하·메모리 압력 정상, 압력 경고나 여유 4 GiB 미만이면 일시정지(합계 최대 30분), 압력 위험이면 중단',
+    '시간: 시험 최대 '+Math.round(l.timeout_s/60)+'분, 작업 전체 최대 '+Math.floor(run/3600)+'시간 '+Math.round(run%3600/60)+'분(준비·대기 포함)',
+    '결과: 시험별 결과·생략 사유, 소요 시간, 실행 환경(env-manifest), 최대 RSS를 작업 결과로 반환 (크면 통과 외 시험 + 통과 수·해시), 전체 파일은 Mac ~/salpion-mac/runs/<작업 ID>/에 보관, 자동 재실행 없음',
     '공공 CCTV·AI-Hub 데이터·운영 비밀은 보내지 않음, 시험 영상은 시험 코드가 만드는 합성 영상뿐',
-    '권한 기간: '+new Date(until*1000).toISOString().slice(0,16).replace('T',' ')+' UTC까지 · 매회 패스키 승인 (반복 승인 불가)'];
+    '권한 기간: '+new Date(until*1000).toISOString().slice(0,16).replace('T',' ')+' UTC까지 (승인·시작 때도 확인) · 매회 패스키 승인 (반복 승인 불가)'];
 }
 /** dev.test_shard with the SALPION repo form enabled for `devices` until `until` (epoch seconds). */
 function devTestKind(base,devices,until,clock){
   const repoForm=p=>isObj(p)&&Object.hasOwn(p,'repo');
   return {...base,maxRuntimeSeconds:14400,
+    // Heartbeats keep extending it; a short network gap must not cancel a multi-hour shard.
+    leaseSeconds:600,
+    salpion:true,
     validate(p,deviceId){
-      if(!repoForm(p))return base.validate(p);
+      // On the enabled Mac only the SALPION form: the suite form there would bring password approval and grants back.
+      if(!repoForm(p)){if(devices.includes(deviceId))throw Error('DEV_TEST_REPO_FORM_ONLY');return base.validate(p);}
       if(!devices.includes(deviceId))throw Error('DEV_TEST_DEVICE_NOT_ALLOWED');
       if(Math.floor(clock()/1000)>=until)throw Error('DEV_TEST_PERMISSION_EXPIRED');
       return validateSalpionShard(p);
     },
     labelFor:p=>repoForm(p)?SALPION_LABEL:base.label,
     describe:p=>repoForm(p)?salpionLines(p,until):base.describe(p),
-    // Setup (code, Python, packages, Chromium) up to ~1 h, memory waits up to 2 x 30 min, then the tests.
-    runtimeFor:p=>repoForm(p)?Math.min(14400,7200+p.limits.timeout_s):base.maxRuntimeSeconds,
+    // Setup (code, Python, packages, Chromium) up to ~1 h, waits and pauses up to 2 x 30 min, then the tests.
+    runtimeFor:p=>repoForm(p)?salpionRuntime(p):base.maxRuntimeSeconds,
     ramFor:p=>repoForm(p)?p.limits.max_rss_mib:base.ramMiB,
     passkeyOnlyFor:p=>repoForm(p),
-    grantableFor:p=>!repoForm(p)&&base.grantable===true};
+    grantableFor:p=>!repoForm(p)&&base.grantable===true,
+    // One SALPION shard open per device (the Mac runs one at a time); maintenance and worker control go first.
+    lockGroupFor:p=>repoForm(p)?'salpion-qa':base.lockGroup,
+    priorityFor:p=>repoForm(p)?-50:null,
+    // The permission window holds at approval and at dispatch too, not only when the job is requested.
+    expiredFor:p=>repoForm(p)&&Math.floor(clock()/1000)>=until};
 }
 
 /**

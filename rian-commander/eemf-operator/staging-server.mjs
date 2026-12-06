@@ -82,8 +82,10 @@ export function stagingConfigFromEnv(env){
     if(!Array.isArray(devices)||!devices.length||!devices.every(d=>typeof d==='string'))throw Error('INVALID_DEV_TEST_DEVICES');
     if(!cfg.fleetPolicy||!cfg.macOwnerCenterDevice||devices.some(d=>d!==cfg.macOwnerCenterDevice))throw Error('DEV_TEST_REQUIRES_OWNER_CENTER_DEVICE');
     const now=Date.now();
-    if(!/^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?Z$/.test(env.RIAN_STAGE_DEV_TEST_UNTIL||'')||!Number.isFinite(until)||until<=now||until>now+30*86400_000)
+    if(!/^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?Z$/.test(env.RIAN_STAGE_DEV_TEST_UNTIL||'')||!Number.isFinite(until)||until>now+30*86400_000)
       throw Error('INVALID_DEV_TEST_UNTIL');
+    // After the end time the switch simply stays off: a restart must not take the whole service down.
+    if(until<=now){cfg.devTestExpired=true;return cfg;}
     for(const id of devices){
       const member=cfg.fleetPolicy.devices?.find(d=>d.id===id);
       if(!member||member.status!=='ACTIVE'||!Array.isArray(member.allowedKinds)||!Array.isArray(member.dataClasses))throw Error('DEV_TEST_DEVICE_NOT_ACTIVE');

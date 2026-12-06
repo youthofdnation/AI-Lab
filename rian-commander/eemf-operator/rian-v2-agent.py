@@ -81,7 +81,10 @@ def load_config(path):
             raise SystemExit("CONFIG_MISSING_" + key.upper())
     if not set(cfg["allowed_kinds"]) <= KNOWN_KINDS:
         raise SystemExit("CONFIG_UNKNOWN_KIND")
-    if set(cfg["allowed_kinds"]) & FLEET_KINDS:
+    # On a Mac, dev.test_shard alone needs no fleet section: its SALPION repo form refuses every OS but macOS (so never
+    # 1Q, the PC the denylist exists for), and its suite form needs this PC's own fleet.test_suites to do anything.
+    needs_denylist = (set(cfg["allowed_kinds"]) & FLEET_KINDS) - ({"dev.test_shard"} if sys.platform == "darwin" else set())
+    if needs_denylist:
         f = cfg.get("fleet")
         # Fleet work needs this PC's own copy of the denylist: fail closed without one.
         if not isinstance(f, dict) or not isinstance(f.get("denied_hosts"), list) or not f["denied_hosts"]:
@@ -221,7 +224,11 @@ def run_job(job_dir, cfg, config_path=None):
                 if hold:
                     output = hold
                 elif salpion:
-                    output = fleet.salpion_shard(params, job["jobId"], progress, cancelled)
+                    try:
+                        secrets = [device_token(cfg)]  # never echoed back, whatever the tests print
+                    except SystemExit:
+                        secrets = []
+                    output = fleet.salpion_shard(params, job["jobId"], progress, cancelled, deadline=deadline, secrets=secrets)
                 elif job["kind"] in AI_WORKER_KINDS:
                     if job["kind"] == "salpion.worker.status":
                         output = ai_worker.status(f)

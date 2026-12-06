@@ -111,6 +111,8 @@ export class LongJobQueue {
   #passkeyOnly(kind,params){return typeof kind.passkeyOnlyFor==='function'?kind.passkeyOnlyFor(params)===true:kind.passkeyOnly===true;}
   #runtime(kind,params){return typeof kind.runtimeFor==='function'?Math.min(kind.maxRuntimeSeconds,kind.runtimeFor(params)):kind.maxRuntimeSeconds;}
   #label(kind,params){return typeof kind.labelFor==='function'&&params?kind.labelFor(params):kind.label;}
+  #lockGroup(kind,params){return typeof kind.lockGroupFor==='function'?kind.lockGroupFor(params):kind.lockGroup;}
+  #expired(kind,params){return typeof kind.expiredFor==='function'&&kind.expiredFor(params)===true;}
   #ownedRow(actor,jobId){
     this.#directory.assertOwner(actor);
     if(typeof jobId!=='string'||!UUID.test(jobId))throw Error('JOB_NOT_FOUND');
@@ -159,7 +161,10 @@ export class LongJobQueue {
     const units=typeof spec.workUnits==='function'?spec.workUnits(params):n(r.workUnits,1,1,1_000_000);
     // Memory: the kind's own need is the floor, so a caller cannot squeeze heavy work onto a PC by understating it.
     const ramMiB=Math.max(spec.ramMiB||0,typeof spec.ramFor==='function'?spec.ramFor(params):0,n(r.ramMiB,0,0,1<<20));
-    return {priority:n(r.priority,0,-100,100),needsGpu,cpu:n(r.cpu,1,1,256),ramMiB,vramMiB:n(r.vramMiB,needsGpu?512:0,0,1<<18),dataClass,workUnits:units};
+    // A kind may cap the priority (SALPION shards stay behind maintenance and control jobs, whatever the caller asks).
+    const cap=typeof spec.priorityFor==='function'?spec.priorityFor(params):null;
+    const priority=typeof cap==='number'?Math.min(cap,n(r.priority,cap,-100,100)):n(r.priority,0,-100,100);
+    return {priority,needsGpu,cpu:n(r.cpu,1,1,256),ramMiB,vramMiB:n(r.vramMiB,needsGpu?512:0,0,1<<18),dataClass,workUnits:units};
   }
   /** Not-yet-terminal fleet jobs with what they reserve (for placement). */
   fleetActive(actor){
@@ -243,8 +248,9 @@ export class LongJobQueue {
           return {...this.#summary(old,{withResult:false}),deduplicated:true};
         }
       }
-      const active=spec.lockGroup
-        ?db.prepare(`SELECT * FROM long_jobs WHERE tenant=? AND device=? AND lock_group=? AND state IN (${placeholder(ACTIVE.length)}) ORDER BY created LIMIT 1`).get(actor.tenantId,deviceId,spec.lockGroup,...ACTIVE)
+      const lockGroup=this.#lockGroup(spec,safe);
+      const active=lockGroup
+        ?db.prepare(`SELECT * FROM long_jobs WHERE tenant=? AND device=? AND lock_group=? AND state IN (${placeholder(ACTIVE.length)}) ORDER BY created LIMIT 1`).get(actor.tenantId,deviceId,lockGroup,...ACTIVE)
         :db.prepare(`SELECT * FROM long_jobs WHERE tenant=? AND device=? AND spec_sha=? AND state IN (${placeholder(ACTIVE.length)}) ORDER BY created LIMIT 1`).get(actor.tenantId,deviceId,specSha,...ACTIVE);
       if(active){
         if(active.spec_sha===specSha)return {...this.#summary(active,{withResult:false}),deduplicated:true};
@@ -261,7 +267,7 @@ export class LongJobQueue {
       let queueDeadline=grant?now+this.#limits.queueTtlSeconds:null;
       if(grant && kind==='storage.inventory')queueDeadline=Math.min(queueDeadline,grant.expires);
       db.prepare('INSERT INTO long_jobs(id,tenant,owner,client_ref,request_key,spec_sha,device,kind,lock_group,params_cipher,params_iv,params_tag,state,grant_id,created,approval_expires,queue_deadline,approved_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
-        .run(id,actor.tenantId,actor.id,clientRef,requestKey||null,specSha,deviceId,kind,spec.lockGroup,enc.cipher,enc.iv,enc.tag,state,grant?grant.id:null,now,
+        .run(id,actor.tenantId,actor.id,clientRef,requestKey||null,specSha,deviceId,kind,lockGroup,enc.cipher,enc.iv,enc.tag,state,grant?grant.id:null,now,
           grant?null:now+this.#limits.approvalTtlSeconds,queueDeadline,grant?now:null);
       if(fl)db.prepare('INSERT INTO fleet_jobs(job_id,priority,needs_gpu,cpu,ram_mib,vram_mib,data_class,work_units) VALUES(?,?,?,?,?,?,?,?)')
         .run(id,fl.priority,fl.needsGpu?1:0,fl.cpu,fl.ramMiB,fl.vramMiB,fl.dataClass,fl.workUnits);
@@ -284,7 +290,7 @@ export class LongJobQueue {
     const kind=this.#kinds.get(j.kind),params=this.#params(j);
     return {jobId:j.id,tenantId:j.tenant,ownerId:j.owner,device:j.device,kind:j.kind,label:this.#label(kind,params),lines:kind.describe(params),params,
       state:j.state,approvalExpiresAt:j.approval_expires,maxRuntimeSeconds:this.#runtime(kind,params),grantable:this.#grantAllowed(j,kind,params),
-      passkeyOnly:this.#passkeyOnly(kind,params),lockGroup:kind.lockGroup};
+      passkeyOnly:this.#passkeyOnly(kind,params),lockGroup:this.#lockGroup(kind,params)};
   }
   /**
    * The approval HTTP handler calls this only after verifying the tenant owner's
@@ -302,6 +308,7 @@ export class LongJobQueue {
       if(j.state!=='AWAITING_APPROVAL')throw Error('APPROVAL_NOT_PENDING');
       const kind=this.#kinds.get(j.kind);
       if(this.#passkeyOnly(kind,this.#params(j))&&method!=='passkey')throw Error('PASSKEY_APPROVAL_REQUIRED');
+      if(this.#expired(kind,this.#params(j)))throw Error('DEV_TEST_PERMISSION_EXPIRED');
       let grantId=null;
       if(grant!==null){
         if(!this.#grantAllowed(j,kind))throw Error('GRANT_NOT_ALLOWED_FOR_KIND');
@@ -407,8 +414,15 @@ export class LongJobQueue {
           return {job:null};
         }
       }
+      const params=this.#params(j);
+      if(this.#expired(kind,params)){
+        // Approved inside the permission window but not started before its end: closed, never dispatched.
+        db.prepare("UPDATE long_jobs SET state='CANCELLED',finished=? WHERE id=? AND state='QUEUED'").run(now,j.id);
+        this.#audit(j,'system','LONG_JOB_PERMISSION_EXPIRED');
+        return {job:null};
+      }
       const token=randomBytes(32).toString('base64url');
-      const params=this.#params(j),runtime=this.#runtime(kind,params);
+      const runtime=this.#runtime(kind,params);
       const changed=db.prepare("UPDATE long_jobs SET state='RUNNING',started=?,run_deadline=?,lease_sha=?,lease_until=?,heartbeat_at=? WHERE id=? AND state='QUEUED'")
         .run(now,now+runtime,sha(token),now+kind.leaseSeconds,now,j.id);
       if(changed.changes!==1)throw Error('JOB_CLAIM_CONFLICT');

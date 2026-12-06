@@ -49,10 +49,24 @@ jobs:
           python tenant-artifact-agent.test.py -v
           python rian_maintenance.test.py -v
           python install-maintenance-macos.test.py -v
-      - name: SALPION QA shard runner with a synthetic repository (POSIX runs the real runner)
+      - name: SALPION QA shard runner with a synthetic repository (POSIX runs the real runner, macOS inside sandbox-exec)
         if: always()
         working-directory: rian-commander/eemf-operator
         run: python rian_salpion_qa.test.py -v
+
+  salpion-sandbox-browser:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Real Playwright Chromium inside the SALPION test sandbox profile
+        working-directory: rian-commander/eemf-operator
+        run: |
+          python -m pip install --disable-pip-version-check playwright==1.60.0
+          python salpion-sandbox-browser.check.py
 
   process-e2e:
     strategy:

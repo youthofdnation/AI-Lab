@@ -42,12 +42,12 @@ REPO = "youthofdnation/AI-Lab"
 BASE_PATH = "rian-commander/eemf-operator"
 # SHA-256 (LF text) of the reviewed files at the release commit.
 FILES = {
-    "rian-v2-agent.py": "87141e06962c114111b8c827e6b8a7211a9b08a9fb77755fa16dccefa0fae798",
+    "rian-v2-agent.py": "577b26e442bcd71cddb123cd814e3033a2d9a4ca7dd646e9babf866033e9d0dd",
     "rian_maintenance.py": "81a27f4ce31fbfeeb3d66453afbf1f2a146f7e65c0eefc90d435db36368ff8ab",
     "rian_mail_index.py": "03c8607d195285ab050bca3093f522f336d5b55b26cc1f83058575d08c1f8878",
     "tenant-artifact-agent.py": "01934c2dd9d8be560aa43a16b812497d617ec666361c1c8ec37be41ec1e6eab9",
     "storage_inventory.py": "b6590d3f894523b91b1c7cb3b4019fc3880ecb395861f6adc66ca51c03ac3904",
-    "rian_fleet_tasks.py": "112d6b6b4a20361f5ca13c69ca6d0dfcae1c8e85fe7277f1c7f4ddf2720fa303",
+    "rian_fleet_tasks.py": "f53ac2bf742ab7eefd73cbbf9a08d169949b77baded47b779c6b202667bac0c0",
     "rian_ai_worker.py": "a59c82835ad73a9a86dcbe1170976af60cf7415d08e7c6079392f8863dd3fc15",
     "youngmin_qlora_measure.py": "81c33c06cef8d3342338e2e4ae9ed737258b196fef1a8497e7c135ea01ed54d5",
 }
