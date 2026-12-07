@@ -83,7 +83,8 @@ Youngmin R11 실제 자원 제어 검증이 멈춰 있다. 원인은 세 가지�
    python install-v2-agent-windows.py --profile research install --device DESKTOP-EEMFO3L --relay https://<V2 Mac Stage 주소> --commit <커밋> --model gemma3:4b-it-qat
    ```
    - 출력의 `token_sha256`과 `register_on_server`를 서버 등록에 쓴다. 토큰 자체는 출력되지 않는다.
-   - Ollama 모델 폴더나 실행 파일이 기본 위치가 아니면 `--models-dir`, `--ollama-exe`를 준다.
+   - 모델 폴더는 `--models-dir` → 사용자 환경 변수 `OLLAMA_MODELS` → `%USERPROFILE%\.ollama\models` 순서로 정한다. 실행 파일이 기본 위치가 아니면 `--ollama-exe`를 준다.
+   - EEM의 `%USERPROFILE%\.ollama`에는 `models` 폴더가 없다(2026-12-07 읽기 전용 확인). 인벤토리의 `ollama.models_dir`와 `service_models`(PC의 Ollama 서비스가 아는 모델과 digest, GET 조회만)로 실제 위치와 이름을 먼저 확인한다.
 2. **서버 등록 (Mac Stage 재배포, 별도 승인)**
    - `RIAN_STAGE_PRINCIPALS_JSON`, `RIAN_STAGE_DEVICES_JSON`: `register_on_server`의 `principal`, `device`를 추가한다.
    - `RIAN_STAGE_FLEET_POLICY_JSON`:
@@ -106,6 +107,11 @@ Youngmin R11 실제 자원 제어 검증이 멈춰 있다. 원인은 세 가지�
    6. 세 번째 요청은 승인을 다시 요구하고, EEM은 `R11_SCOPE_EXHAUSTED`로 거부한다.
 
 ## 4. 한계와 미검증
+
+- **EEM에서 미리 확인한 사실 (읽기 전용 Fleet 조회, 2026-12-07):**
+  - GPU: NVIDIA GeForce RTX 3070 Laptop GPU, 8,192 MiB, 드라이버 572.83 (2026-12-03 기록)
+  - Python: 기본 `python` 3.11.9, 3.13도 설치. CI가 3.11과 3.13에서도 연구 에이전트를 시험한다.
+  - Ollama 앱은 설치돼 있으나 기본 모델 폴더는 없다. Gemma 3 4B의 실제 위치는 인벤토리로 확인한다.
 
 - **실제 EEM에서는 아직 아무것도 실행하지 않았다.** 시험은 합성 모델 저장소와 대역 Ollama 서버로 했다.
   - 대역 서버도 실제 별도 프로세스이고, 하위 프로세스까지 트리째 종료되는지 확인했다.

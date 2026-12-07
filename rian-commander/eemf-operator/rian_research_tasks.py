@@ -55,9 +55,12 @@ def settings(cfg):
     pin = r.get("model_sha256")
     if pin is not None and not (isinstance(pin, str) and HEX64.fullmatch(pin)):
         raise ResearchError("RESEARCH_NOT_CONFIGURED")
-    models = Path(r.get("models_dir") or (Path.home() / ".ollama" / "models"))
-    return {"model": r["model"], "model_sha256": pin, "models_dir": models, "ollama_exe": r.get("ollama_exe"),
-            "state": Path(cfg["state_dir"]) / "research"}
+    # Where Ollama keeps models: this PC's setting, else the user's OLLAMA_MODELS (Ollama's own override), else its default.
+    env_dir = os.environ.get("OLLAMA_MODELS")
+    source = "config" if r.get("models_dir") else "OLLAMA_MODELS" if env_dir else "default"
+    models = Path(r.get("models_dir") or env_dir or (Path.home() / ".ollama" / "models"))
+    return {"model": r["model"], "model_sha256": pin, "models_dir": models, "models_dir_source": source,
+            "ollama_exe": r.get("ollama_exe"), "state": Path(cfg["state_dir"]) / "research"}
 
 
 def ollama_exe(s):
@@ -220,11 +223,18 @@ def inventory(cfg, progress):
     ai = [{"pid": r["pid"], "name": r["name"], "owner": who.get(r["pid"]), "started": r["started"]} for r in ai_rows]
     exe = ollama_exe(s)
     version = (fleet._run([exe, "--version"], timeout=20) or "").strip() if exe else None
+    # The PC's own Ollama service: read-only GETs (its version and the models it knows, with their digests); a model
+    # kept outside the folder above still shows here, and its digest is the value to pin.
+    service, service_models = None, None
     try:
-        with urllib.request.urlopen("http://127.0.0.1:11434/api/version", timeout=3) as r:
-            service = json.loads(r.read(4096).decode("utf-8")).get("version")
-    except (OSError, ValueError):
-        service = None
+        service = _get("http://127.0.0.1:11434/api/version", timeout=3).get("version")
+        tags = _get("http://127.0.0.1:11434/api/tags", timeout=10).get("models") or []
+        service_models = [{"model": str(m.get("name") or m.get("model") or "")[:80], "digest": str(m.get("digest") or "")[:64],
+                           "bytes": m.get("size"), "pinned": s["model"] in (m.get("name"), m.get("model")),
+                           "quantization": str((m.get("details") or {}).get("quantization_level") or "")[:20] or None}
+                          for m in tags[:60] if isinstance(m, dict)]
+    except (OSError, ValueError, AttributeError):
+        pass
     models = list_models(s["models_dir"])
     for m in models:
         m["pinned"] = m["model"] == s["model"]
@@ -236,8 +246,9 @@ def inventory(cfg, progress):
             "ram": {k: mem.get(k) for k in ("total_mib", "available_mib", "commit_pct", "pressure", "pressure_reasons")},
             "gpus": (g or {}).get("gpus"), "gpu_processes": gpu_procs,
             "python": {"agent": "%d.%d.%d" % sys.version_info[:3], "executable_dir": str(Path(sys.executable).parent.name)},
-            "ollama": {"cli": version, "service_on_11434": service, "models_dir_present": s["models_dir"].is_dir()},
-            "models": models, "pinned_model": s["model"], "pinned_sha256": s["model_sha256"],
+            "ollama": {"cli": version, "service_on_11434": service, "models_dir": str(s["models_dir"]),
+                       "models_dir_source": s["models_dir_source"], "models_dir_present": s["models_dir"].is_dir()},
+            "models": models, "service_models": service_models, "pinned_model": s["model"], "pinned_sha256": s["model_sha256"],
             "research_and_ops_processes": ai[:80], "r11_scope": scope_state(data), "r11_active": bool(active)}
 
 

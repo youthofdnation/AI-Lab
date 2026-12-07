@@ -145,6 +145,29 @@ class Research(unittest.TestCase):
         rows = R.processes()
         self.assertIn(os.getpid(), {r["pid"] for r in rows})
         self.assertEqual(R.owners(rows, []), {})
+        # The PC's own Ollama service is only asked (GET) for its version and models; a model kept elsewhere shows there.
+        seen = []
+
+        def service(url, timeout=5):
+            seen.append(url)
+            if url.endswith("/api/version"):
+                return {"version": "0.9.9"}
+            return {"models": [{"name": MODEL, "digest": self.digest, "size": 3, "details": {"quantization_level": "Q4_0"}},
+                               {"name": "other:1b", "digest": "0" * 64, "size": 1}]}
+        with mock.patch.object(R, "_get", service):
+            out = R.inventory(self.cfg, lambda **k: None)
+        self.assertEqual(seen, ["http://127.0.0.1:11434/api/version", "http://127.0.0.1:11434/api/tags"])
+        self.assertEqual(out["ollama"]["service_on_11434"], "0.9.9")
+        self.assertEqual([(m["model"], m["digest"], m["pinned"], m["quantization"]) for m in out["service_models"]],
+                         [(MODEL, self.digest, True, "Q4_0"), ("other:1b", "0" * 64, False, None)])
+
+    def test_models_folder_follows_ollama_models_when_not_configured(self):
+        cfg = {**self.cfg, "research": {"model": MODEL}}
+        with mock.patch.dict(os.environ, {"OLLAMA_MODELS": str(self.tmp / "models")}):
+            s = R.settings(cfg)
+        self.assertEqual((s["models_dir"], s["models_dir_source"]), (self.tmp / "models", "OLLAMA_MODELS"))
+        with mock.patch.dict(os.environ, {"OLLAMA_MODELS": str(self.tmp / "elsewhere")}):
+            self.assertEqual(R.settings(self.cfg)["models_dir_source"], "config", "this PC's setting wins")
 
     def test_model_hash_with_progress_and_a_damaged_file(self):
         seen = []

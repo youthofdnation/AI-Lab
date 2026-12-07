@@ -60,6 +60,27 @@ jobs:
           python -m py_compile rian_research_tasks.py
           python rian_research.test.py -v
 
+  eem-python-versions:
+    # EEM's default python is 3.11 (3.13 is also installed): the research agent must run on both.
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.13']
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: EEM research agent, installer and V2 agent on Python ${{ matrix.python }}
+        working-directory: rian-commander/eemf-operator
+        run: |
+          python -m py_compile rian-v2-agent.py rian_research_tasks.py rian_fleet_tasks.py rian_mail_index.py tenant-artifact-agent.py install-v2-agent-windows.py
+          python rian_research.test.py -v
+          python install-v2-agent-windows.test.py -v
+          python rian-v2-agent.test.py -v
+
   salpion-sandbox-browser:
     runs-on: macos-latest
     timeout-minutes: 20

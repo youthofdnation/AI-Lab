@@ -66,7 +66,7 @@ RESEARCH_FILES = {
     "rian_mail_index.py": "03c8607d195285ab050bca3093f522f336d5b55b26cc1f83058575d08c1f8878",
     "tenant-artifact-agent.py": "01934c2dd9d8be560aa43a16b812497d617ec666361c1c8ec37be41ec1e6eab9",
     "rian_fleet_tasks.py": "f53ac2bf742ab7eefd73cbbf9a08d169949b77baded47b779c6b202667bac0c0",
-    "rian_research_tasks.py": "017aeeaa9cab65c2529e31b16508ad1ed42e6a8d63237c4ce2f3112dbc86604c",
+    "rian_research_tasks.py": "d85c47b0ca6a9a52b927bccd9177786eb1bcc7d1547de746fd89c6f4de838dc5",
 }
 RESEARCH_KINDS = ["research.inventory", "research.model_hash", "youngmin.r11"]
 MODEL = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}(:[a-z0-9][a-z0-9._-]{0,63})?")
