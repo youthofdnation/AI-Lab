@@ -36,6 +36,8 @@ const ACTIVE=['AWAITING_APPROVAL','QUEUED','RUNNING','CANCEL_REQUESTED'];
 const RUNNING=['RUNNING','CANCEL_REQUESTED'];
 const OUTCOMES={SUCCEEDED:'SUCCEEDED',FAILED:'FAILED',CANCELLED:'CANCELLED',TIMED_OUT:'TIMED_OUT',INTERRUPTED:'INTERRUPTED'};
 const TERMINAL=new Set(['SUCCEEDED','FAILED','CANCELLED','TIMED_OUT','INTERRUPTED','APPROVAL_CANCELLED','APPROVAL_EXPIRED','EXPIRED','UNKNOWN_DO_NOT_RETRY']);
+/** The owner's approval modes for one device (unified approval). No stored mode: grants apply as before. */
+export const APPROVAL_MODES=Object.freeze(['ASK','AUTO','DENY']);
 export const LONG_JOB_LIMITS=Object.freeze({approvalTtlSeconds:900,queueTtlSeconds:21600,bootGraceSeconds:180,maxOpenPerDevice:5,maxResultBytes:100000,onlineSeconds:60,lateResultSeconds:86400,grantMaxMinutes:1440,grantMaxRuns:50,mailBodyRetentionSeconds:3600});
 const placeholder=(n)=>Array(n).fill('?').join(',');
 
@@ -231,6 +233,8 @@ export class LongJobQueue {
     this.#directory.assertOwner(actor);
     if(this.#fleet&&this.#fleet.isDenied(deviceId))throw Error('DEVICE_DENIED');
     this.#directory.assertDevice(actor.tenantId,deviceId);
+    const mode=this.approvalMode(actor.tenantId,deviceId);
+    if(mode==='DENY')throw Error('OWNER_POLICY_DENY');
     if(!this.#kindAllowed(deviceId,kind))throw Error(this.#fleet&&this.#fleet.ids().includes(deviceId)&&this.#fleet.device(deviceId).status==='QUARANTINED'?'DEVICE_QUARANTINED':'KIND_NOT_ALLOWED_FOR_DEVICE');
     if(requestKey!==undefined&&requestKey!==null&&(typeof requestKey!=='string'||!KEY.test(requestKey)))throw Error('INVALID_REQUEST_KEY');
     if(clientRef!==null&&(typeof clientRef!=='string'||!/^[a-f0-9]{16,64}$/.test(clientRef)))throw Error('INVALID_CLIENT_REF');
@@ -259,8 +263,10 @@ export class LongJobQueue {
       const open=db.prepare(`SELECT COUNT(*) AS n FROM long_jobs WHERE tenant=? AND device=? AND state IN (${placeholder(ACTIVE.length)})`).get(actor.tenantId,deviceId,...ACTIVE).n;
       if(open>=this.#limits.maxOpenPerDevice)throw Error('QUEUE_FULL');
       const id=randomUUID();
-      const grant=(typeof spec.grantableFor==='function'?spec.grantableFor(safe)===true:spec.grantable)?db.prepare("SELECT * FROM long_job_grants WHERE tenant=? AND owner=? AND device=? AND kind=? AND spec_sha=? AND state='ACTIVE' AND expires>? AND runs_left>0 ORDER BY expires LIMIT 1")
-        .get(actor.tenantId,actor.id,deviceId,kind,specSha,now):null;
+      // Always Ask pauses standing grants (they stay, and apply again in Auto). A grant made in the permission
+      // center is bound to the OAuth client whose request it approved.
+      const grant=mode!=='ASK'&&(typeof spec.grantableFor==='function'?spec.grantableFor(safe)===true:spec.grantable)?db.prepare("SELECT * FROM long_job_grants WHERE tenant=? AND owner=? AND device=? AND kind=? AND spec_sha=? AND state='ACTIVE' AND expires>? AND runs_left>0 AND (client_ref IS NULL OR client_ref=?) ORDER BY expires LIMIT 1")
+        .get(actor.tenantId,actor.id,deviceId,kind,specSha,now,clientRef):null;
       const row={id,tenant:actor.tenantId};
       const enc=this.#store.encrypt(Buffer.from(JSON.stringify(safe),'utf8'),this.#aad('params',row));
       const state=grant?'QUEUED':'AWAITING_APPROVAL';
@@ -290,13 +296,16 @@ export class LongJobQueue {
     const kind=this.#kinds.get(j.kind),params=this.#params(j);
     return {jobId:j.id,tenantId:j.tenant,ownerId:j.owner,device:j.device,kind:j.kind,label:this.#label(kind,params),lines:kind.describe(params),params,
       state:j.state,approvalExpiresAt:j.approval_expires,maxRuntimeSeconds:this.#runtime(kind,params),grantable:this.#grantAllowed(j,kind,params),
-      passkeyOnly:this.#passkeyOnly(kind,params),lockGroup:this.#lockGroup(kind,params)};
+      passkeyOnly:this.#passkeyOnly(kind,params),lockGroup:this.#lockGroup(kind,params),mode:this.approvalMode(j.tenant,j.device),clientRef:j.client_ref};
   }
   /**
    * The approval HTTP handler calls this only after verifying the tenant owner's
    * password, the permission center only after a fresh passkey assertion (method 'passkey').
    * `approver` is {tenantId, ownerId} from that verification, never from the request body.
    * Kinds marked passkeyOnly (agent self-maintenance) refuse every other approval method.
+   * method 'owner_click': an approve button in a live owner session of the permission center.
+   * A device in Deny mode takes no approval; in Always Ask no standing grant is created.
+   * grant.clientBound: the grant applies only to requests of the same OAuth client (client_ref).
    */
   approve({approver,jobId,grant=null,method=null}){
     if(!approver||typeof approver.tenantId!=='string'||typeof approver.ownerId!=='string')throw Error('ACCESS_DENIED');
@@ -307,20 +316,24 @@ export class LongJobQueue {
       if(!j||j.tenant!==approver.tenantId||j.owner!==approver.ownerId)throw Error('JOB_NOT_FOUND');
       if(j.state!=='AWAITING_APPROVAL')throw Error('APPROVAL_NOT_PENDING');
       const kind=this.#kinds.get(j.kind);
+      const mode=this.approvalMode(j.tenant,j.device);
+      if(mode==='DENY')throw Error('OWNER_POLICY_DENY');
       if(this.#passkeyOnly(kind,this.#params(j))&&method!=='passkey')throw Error('PASSKEY_APPROVAL_REQUIRED');
       if(this.#expired(kind,this.#params(j)))throw Error('DEV_TEST_PERMISSION_EXPIRED');
       let grantId=null;
       if(grant!==null){
         if(!this.#grantAllowed(j,kind))throw Error('GRANT_NOT_ALLOWED_FOR_KIND');
-        const {minutes,maxRuns}=grant;
+        if(mode==='ASK')throw Error('GRANT_NEEDS_AUTO_MODE');
+        const {minutes,maxRuns}=grant,clientBound=grant.clientBound===true;
+        if(clientBound&&!j.client_ref)throw Error('GRANT_NEEDS_CLIENT');
         if(!Number.isInteger(minutes)||minutes<1||minutes>this.#limits.grantMaxMinutes||!Number.isInteger(maxRuns)||maxRuns<1||maxRuns>this.#limits.grantMaxRuns)throw Error('INVALID_GRANT');
         // A kind with an approved scope (e.g. Youngmin R11: two runs in all) caps what one approval may add.
         if(kind.grantLimit&&(maxRuns>kind.grantLimit.runs||minutes>kind.grantLimit.minutes))throw Error('GRANT_EXCEEDS_APPROVED_SCOPE');
         const dup=db.prepare("SELECT id FROM long_job_grants WHERE tenant=? AND owner=? AND device=? AND kind=? AND spec_sha=? AND state='ACTIVE' AND expires>?").get(j.tenant,j.owner,j.device,j.kind,j.spec_sha,now);
         if(dup)throw Error('GRANT_ALREADY_ACTIVE');
         grantId=randomUUID();
-        db.prepare("INSERT INTO long_job_grants(id,tenant,owner,device,kind,spec_sha,created,expires,runs_left,state) VALUES(?,?,?,?,?,?,?,?,?,'ACTIVE')")
-          .run(grantId,j.tenant,j.owner,j.device,j.kind,j.spec_sha,now,now+minutes*60,maxRuns);
+        db.prepare("INSERT INTO long_job_grants(id,tenant,owner,device,kind,spec_sha,created,expires,runs_left,state,client_ref) VALUES(?,?,?,?,?,?,?,?,?,'ACTIVE',?)")
+          .run(grantId,j.tenant,j.owner,j.device,j.kind,j.spec_sha,now,now+minutes*60,maxRuns,clientBound?j.client_ref:null);
         this.#store.audit(j.tenant,approver.ownerId,grantId,'LONG_JOB_GRANT_CREATED',now);
       }
       const changed=db.prepare("UPDATE long_jobs SET state='QUEUED',approved_at=?,queue_deadline=?,approval_expires=NULL WHERE id=? AND state='AWAITING_APPROVAL'").run(now,now+this.#limits.queueTtlSeconds,j.id);
@@ -329,6 +342,33 @@ export class LongJobQueue {
       return {jobId:j.id,state:'QUEUED',grantId};
     });
   }
+  /** The owner's deny button: closes a pending approval only (never a queued or running job). */
+  deny({actor,jobId}){
+    const j=this.#ownedRow(actor,jobId),now=this.#now();
+    if(j.owner!==actor.id)throw Error('JOB_NOT_FOUND');
+    return this.#store.transaction(()=>{
+      const done=this.#db().prepare("UPDATE long_jobs SET state='APPROVAL_CANCELLED',finished=?,approval_expires=NULL WHERE id=? AND state='AWAITING_APPROVAL'").run(now,j.id);
+      if(done.changes!==1)throw Error('APPROVAL_NOT_PENDING');
+      this.#audit(j,actor.id,'LONG_JOB_APPROVAL_DENIED');
+      return {jobId:j.id,state:'APPROVAL_CANCELLED'};
+    });
+  }
+  /** The owner's approval mode for one device: null (never chosen), ASK, AUTO or DENY. */
+  approvalMode(tenantId,deviceId){
+    return this.#db().prepare('SELECT mode FROM owner_approval_modes WHERE tenant=? AND device=?').get(tenantId,deviceId)?.mode??null;
+  }
+  /** Set by the owner in the permission center only: there is no MCP tool for it. */
+  setApprovalMode({actor,deviceId,mode}){
+    this.#directory.assertOwner(actor);
+    if(!APPROVAL_MODES.includes(mode))throw Error('INVALID_APPROVAL_MODE');
+    this.#directory.assertDevice(actor.tenantId,deviceId);
+    const now=this.#now();
+    this.#db().prepare('INSERT INTO owner_approval_modes(tenant,device,mode,owner,updated) VALUES(?,?,?,?,?) ON CONFLICT(tenant,device) DO UPDATE SET mode=excluded.mode,owner=excluded.owner,updated=excluded.updated')
+      .run(actor.tenantId,deviceId,mode,actor.id,now);
+    this.#store.audit(actor.tenantId,actor.id,deviceId,'APPROVAL_MODE_'+mode,now);
+    return {device:deviceId,mode};
+  }
+  revokeAllGrants({actor}){return this.listGrants(actor).map(g=>this.revokeGrant({actor,grantId:g.grant_id}));}
   cancel({actor,jobId}){
     const j=this.#ownedRow(actor,jobId),now=this.#now();
     if(TERMINAL.has(j.state))return this.#summary(j,{withResult:false});
@@ -353,8 +393,9 @@ export class LongJobQueue {
   listGrants(actor){
     this.#directory.assertOwner(actor);
     this.reap();
-    return this.#db().prepare("SELECT id,device,kind,created,expires,runs_left,state FROM long_job_grants WHERE tenant=? AND owner=? AND state='ACTIVE' ORDER BY expires").all(actor.tenantId,actor.id)
-      .map(g=>({grant_id:g.id,device:g.device,kind:g.kind,created_at:g.created,expires_at:g.expires,runs_left:g.runs_left,state:g.state}));
+    return this.#db().prepare("SELECT id,device,kind,created,expires,runs_left,state,client_ref FROM long_job_grants WHERE tenant=? AND owner=? AND state='ACTIVE' ORDER BY expires").all(actor.tenantId,actor.id)
+      .map(g=>({grant_id:g.id,device:g.device,kind:g.kind,created_at:g.created,expires_at:g.expires,runs_left:g.runs_left,state:g.state,
+        client_bound:!!g.client_ref,paused:this.approvalMode(actor.tenantId,g.device)==='ASK'}));
   }
   revokeGrant({actor,grantId}){
     this.#directory.assertOwner(actor);
@@ -398,6 +439,7 @@ export class LongJobQueue {
     return this.#store.transaction(()=>{
       db.prepare('INSERT INTO agent_seen(tenant,device,seen) VALUES(?,?,?) ON CONFLICT(tenant,device) DO UPDATE SET seen=excluded.seen').run(actor.tenantId,deviceId,now);
       this.#reapLocked(now,' AND tenant=? AND device=?',[actor.tenantId,deviceId]);
+      if(this.approvalMode(actor.tenantId,deviceId)==='DENY')return {job:null,held:'OWNER_POLICY_DENY'};
       const j=this.#pickQueued(actor,deviceId,now);
       if(!j)return {job:null};
       if(j.held)return {job:null,held:j.held};

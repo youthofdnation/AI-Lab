@@ -5,12 +5,19 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createHash,randomBytes} from 'node:crypto';
+import {createHash,randomBytes,generateKeyPairSync} from 'node:crypto';
+import {loadOwnerSso,issueOwnerAssertion,verifyOwnerAssertion} from './owner-sso.mjs';
 
 const ORIGIN='https://gw.example.test',PASSWORD=randomBytes(24).toString('base64url');
 const BACKEND='https://rian-commander-relay-production.up.railway.app/mcp/eemf-owner';
 const realNow=Date.now;let skew=0;Date.now=()=>realNow()+skew;
 const relayCalls=[];
+// Sign-in once: the gateway trusts a V2 permission center (STAGE) and may open it; both sides hold only their own key.
+const STAGE='https://stage.example.test';
+const ed=()=>{const k=generateKeyPairSync('ed25519');return {pub:k.publicKey.export({type:'spki',format:'der'}).toString('base64url'),key:k.privateKey.export({type:'pkcs8',format:'der'}).toString('base64url')};};
+const gwKeys=ed(),stageKeys=ed();
+const SSO_JSON=JSON.stringify({signingKey:gwKeys.key,audiences:[{origin:STAGE,accept:STAGE+'/v2/permissions/sso',label:'Mac 권한 관리센터'}],
+  trust:[{iss:STAGE,publicKey:stageKeys.pub,sub:'A/oa'}]});
 const realFetch=globalThis.fetch;
 globalThis.fetch=async(url,init={})=>{
   if(String(url)!==BACKEND)return realFetch(url,init);
@@ -21,7 +28,7 @@ globalThis.fetch=async(url,init={})=>{
 };
 let handler=null;
 globalThis.Bun={env:{RIAN_GATEWAY_PUBLIC_URL:ORIGIN,RIAN_OAUTH_SIGNING_SECRET:randomBytes(40).toString('base64url'),RIAN_OWNER_PASSWORD:PASSWORD,
-  RIAN_EEMF_BACKEND_URL:BACKEND,RIAN_EEMF_GATEWAY_TOKEN:randomBytes(40).toString('base64url'),RIAN_EEMF_APPROVAL_SECRET:randomBytes(40).toString('base64url')},
+  RIAN_EEMF_BACKEND_URL:BACKEND,RIAN_EEMF_GATEWAY_TOKEN:randomBytes(40).toString('base64url'),RIAN_EEMF_APPROVAL_SECRET:randomBytes(40).toString('base64url'),RIAN_OWNER_SSO_JSON:SSO_JSON},
   serve(o){handler=o.fetch;return {};}};
 const gw=await import('./gateway.ts');
 assert.ok(handler,'the gateway registered its request handler');
@@ -266,4 +273,55 @@ test('scope rules as functions: bounded prefix, allowed executables, time and ru
   assert.ok(gw.grantScope(item(['nvidia-smi']),f({grant_minutes:'10',grant_runs:'3'})).exact,'a one-word command can be granted exactly');
   assert.throws(()=>gw.grantScope(item(['nvidia-smi','-q']),f({grant_prefix:'1',grant_minutes:'10',grant_runs:'3'})),/명령 범위/,'never the executable alone');
   for(const k of [1,2])assert.equal(gw.grantScope(item(['git','status']),f({grant_minutes:'10',grant_runs:String(k)})).remaining,k);
+});
+
+test('sign in once with a V2 permission center: one-minute, single-use, audience-bound; no widening without the password here',async()=>{
+  reset();
+  const stageSso=await loadOwnerSso({signingKey:stageKeys.key,audiences:[{origin:ORIGIN,accept:ORIGIN+'/operator/sso',label:'EEM Gateway'}]},STAGE);
+  const n=()=>Math.floor(Date.now()/1000);
+  const assertion=await issueOwnerAssertion({sso:stageSso,iss:STAGE,aud:ORIGIN,sub:'A/oa',sessionExpires:n()+3600,amr:'passkey',now:n()});
+  const accept=(value,origin=STAGE)=>call('/operator/sso',{method:'POST',headers:{origin},form:{assertion:value}});
+  assert.equal((await accept(assertion,'https://attacker.example.test')).status,401);
+  const r=await accept(assertion);
+  assert.equal(r.status,303);assert.equal(r.headers.get('location'),'/operator');
+  const set=cookieOf(r,'__Host-rian_owner_portal');
+  assert.match(set,/SameSite=Lax/);assert.match(set,/HttpOnly/);
+  const maxAge=Number(/Max-Age=(\d+)/.exec(set)[1]);assert.ok(maxAge<=3600&&maxAge>3500,'ends with the issuer session');
+  const o={cookie:set.split(';')[0]};
+  assert.match((await page(o)).html,/소유자 로그인됨/,'logged in without this gateway password');
+  assert.equal((await accept(assertion)).status,401,'single use');
+  for(const bad of [await issueOwnerAssertion({sso:stageSso,iss:STAGE,aud:'https://elsewhere.example.test',sub:'A/oa',sessionExpires:n()+3600,amr:'passkey',now:n()}),
+    await issueOwnerAssertion({sso:stageSso,iss:STAGE,aud:ORIGIN,sub:'B/ob',sessionExpires:n()+3600,amr:'passkey',now:n()}),
+    await issueOwnerAssertion({sso:stageSso,iss:STAGE,aud:ORIGIN,sub:'A/oa',sessionExpires:n()+3600,amr:'passkey',now:n()-120})])
+    assert.equal((await accept(bad)).status,401);
+  // Click approval works; Auto needs this gateway's owner password.
+  const job=await A('rian_eemf_request_command',cmd(['python','--version']));
+  assert.equal((await post(o,'/operator/decide',{action_id:idOf(job.approval_url),decision:'approve'})).status,200);
+  assert.equal(relayCalls.length,1);
+  assert.equal((await post(o,'/operator/policy',{mode:'AUTO'})).status,401,'AUTO is not reachable through another service');
+  assert.equal(gw.approvalPolicy.mode,'ASK');
+  // The gateway opens the V2 center the same way; the V2 code verifies the gateway's assertion.
+  const html=(await page(o)).html;
+  assert.match(html,/다른 RIAN 관리센터/);assert.match(html,/Mac 권한 관리센터 열기/);
+  const csrf=csrfIn(html);
+  const issued=await call('/operator/sso/issue',{method:'POST',headers:{cookie:o.cookie,origin:ORIGIN},form:{csrf,audience:'0'}});
+  assert.equal(issued.status,200);
+  assert.match(issued.headers.get('content-security-policy'),/form-action https:\/\/stage\.example\.test;/);
+  const handoff=await issued.text();
+  assert.equal(/action="([^"]+)"/.exec(handoff)[1],STAGE+'/v2/permissions/sso');
+  const forStage=/name="assertion" value="([^"]+)"/.exec(handoff)[1];
+  const stageTrust=await loadOwnerSso({trust:[{iss:ORIGIN,publicKey:gwKeys.pub,sub:'eem-gateway-owner'}]},STAGE);
+  const v=await verifyOwnerAssertion({sso:stageTrust,assertion:forStage,aud:STAGE,now:n(),origin:ORIGIN});
+  assert.equal(v.iss,ORIGIN);assert.equal(v.amr,'sso');assert.ok(v.sessionExpires<=n()+3600);
+  assert.equal((await call('/operator/sso/issue',{method:'POST',headers:{cookie:o.cookie,origin:ORIGIN},form:{csrf,audience:'5'}})).status,400);
+});
+
+test('logout-all keeps a device in Deny; it only lowers Auto to Ask',async()=>{
+  reset();
+  const o=await ownerLogin({mode:'DENY'});
+  assert.equal(gw.approvalPolicy.mode,'DENY');
+  const out=await post(o,'/operator/logout-all',{});
+  assert.equal(out.status,200);assert.match(out.html,/차단 그대로/);
+  assert.equal(gw.approvalPolicy.mode,'DENY');
+  reset();
 });

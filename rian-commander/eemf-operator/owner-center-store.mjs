@@ -4,27 +4,56 @@ import {createHash,randomBytes,randomUUID} from 'node:crypto';
 const sha=x=>createHash('sha256').update(x).digest('hex');
 const TOKEN=/^[A-Za-z0-9_-]{40,100}$/;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+/** Owner center login lengths the owner may choose (minutes); 30 when none is chosen. */
+export const SESSION_MINUTES=Object.freeze([30,60,240,480]);
 
 export class OwnerCenterStore {
   #store;#clock;#rpID;
   constructor({store,clock=()=>Date.now(),rpID}){this.#store=store;this.#clock=clock;this.#rpID=rpID;}
   #db(){return this.#store.db;}
   #now(){return Math.floor(this.#clock()/1000);}
-  createSession({tenant,owner,method}){
-    if(!tenant||!owner||!['password','passkey','google'].includes(method))throw Error('INVALID_OWNER_SESSION');
+  /**
+   * minutes: one of SESSION_MINUTES. expiresAt (sign-in from another RIAN service only): that service's own
+   * session end, never later than 8 hours from now. auth_at is when the owner last proved presence here
+   * (password, Google or passkey); a session from another service starts without it.
+   */
+  createSession({tenant,owner,method,minutes=30,expiresAt=null}){
+    if(!tenant||!owner||!['password','passkey','google','sso'].includes(method))throw Error('INVALID_OWNER_SESSION');
     const token=randomBytes(32).toString('base64url'),now=this.#now(),digest=sha(token);
-    this.#db().prepare('INSERT INTO owner_center_sessions(sha,tenant,owner,method,created,expires) VALUES(?,?,?,?,?,?)')
-      .run(digest,tenant,owner,method,now,now+1800);
+    if(method==='sso'?!Number.isSafeInteger(expiresAt)||expiresAt<=now+60||expiresAt>now+480*60:!SESSION_MINUTES.includes(minutes))
+      throw Error('INVALID_OWNER_SESSION');
+    const expires=method==='sso'?expiresAt:now+minutes*60;
+    this.#db().prepare('INSERT INTO owner_center_sessions(sha,tenant,owner,method,created,expires,auth_at) VALUES(?,?,?,?,?,?,?)')
+      .run(digest,tenant,owner,method,now,expires,method==='sso'?null:now);
     this.#store.audit(tenant,owner,digest.slice(0,16),'OWNER_CENTER_LOGIN_'+method.toUpperCase(),now);
-    return {token,sha:digest,expires_at:now+1800};
+    return {token,sha:digest,expires_at:expires,max_age:expires-now};
   }
   session(token){
     if(typeof token!=='string'||!TOKEN.test(token))return null;
     const row=this.#db().prepare('SELECT * FROM owner_center_sessions WHERE sha=? AND expires>?').get(sha(token),this.#now());
     return row?{sha:row.sha,tenant:row.tenant,owner:row.owner,method:row.method,expires_at:row.expires,
-      actor:{kind:'owner',tenantId:row.tenant,id:row.owner}}:null;
+      created_at:row.created,auth_at:row.auth_at??null,actor:{kind:'owner',tenantId:row.tenant,id:row.owner}}:null;
   }
   logout(session){this.#db().prepare('DELETE FROM owner_center_sessions WHERE sha=?').run(session.sha);}
+  /** A fresh passkey assertion inside this session (step-up before widening anything). */
+  touchAuth(session){
+    const now=this.#now();
+    this.#db().prepare('UPDATE owner_center_sessions SET auth_at=? WHERE sha=? AND expires>?').run(now,session.sha,now);
+    this.#store.audit(session.tenant,session.owner,session.sha.slice(0,16),'OWNER_CENTER_STEP_UP',now);
+  }
+  /** Ends every center session of this owner (logout everywhere on this service). */
+  logoutAll(tenant,owner){
+    const n=this.#db().prepare('DELETE FROM owner_center_sessions WHERE tenant=? AND owner=?').run(tenant,owner).changes;
+    this.#store.audit(tenant,owner,String(n),'OWNER_CENTER_LOGOUT_ALL',this.#now());
+    return n;
+  }
+  /** Records a sign-in assertion id from another service; false when it was already used. */
+  useAssertion(jti,expires){
+    if(typeof jti!=='string'||!/^[A-Za-z0-9_-]{22,64}$/.test(jti))return false;
+    const now=this.#now();
+    this.#db().prepare('DELETE FROM owner_sso_used WHERE expires<=?').run(now-60);
+    return this.#db().prepare('INSERT OR IGNORE INTO owner_sso_used(jti,expires) VALUES(?,?)').run(jti,expires).changes===1;
+  }
   loginAllowed(key){
     const now=this.#now();
     const row=this.#db().prepare('SELECT count,until FROM owner_login_failures WHERE key=?').get(key);
@@ -53,7 +82,7 @@ export class OwnerCenterStore {
     });
   }
   createChallenge({kind,challenge,tenant=null,owner=null,sessionSha=null,flowSha=null,requestId=null,scopeHash=null,scopeJson=null}){
-    if(!['register','login','approve_policy','approve_job','google_login'].includes(kind)||typeof challenge!=='string'||challenge.length<32)
+    if(!['register','login','approve_policy','approve_job','google_login','step_up'].includes(kind)||typeof challenge!=='string'||challenge.length<32)
       throw Error('INVALID_PASSKEY_CHALLENGE');
     const id=randomUUID(),now=this.#now();
     this.#db().prepare('INSERT INTO passkey_challenges(id,kind,challenge,tenant,owner,session_sha,flow_sha,request_id,scope_hash,scope_json,created,expires) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')

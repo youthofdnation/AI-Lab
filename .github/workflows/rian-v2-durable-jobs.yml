@@ -23,10 +23,10 @@ jobs:
         run: npm ci
       - name: Parse every staging module
         working-directory: rian-commander/eemf-operator
-        run: for f in long-job-kinds.mjs durable-long-jobs.mjs long-job-http.mjs owner-center.mjs owner-center-store.mjs owner-center-client.js staging-server.mjs staging-entry.mjs staging-sqlite.mjs v2-e2e-server.mjs v2-e2e-gateway.mjs compact-utf8.mjs; do node --check "$f"; done
+        run: for f in long-job-kinds.mjs durable-long-jobs.mjs long-job-http.mjs owner-center.mjs owner-center-store.mjs owner-center-client.js owner-sso.mjs staging-server.mjs staging-entry.mjs staging-sqlite.mjs v2-e2e-server.mjs v2-e2e-gateway.mjs compact-utf8.mjs; do node --check "$f"; done
       - name: Long-job queue, HTTP/MCP/approval and existing tenant suites
         working-directory: rian-commander/eemf-operator
-        run: node --test durable-long-jobs.test.mjs long-job-http.test.mjs owner-center.test.mjs owner-center-client.test.mjs agent-maintenance.test.mjs salpion-test-shard.test.mjs eem-research.test.mjs tenant-artifact-core.test.mjs tenant-artifact-http.test.mjs tenant-job-policy.test.mjs durable-staging.test.mjs outlook-ops-scope.test.mjs staging-crosslang-e2e.test.mjs
+        run: node --test durable-long-jobs.test.mjs long-job-http.test.mjs owner-center.test.mjs owner-center-client.test.mjs v2-approval-center.test.mjs agent-maintenance.test.mjs salpion-test-shard.test.mjs eem-research.test.mjs tenant-artifact-core.test.mjs tenant-artifact-http.test.mjs tenant-job-policy.test.mjs durable-staging.test.mjs outlook-ops-scope.test.mjs staging-crosslang-e2e.test.mjs
 
   python-unit:
     strategy:
@@ -225,3 +225,30 @@ jobs:
           after="$(curl -fs -X POST -H "authorization: Bearer $oa" -H 'content-type: application/json' --data '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rian_v2_list_jobs","arguments":{}}}' http://127.0.0.1:31889/v2/mcp)"
           echo "$after" | grep -q AWAITING_APPROVAL
           echo 'RIAN_V2_STAGING_IMAGE_PASS'
+      - name: The image runs the unified-approval permission center and sign-in once (generic center, EEM-stage style)
+        shell: bash
+        run: |
+          set -euo pipefail
+          vol="$(mktemp -d)"; chmod 700 "$vol"; key="$(openssl rand -hex 32)"
+          cleanup(){ docker rm -f rian-stage-center >/dev/null 2>&1 || true; sudo rm -rf -- "$vol"; }
+          trap cleanup EXIT
+          tok(){ openssl rand -base64 48 | tr '+/' '-_' | tr -d '=\n'; }
+          sha(){ printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+          oa="$(tok)"; ob="$(tok)"; aa="$(tok)"; ab="$(tok)"
+          principals="[{\"id\":\"oa\",\"tenantId\":\"A\",\"kind\":\"owner\",\"tokenSha256\":\"$(sha "$oa")\"},{\"id\":\"ob\",\"tenantId\":\"B\",\"kind\":\"owner\",\"tokenSha256\":\"$(sha "$ob")\"},{\"id\":\"aa\",\"tenantId\":\"A\",\"kind\":\"agent\",\"deviceId\":\"PC-A\",\"tokenSha256\":\"$(sha "$aa")\"},{\"id\":\"ab\",\"tenantId\":\"B\",\"kind\":\"agent\",\"deviceId\":\"PC-B\",\"tokenSha256\":\"$(sha "$ab")\"}]"
+          devices='[{"id":"PC-A","tenantId":"A"},{"id":"PC-B","tenantId":"B"}]'
+          approvers='[{"tenantId":"A","ownerId":"oa","salt":"00112233445566778899aabbccddeeff","hash":"'"$(openssl rand -hex 32)"'"},{"tenantId":"B","ownerId":"ob","salt":"ffeeddccbbaa99887766554433221100","hash":"'"$(openssl rand -hex 32)"'"}]'
+          sso="$(node -e 'const k=require("node:crypto").generateKeyPairSync("ed25519");console.log(JSON.stringify({trust:[{iss:"https://gw.example.test",publicKey:k.publicKey.export({type:"spki",format:"der"}).toString("base64url"),sub:"eem-gateway-owner"}]}))')"
+          docker run -d --name rian-stage-center --publish 127.0.0.1:31890:3000 --volume "$vol:/data" \
+            --env RIAN_STAGE_ONLY=1 --env RIAN_STAGE_DB_PATH=/data/rian-stage.db --env RIAN_STAGE_STORAGE_KEY="$key" \
+            --env RIAN_STAGE_JOBS_ENABLED=1 --env RIAN_STAGE_PUBLIC_URL=https://rian-commander-tenant-staging.example.test \
+            --env RIAN_STAGE_FORM_SECRET="$(openssl rand -hex 32)" --env RIAN_STAGE_PRINCIPALS_JSON="$principals" \
+            --env RIAN_STAGE_DEVICES_JSON="$devices" --env RIAN_STAGE_APPROVERS_JSON="$approvers" \
+            --env RIAN_STAGE_OWNER_CENTER_DEVICE=PC-A --env RIAN_STAGE_OWNER_SSO_JSON="$sso" rian-stage-v2 >/dev/null
+          for i in $(seq 1 25); do curl -fs http://127.0.0.1:31890/health | grep -q '"ownerCenter":true' && break; sleep 1; done
+          curl -fs http://127.0.0.1:31890/health | grep -q '"ownerSso":true' || { docker logs rian-stage-center; exit 1; }
+          curl -fs http://127.0.0.1:31890/v2/permissions | grep -q 'V2 권한 관리센터'
+          curl -fs http://127.0.0.1:31890/v2/permissions | grep -q '로그인 유지시간'
+          [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/x-www-form-urlencoded' --data 'assertion=x.y' http://127.0.0.1:31890/v2/permissions/sso)" = 401 ]
+          [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:31890/v2/permissions/api/state)" = 401 ]
+          echo 'RIAN_V2_OWNER_CENTER_IMAGE_PASS'

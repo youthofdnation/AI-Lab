@@ -61,6 +61,22 @@ export function stagingConfigFromEnv(env){
       cfg.googleOwner={email:g.email,clientId:g.clientId,clientSecret:g.clientSecret,deviceId,tenantId:owners[0].tenantId,ownerId:owners[0].ownerId};
     }
   }else if(env.RIAN_STAGE_GOOGLE_OWNER_JSON)throw Error('MAC_OWNER_CENTER_NOT_ENABLED');
+  // Unified approval on a stage without the Mac center (e.g. the EEM V2 stage): the same permission center for
+  // the single owner of this device, with click approval and modes, but no Google login and no passkey-only work.
+  if(env.RIAN_STAGE_OWNER_CENTER_DEVICE){
+    const deviceId=env.RIAN_STAGE_OWNER_CENTER_DEVICE;
+    if(cfg.macOwnerCenterDevice||!cfg.jobsEnabled)throw Error('INVALID_OWNER_CENTER_DEVICE');
+    const device=cfg.devices.find(d=>d.id===deviceId);
+    const owners=(cfg.approvers||[]).filter(a=>a.tenantId===device?.tenantId);
+    if(!device||owners.length!==1||!cfg.principals.some(p=>p.kind==='owner'&&p.tenantId===owners[0].tenantId&&p.id===owners[0].ownerId))
+      throw Error('AMBIGUOUS_OWNER_CENTER_OWNER');
+    cfg.ownerCenterDevice=deviceId;
+  }
+  // Sign-in once across RIAN services: {signingKey?, audiences?, trust?} (owner-sso.mjs). Needs a permission center.
+  if(env.RIAN_STAGE_OWNER_SSO_JSON){
+    if(!cfg.macOwnerCenterDevice&&!cfg.ownerCenterDevice)throw Error('OWNER_SSO_REQUIRES_OWNER_CENTER');
+    cfg.ownerSsoRaw=parseJson(env.RIAN_STAGE_OWNER_SSO_JSON,'OWNER_SSO_CONFIGURATION');
+  }
   // RIAN agent self-maintenance: pinned releases only, approved with a passkey in the permission
   // center, so it is enabled only for the device that center serves.
   if(env.RIAN_STAGE_AGENT_MAINTENANCE==='1'){
@@ -144,12 +160,17 @@ export function createStagingService({store,config,ownerCenterFactory=null,clock
     }
     jobs=new LongJobQueue({directory,store,kinds,clock,deviceKinds:fleet?null:deviceKinds,fleet});
     recovery=jobs.recoverAfterRestart();
-    if(config.macOwnerCenterDevice){
+    const centerDevice=config.macOwnerCenterDevice||config.ownerCenterDevice||null;
+    if(centerDevice){
       if(typeof ownerCenterFactory!=='function')throw Error('MAC_OWNER_CENTER_FACTORY_REQUIRED');
+      // config.ownerSso: the loaded form of ownerSsoRaw (staging-entry.mjs awaits loadOwnerSso before this).
+      if(config.ownerSsoRaw&&!config.ownerSso)throw Error('OWNER_SSO_NOT_LOADED');
       ownerCenter=ownerCenterFactory({store,queue:jobs,directory,approvers:config.approvers,publicOrigin:config.publicOrigin,
-        formSecret:config.formSecret,deviceId:config.macOwnerCenterDevice,googleOwner:config.googleOwner,clock,log});
+        formSecret:config.formSecret,deviceId:centerDevice,googleOwner:config.googleOwner??null,ownerSso:config.ownerSso??null,
+        label:config.macOwnerCenterDevice?'Mac':'V2',clock,log});
     }
-    jobHandler=createLongJobHandler({directory,queue:jobs,approvers:config.approvers,publicOrigin:config.publicOrigin,formSecret:config.formSecret,ownerCenterDevice:ownerCenter?config.macOwnerCenterDevice:null,clock});
+    jobHandler=createLongJobHandler({directory,queue:jobs,approvers:config.approvers,publicOrigin:config.publicOrigin,formSecret:config.formSecret,
+      ownerCenterDevice:ownerCenter?centerDevice:null,ownerClick:ownerCenter?.clickApproval??null,clock});
     ownerApprovals=ownerApprovalCoverage(config.principals,config.approvers);
     if(ownerApprovals.withApprover<ownerApprovals.owners)log('RIAN_APPROVER_COVERAGE '+JSON.stringify(ownerApprovals));
   }
@@ -160,7 +181,7 @@ export function createStagingService({store,config,ownerCenterFactory=null,clock
     res.setHeader('x-content-type-options','nosniff');
     if(req.method==='GET'&&req.url==='/health'){
       res.writeHead(200,{'content-type':'application/json'});
-      res.end(JSON.stringify({ok:true,app:'rian-commander-staging',durable:true,apiEnabled:!!artifactHandler,jobsEnabled:!!jobHandler,...(ownerApprovals?{ownerApprovals}:{}),...(ownerCenter?{macOwnerCenter:true,googleBootstrap:!!config.googleOwner}:{})}));
+      res.end(JSON.stringify({ok:true,app:'rian-commander-staging',durable:true,apiEnabled:!!artifactHandler,jobsEnabled:!!jobHandler,...(ownerApprovals?{ownerApprovals}:{}),...(ownerCenter?{...(config.macOwnerCenterDevice?{macOwnerCenter:true}:{ownerCenter:true}),googleBootstrap:!!config.googleOwner,ownerSso:!!config.ownerSso}:{})}));
       return;
     }
     const url=req.url||'';

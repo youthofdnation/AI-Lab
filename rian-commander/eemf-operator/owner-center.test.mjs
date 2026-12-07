@@ -158,7 +158,7 @@ test('real Google OAuth client starts only a code and PKCE identity flow',async 
   assert.equal(destination.searchParams.has('access_type')&&destination.searchParams.get('access_type'),'online');
 });
 
-test('mobile Google identity can enroll a passkey but cannot approve work without that passkey',async t=>{
+test('mobile Google identity can enroll a passkey; passkey approval still needs that passkey (click approval: v2-approval-center.test.mjs)',async t=>{
   const f=fixture(t),passkey=syntheticPasskey();
   const clientId='synthetic-client.apps.googleusercontent.com';
   const googleOwner={tenantId:'A',ownerId:'oa',email:'owner@example.test',clientId,

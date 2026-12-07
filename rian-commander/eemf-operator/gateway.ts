@@ -788,6 +788,54 @@ function portalValid(req,form,s){
  return !!val&&val.type==="rian-owner-form"&&val.sid===s.sid;
 }
 
+/* Sign-in once across RIAN services: the same v1 owner assertion as owner-sso.mjs (V2 stages), inline here because
+   the gateway ships as one file. RIAN_OWNER_SSO_JSON={signingKey?,audiences?:[{origin,accept,label}],trust?:[{iss,publicKey,sub}]}.
+   An assertion is Ed25519-signed by its issuer, names this origin as audience, lives 60 s and is used once. The session it
+   opens ends with the issuer's (at most 8 h) and is never a fresh login: AUTO and grants still need this owner password. */
+const SSO_PREFIX="rian-owner-sso-v1.",SSO_SUB="eem-gateway-owner",ssoUsed=new Map();
+let ssoReady=null;
+const ssoLabels=(()=>{try{return (JSON.parse(env.RIAN_OWNER_SSO_JSON||"{}").audiences||[]).map(a=>String(a?.label||"").slice(0,40))}catch{return []}})();
+function ownerSso(){
+ if(!env.RIAN_OWNER_SSO_JSON)return Promise.resolve(null);
+ return ssoReady??=(async()=>{
+  const raw=JSON.parse(env.RIAN_OWNER_SSO_JSON),O=/^(https:\/\/[a-z0-9.-]+(:\d{1,5})?|http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?)$/,k=globalThis.crypto.subtle,u=v=>Buffer.from(v,"base64url");
+  const aud=raw?.audiences??[],tr=raw?.trust??[];
+  if(!raw||typeof raw!=="object"||Object.keys(raw).some(x=>!["signingKey","audiences","trust"].includes(x))||!Array.isArray(aud)||!Array.isArray(tr)||aud.length>8||tr.length>8||(aud.length&&typeof raw.signingKey!=="string"))throw Error("INVALID_OWNER_SSO");
+  for(const a of aud)if(!O.test(a?.origin)||a.origin===origin||typeof a.accept!=="string"||new URL(a.accept).origin!==a.origin||typeof a.label!=="string"||!a.label||a.label.length>40)throw Error("INVALID_OWNER_SSO");
+  const trust=new Map();
+  for(const x of tr){
+   if(!O.test(x?.iss)||x.iss===origin||typeof x.sub!=="string"||!x.sub||typeof x.publicKey!=="string"||trust.has(x.iss))throw Error("INVALID_OWNER_SSO");
+   trust.set(x.iss,{sub:x.sub,key:await k.importKey("spki",u(x.publicKey),{name:"Ed25519"},false,["verify"])});
+  }
+  return {key:typeof raw.signingKey==="string"?await k.importKey("pkcs8",u(raw.signingKey),{name:"Ed25519"},false,["sign"]):null,audiences:aud.map(a=>({origin:a.origin,accept:a.accept,label:a.label})),trust};
+ })();
+}
+async function ssoVerify(sso,a,orig){
+ const no=()=>{throw Error("OWNER_SSO_REJECTED")},n=now();
+ if(!sso?.trust.size||typeof a!=="string"||a.length>1500)no();
+ const parts=a.split(".");
+ if(parts.length!==2||!/^[\w-]+$/.test(parts[0])||!/^[\w-]+$/.test(parts[1]))no();
+ let x;try{x=JSON.parse(un64(parts[0]))}catch{no()}
+ const t=x&&typeof x==="object"?sso.trust.get(x.iss):null;
+ if(!t||x.v!==1||x.aud!==origin||x.sub!==t.sub||(orig&&orig!=="null"&&orig!==x.iss)||![x.iat,x.exp,x.sx].every(Number.isSafeInteger)||x.iat>n+30||x.exp<=n||x.exp-x.iat>120||x.sx<=n+60||
+   typeof x.jti!=="string"||!/^[\w-]{22,64}$/.test(x.jti)||typeof x.amr!=="string"||!/^[a-z]{2,16}$/.test(x.amr))no();
+ let ok=false;try{ok=await globalThis.crypto.subtle.verify({name:"Ed25519"},t.key,Buffer.from(parts[1],"base64url"),new TextEncoder().encode(SSO_PREFIX+parts[0]))}catch{}
+ if(!ok)no();
+ for(const [j,e] of ssoUsed)if(e<=n)ssoUsed.delete(j);
+ if(ssoUsed.has(x.jti)||ssoUsed.size>=1000)no();
+ ssoUsed.set(x.jti,x.exp+60);
+ return {iss:x.iss,exp:Math.min(x.sx,n+8*3600)};
+}
+async function ssoIssue(sso,target,s){
+ const live=ownerPortalSessions.get(s.sid),n=now();
+ const body=b64(JSON.stringify({v:1,iss:origin,aud:target.origin,sub:SSO_SUB,iat:n,exp:n+60,sx:s.exp,jti:rand(18),amr:live?.via||"password"}));
+ const sig=Buffer.from(await globalThis.crypto.subtle.sign({name:"Ed25519"},sso.key,new TextEncoder().encode(SSO_PREFIX+body))).toString("base64url");
+ return new Response('<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>RIAN Commander 로그인 이동</title><style>body{margin:0;background:#0b1423;color:#edf3ff;font:16px system-ui}main{max-width:560px;margin:8vh auto;padding:24px;background:#172840;border:1px solid #344b67;border-radius:12px}p{color:#c4d0e3;line-height:1.6}button{font:inherit;padding:12px;border-radius:8px;border:0;background:#367afa;color:#fff;width:100%}</style>'+
+  '<main><h1>'+escape(target.label)+'(으)로 이동</h1><p>이 관리센터의 로그인으로 '+escape(target.label)+'에 다시 인증 없이 들어갑니다. 1분 안에 한 번만 쓸 수 있고, 그곳에서의 권한 확대(Auto 모드, 자동 승인)는 그곳에서 다시 확인해야 합니다.</p>'+
+  '<form method="POST" action="'+escape(target.accept)+'"><input type="hidden" name="assertion" value="'+escape(body+"."+sig)+'"><button type="submit">'+escape(target.label)+' 열기</button></form></main></html>',
+  {headers:{"content-type":"text/html; charset=utf-8","cache-control":"no-store","x-content-type-options":"nosniff","referrer-policy":"strict-origin","content-security-policy":"default-src 'none'; style-src 'unsafe-inline'; form-action "+target.origin+"; base-uri 'none'; frame-ancestors 'none'"}});
+}
+
 /* Unified approval. The owner picks the device mode in the owner center: ASK (click each job in a logged-in
    session), AUTO (jobs inside an owner-made scoped grant run without a click) or DENY (no new jobs). Logging in
    approves nothing. High-risk jobs always need the password on that job; turning AUTO on and making a grant need a
@@ -1000,7 +1048,8 @@ function portalPage(s,msg="",status=200){
  '<button class="secondary" type="submit">작업 상태 확인</button></form></section>';
  const logout='<section class="panel"><div class="row between"><div><h3>세션 종료</h3><p>이 화면에서 로그아웃하거나, 모든 로그인을 끝내고 자동 승인·세션을 한 번에 철회합니다.</p></div><div class="row"><form method="POST" action="/operator/logout"><input type="hidden" name="csrf" value="'+escape(csrf)+'"><button class="secondary">로그아웃</button></form>'+postForm("/operator/logout-all",csrf,{},"전체 로그아웃·권한 철회","secondary")+'</div></div></section>';
  const note='<div class="notice">로그인만으로는 아무 작업도 실행되지 않습니다. 승인 대기 작업은 이 화면에서 클릭으로 승인하거나 거부합니다.</div>';
- return portalShell(header+note+notice+centerHtml(csrf)+files+terminal+writing+requests+logout,status);
+ const others=ssoLabels.length?'<section class="panel"><h2>다른 RIAN 관리센터</h2><p>이 로그인으로 다시 인증 없이 엽니다. 그곳에서의 권한 확대는 그곳에서 다시 확인합니다.</p><div class="row">'+ssoLabels.map((l,i)=>postForm("/operator/sso/issue",csrf,{audience:String(i)},l+" 열기","secondary")).join("")+'</div></section>':"";
+ return portalShell(header+note+notice+centerHtml(csrf)+files+terminal+writing+requests+others+logout,status);
 }
 
 async function portalHandle(req,p,m){
@@ -1033,6 +1082,20 @@ async function portalHandle(req,p,m){
   out.headers.append("Set-Cookie","__Host-rian_owner_login=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict");
   return out;
  }
+ if(p==="/operator/sso"&&m==="POST"&&env.RIAN_OWNER_SSO_JSON){
+  let f;try{f=await portalForm(req,4000)}catch{return portalLogin("입력 오류",400)}
+  try{
+   const v=await ssoVerify(await ownerSso(),f.get("assertion"),req.headers.get("origin"));
+   if(ownerPortalSessions.size>=20)for(const [id,x] of ownerPortalSessions){if(x.exp<=now())ownerPortalSessions.delete(id)}
+   if(ownerPortalSessions.size>=20)return portalLogin("활성 세션 제한",429);
+   const sid=rand(18),exp=v.exp;
+   ownerPortalSessions.set(sid,{exp,authAt:0,via:"sso"});
+   auditApproval("sso_login","sso:"+v.iss);
+   const out=new Response(null,{status:303,headers:{location:"/operator","cache-control":"no-store"}});
+   out.headers.append("Set-Cookie",OWNER_PORTAL_COOKIE+"="+ticket({type:"rian-owner-session",sid,exp})+"; Path=/; Max-Age="+(exp-now())+"; Secure; HttpOnly; SameSite=Lax");
+   return out;
+  }catch{return portalLogin("다른 RIAN 서비스의 로그인 확인이 유효하지 않거나 만료되었거나 이미 쓰였습니다. 여기서 직접 로그인하세요.",401)}
+ }
  const s=portalSession(req);
  if(!s)return portalLogin("로그인이 만료되었습니다.",401);
  let f;try{f=await portalForm(req)}catch{return portalPage(s,"입력 오류",400)}
@@ -1044,6 +1107,12 @@ async function portalHandle(req,p,m){
   return out;
  }
  if(p==="/operator/decide"&&m==="POST")return decide(req,f,s);
+ if(p==="/operator/sso/issue"&&m==="POST"){
+  const sso=await ownerSso().catch(()=>null),i=f.get("audience")||"",target=/^\d$/.test(i)?sso?.audiences[Number(i)]:null;
+  if(!sso?.key||!target)return portalPage(s,"이동할 수 없는 관리센터입니다.",400);
+  auditApproval("sso_issued","sso:"+target.origin);
+  return ssoIssue(sso,target,s);
+ }
  if(p==="/operator/policy"&&m==="POST"){
   const mode=f.get("mode")||"";
   if(!Object.hasOwn(MODES,mode))return portalPage(s,"승인 모드 오류",400);
@@ -1060,8 +1129,8 @@ async function portalHandle(req,p,m){
   return portalPage(s,"<p>철회했습니다. 다음 작업부터 다시 승인이 필요합니다.</p>");
  }
  if(p==="/operator/logout-all"&&m==="POST"){
-  ownerPortalSessions.clear();revokeAll();approvalPolicy.mode="ASK";approvalPolicy.at=now();auditApproval("logout_all","logout-all");
-  const out=portalLogin("모든 로그인을 끝내고 자동 승인·세션을 철회했습니다. 승인 모드는 매번 승인으로 돌아갔습니다.");
+  ownerPortalSessions.clear();revokeAll();if(approvalPolicy.mode!=="DENY"){approvalPolicy.mode="ASK";approvalPolicy.at=now()}auditApproval("logout_all","logout-all");
+  const out=portalLogin("모든 로그인을 끝내고 자동 승인·세션을 철회했습니다. 승인 모드는 "+(approvalPolicy.mode==="DENY"?"차단 그대로입니다.":"매번 승인으로 돌아갔습니다."));
   out.headers.append("Set-Cookie",OWNER_PORTAL_COOKIE+"=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax");
   return out;
  }

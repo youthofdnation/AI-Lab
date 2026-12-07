@@ -44,17 +44,27 @@ export class StagingSqlite {
         // whether it needs a GPU slot, and the GPU memory hand-back verdict after it finished.
         'CREATE TABLE IF NOT EXISTS fleet_jobs (job_id TEXT PRIMARY KEY REFERENCES long_jobs(id) ON DELETE CASCADE, priority INTEGER NOT NULL DEFAULT 0, needs_gpu INTEGER NOT NULL DEFAULT 0, cpu INTEGER NOT NULL DEFAULT 1, ram_mib INTEGER NOT NULL DEFAULT 0, vram_mib INTEGER NOT NULL DEFAULT 0, data_class TEXT NOT NULL, gpu_release TEXT, work_units INTEGER NOT NULL DEFAULT 1)',
         // Additive Mac owner authentication tables; existing v2 schema stays unchanged.
-        'CREATE TABLE IF NOT EXISTS owner_center_sessions (sha TEXT PRIMARY KEY, tenant TEXT NOT NULL, owner TEXT NOT NULL, method TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL)',
+        'CREATE TABLE IF NOT EXISTS owner_center_sessions (sha TEXT PRIMARY KEY, tenant TEXT NOT NULL, owner TEXT NOT NULL, method TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, auth_at INTEGER)',
         'CREATE TABLE IF NOT EXISTS owner_login_failures (key TEXT PRIMARY KEY, count INTEGER NOT NULL, until INTEGER NOT NULL)',
         'CREATE TABLE IF NOT EXISTS passkey_credentials (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, owner TEXT NOT NULL, rp_id TEXT NOT NULL, public_key_cipher BLOB NOT NULL, public_key_iv BLOB NOT NULL, public_key_tag BLOB NOT NULL, counter INTEGER NOT NULL, transports TEXT NOT NULL, status TEXT NOT NULL, created INTEGER NOT NULL)',
         'CREATE INDEX IF NOT EXISTS idx_passkeys_owner ON passkey_credentials(tenant,owner,status)',
         'CREATE TABLE IF NOT EXISTS passkey_challenges (id TEXT PRIMARY KEY, kind TEXT NOT NULL, challenge TEXT NOT NULL, tenant TEXT, owner TEXT, session_sha TEXT, flow_sha TEXT, request_id TEXT, scope_hash TEXT, scope_json TEXT, created INTEGER NOT NULL, expires INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0)',
-        'CREATE TABLE IF NOT EXISTS owner_identity_bindings (tenant TEXT NOT NULL, owner TEXT NOT NULL, provider TEXT NOT NULL, subject_sha TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(tenant,owner,provider), UNIQUE(provider,subject_sha))'
+        'CREATE TABLE IF NOT EXISTS owner_identity_bindings (tenant TEXT NOT NULL, owner TEXT NOT NULL, provider TEXT NOT NULL, subject_sha TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(tenant,owner,provider), UNIQUE(provider,subject_sha))',
+        // Unified approval (additive): the owner's approval mode per device (no row: grants apply as before)
+        // and the single-use ids of owner sign-in assertions from another RIAN service.
+        'CREATE TABLE IF NOT EXISTS owner_approval_modes (tenant TEXT NOT NULL, device TEXT NOT NULL, mode TEXT NOT NULL, owner TEXT NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(tenant,device))',
+        'CREATE TABLE IF NOT EXISTS owner_sso_used (jti TEXT PRIMARY KEY, expires INTEGER NOT NULL)'
       ];
       this.#db.exec(ddl.join(';')+';');
       // fleet_jobs gained work_units after its first version: add it to an older table in place.
       if(!this.#db.prepare("SELECT 1 FROM pragma_table_info('fleet_jobs') WHERE name='work_units'").get())
         this.#db.exec('ALTER TABLE fleet_jobs ADD COLUMN work_units INTEGER NOT NULL DEFAULT 1;');
+      // Unified approval columns on older tables: when the owner last proved presence in a center session,
+      // and the OAuth client a grant made in the permission center is bound to (NULL: any client, as before).
+      if(!this.#db.prepare("SELECT 1 FROM pragma_table_info('owner_center_sessions') WHERE name='auth_at'").get())
+        this.#db.exec('ALTER TABLE owner_center_sessions ADD COLUMN auth_at INTEGER;');
+      if(!this.#db.prepare("SELECT 1 FROM pragma_table_info('long_job_grants') WHERE name='client_ref'").get())
+        this.#db.exec('ALTER TABLE long_job_grants ADD COLUMN client_ref TEXT;');
       if (version!==2) this.#db.exec('PRAGMA user_version=2;');
       const sentinel=this.#db.prepare('SELECT cipher,iv,tag FROM meta WHERE key=?').get('storage-sentinel');
       if (sentinel) {

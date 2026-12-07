@@ -1,4 +1,6 @@
-/* Browser-only permission center. Polling reads state; every grant needs a user click and WebAuthn.
+/* Browser-only permission center. Polling reads state; nothing is approved without an owner click.
+ * Ordinary jobs: an approve/deny button in the logged-in session. Agent maintenance and SALPION shards: a
+ * passkey per job. Modes per device (Always Ask, Auto, Deny) and standing grants change only by a click here.
  *
  * One WebAuthn ceremony at a time. SimpleWebAuthn aborts an in-flight ceremony whenever a new one
  * starts, and a phone serving the first one (QR code or linked-phone sign-in) then shows "something
@@ -76,7 +78,16 @@ const SERVER_TEXT={
   APPROVAL_NOT_PENDING:'이 작업은 더 이상 승인 대기 상태가 아닙니다.',
   OWNER_LOGIN_REQUIRED:'관리센터 세션이 만료되었습니다. 다시 로그인하세요.',
   OWNER_RECOVERY_LOGIN_REQUIRED:'패스키 등록·철회는 Google 또는 복구 암호로 로그인한 세션에서만 할 수 있습니다.',
-  PASSKEY_REGISTRATION_FAILED:'패스키 등록 응답을 검증하지 못했습니다.'};
+  PASSKEY_REGISTRATION_FAILED:'패스키 등록 응답을 검증하지 못했습니다.',
+  OWNER_POLICY_DENY:'이 PC는 새 작업 차단(Deny) 모드입니다. 승인하려면 먼저 모드를 바꾸세요.',
+  STEP_UP_REQUIRED:'Auto 모드와 범위 자동 승인은 최근 10분 안에 본인 확인이 필요합니다. "본인 다시 확인(패스키)"을 누르거나 다시 로그인하세요.',
+  GRANT_NEEDS_AUTO_MODE:'범위 자동 승인은 그 PC가 Auto 모드일 때만 만들 수 있습니다.',
+  GRANT_ALREADY_ACTIVE:'같은 범위의 자동 승인이 이미 있습니다.',
+  GRANT_NEEDS_CLIENT:'요청한 앱을 알 수 없는 작업이라 범위 자동 승인을 만들 수 없습니다. 이번 작업만 승인하세요.',
+  PASSKEY_APPROVAL_REQUIRED:'이 작업은 작업마다 패스키로만 승인합니다.',
+  INVALID_GRANT:'기간(1~60분)과 횟수를 확인하세요.'};
+const MODE_TEXT={ASK:'매번 승인 (Always Ask)',AUTO:'범위 자동 승인 (Auto)',DENY:'새 작업 차단 (Deny)'};
+const modeText=m=>MODE_TEXT[m]||'모드 미선택 (기존 방식: 이미 만든 반복 승인 적용)';
 const reason=c=>c.cls==='server'?(SERVER_TEXT[c.code]||'서버가 요청을 거절했습니다.'):CLASS_TEXT[c.cls];
 const seconds=a=>Math.round((Date.now()-a.started)/1000);
 const detail=(c,a)=>' ['+c.name+(c.code?' · '+c.code:'')+' · 단계 '+a.step+' · '+seconds(a)+'초]';
@@ -118,7 +129,8 @@ async function passkeyLogin(){
   await ceremony('login',async(a,waiting)=>{
     try{
       notify('패스키 로그인을 준비합니다…');
-      const r=await post('login/options',{});
+      const minutes=Number(document.getElementById('minutes')?.value);
+      const r=await post('login/options',[30,60,240,480].includes(minutes)?{minutes}:{});
       a.step='ceremony';waiting();
       const response=await webauthn.startAuthentication({optionsJSON:r.optionsJSON});
       a.step='verify';
@@ -134,6 +146,10 @@ async function passkeyLogin(){
   if(done)location.replace(base);
 }
 document.getElementById('passkey-login')?.addEventListener('click',passkeyLogin);
+document.getElementById('minutes')?.addEventListener('change',event=>{
+  const google=document.getElementById('google-login');
+  if(google)google.setAttribute('href',base+'/google/start?minutes='+encodeURIComponent(event.target.value));
+});
 
 async function enroll(){
   if(!available())return;
@@ -152,6 +168,21 @@ async function enroll(){
       notify('패스키 등록 실패: '+reason(c)+detail(c,a),true);
       report('register','failed',a,c);
     }
+  });
+}
+
+async function stepUp(){
+  if(!available())return;
+  await ceremony('stepup',async a=>{
+    try{
+      notify('본인 확인용 패스키 인증을 준비합니다.');
+      const r=await post('stepup/options',{});
+      a.step='ceremony';
+      const response=await webauthn.startAuthentication({optionsJSON:r.optionsJSON});
+      a.step='verify';
+      await post('stepup/verify',{challenge_id:r.challenge_id,response});
+      notify('본인 확인 완료. 10분 동안 Auto 모드 전환과 범위 자동 승인을 할 수 있습니다.');
+    }catch(error){const c=classify(error);notify('본인 확인 실패: '+reason(c)+detail(c,a),true);}
   });
 }
 
@@ -194,25 +225,49 @@ async function approveJob(jobId,repeat=false){
   });
 }
 
+const left=t=>{const s=Math.max(0,Math.round(t-Date.now()/1000));return s>=3600?Math.floor(s/3600)+'시간 '+Math.floor(s%3600/60)+'분':Math.floor(s/60)+'분';};
+function pendingHtml(j){
+  const how=j.approve_with||'passkey',deny=j.digest?'<button data-action="decide" data-decision="deny" data-id="'+esc(j.job_id)+'" data-digest="'+esc(j.digest)+'">거부</button>':'';
+  const buttons=how==='click'?
+    (j.mode==='DENY'?'<p class="muted">이 PC는 새 작업 차단 모드입니다. 승인하려면 아래에서 모드를 바꾸세요.</p>':
+      '<button data-action="decide" data-decision="approve" data-id="'+esc(j.job_id)+'" data-digest="'+esc(j.digest)+'">승인</button>')+deny+
+    (j.mode==='AUTO'&&j.auto_grantable?'<p><label class="inline">자동 승인 기간 <select data-grant="minutes"><option value="15">15분</option><option value="30">30분</option><option value="60" selected>60분</option></select></label>'+
+      '<label class="inline">횟수 <select data-grant="runs"><option value="3">3회</option><option value="10" selected>10회</option><option value="30">30회</option></select></label>'+
+      '<button data-action="decide-grant" data-id="'+esc(j.job_id)+'" data-digest="'+esc(j.digest)+'">승인 + 같은 범위 자동 승인</button></p>':''):
+    how==='passkey'?'<button data-action="approve-job" data-id="'+esc(j.job_id)+'">패스키로 이번 작업만 승인</button>'+
+      (j.grantable?'<button data-action="repeat-inventory" data-id="'+esc(j.job_id)+'">동일 장치 저장장치 조회를 24시간 동안 추가 12회 승인</button>':'')+deny:
+    '<p class="muted">패스키 전용 작업이라 이 관리센터에서는 승인할 수 없습니다.</p>'+deny;
+  return '<article><p>'+esc(j.device)+' · '+esc(j.label)+' · 만료 '+esc(when(j.expires_at))+(how==='click'?' · 버튼 승인':how==='passkey'?' · 패스키 승인':'')+'</p><ul>'+j.lines.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul><p><code>'+esc(JSON.stringify(j.params))+'</code></p>'+buttons+'</article>';
+}
 function render(state){
   // Oldest request first: a request that arrives later is added below and never moves the buttons above it.
-  const pending=[...state.pending_jobs].reverse(),log=state.passkey_log||[];
-  center.innerHTML='<section><h2>소유자 보안</h2><p>'+esc(state.device)+' · 로그인 방식: '+esc(state.auth_method)+' · 세션 만료: '+esc(when(state.session_expires_at))+'</p><p>등록된 패스키: '+state.passkeys.length+'개</p>'+
+  const pending=[...state.pending_jobs].reverse(),log=state.passkey_log||[],devices=state.devices||[],targets=state.sso_targets||[];
+  const fresh=state.fresh_until&&state.fresh_until*1000>Date.now();
+  center.innerHTML='<section><h2>소유자 보안</h2><p>'+esc(state.device)+' · 로그인 방식: '+esc(state.auth_method)+' · 세션 만료: '+esc(when(state.session_expires_at))+
+    (state.session_expires_at?' (남은 시간 '+esc(left(state.session_expires_at))+')':'')+'</p><p class="muted">로그인만으로는 아무 작업도 승인되지 않습니다. 본인 확인: '+
+    (fresh?esc(left(state.fresh_until))+' 동안 유효 (Auto 전환·범위 자동 승인 가능)':'필요 시 다시 확인')+'</p><p>등록된 패스키: '+state.passkeys.length+'개</p>'+
     (state.auth_method==='password'||state.auth_method==='google'?'<button data-action="register">Windows Hello·Touch ID·모바일 패스키 등록</button>'+state.passkeys.map(k=>'<p>패스키 …'+esc(k.id_suffix)+' · '+esc(when(k.created_at))+' <button data-action="revoke-passkey" data-id="'+esc(k.id)+'">패스키 철회</button></p>').join(''):'')+
-    '<button data-action="logout">로그아웃</button></section><section><h2>승인 대기 (저장장치 조회·에이전트 유지보수)</h2>'+
-    (pending.length?'<p class="muted">휴대폰으로 인증할 때: 버튼을 누른 뒤 PC에 QR 코드가 보이면 휴대폰 카메라로 스캔하고 휴대폰에서 지문·얼굴로 확인하세요. 인증이 끝날 때까지 이 화면을 새로고침하지 마세요.</p>'+
-      pending.map(j=>'<article><p>'+esc(j.device)+' · '+esc(j.label)+' · 만료 '+esc(when(j.expires_at))+'</p><ul>'+j.lines.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul><p><code>'+esc(JSON.stringify(j.params))+'</code></p>'+
-      '<button data-action="approve-job" data-id="'+esc(j.job_id)+'">패스키로 이번 작업만 승인</button>'+
-      (j.grantable?'<button data-action="repeat-inventory" data-id="'+esc(j.job_id)+'">동일 장치 저장장치 조회를 24시간 동안 추가 12회 승인</button>':'')+'</article>').join(''):'<p>대기 중인 승인 요청이 없습니다.</p>')+
-    '</section><section><h2>활성 조회 권한</h2>'+(state.grants.length?state.grants.map(g=>'<article><p>'+esc(g.device)+' · 남은 실행: '+esc(g.runs_left)+' · 만료: '+esc(when(g.expires_at))+'</p><button data-action="revoke" data-id="'+esc(g.grant_id)+'">즉시 철회</button></article>').join(''):'<p>활성 권한 없음</p>')+
-    '</section><section><h2>최근 작업</h2><ul>'+state.jobs.map(j=>'<li>'+esc(j.device)+' · '+esc(j.kind)+' · '+esc(j.state)+' · '+esc(when(j.created_at))+'</li>').join('')+'</ul></section>'+
+    (state.passkeys.length&&!fresh?'<button data-action="stepup">본인 다시 확인(패스키)</button>':'')+
+    '<button data-action="logout">로그아웃</button><button data-action="logout-all">전체 로그아웃·권한 철회</button></section>'+
+    '<section><h2>승인 대기 (이 스테이지의 모든 장치)</h2>'+
+    (pending.length?'<p class="muted">패스키로 승인하는 작업은 버튼을 누른 뒤 PC에 QR 코드가 보이면 휴대폰으로 스캔해 확인하세요. 인증이 끝날 때까지 이 화면을 새로고침하지 마세요.</p>'+
+      pending.map(pendingHtml).join(''):'<p>대기 중인 승인 요청이 없습니다.</p>')+'</section>'+
+    (devices.length?'<section><h2>장치별 승인 정책</h2><p class="muted">모드는 여기서만 바뀝니다. AI는 모드나 자동 승인 범위를 바꿀 수 없습니다. Auto로 바꾸려면 최근 10분 안의 본인 확인이 필요합니다.</p><div class="grid">'+
+      devices.map(d=>'<article><p><strong>'+esc(d.device)+'</strong><br>'+esc(modeText(d.mode))+'</p>'+
+        ['ASK','AUTO','DENY'].filter(m=>m!==d.mode).map(m=>'<button data-action="mode" data-device="'+esc(d.device)+'" data-mode="'+m+'">'+esc(MODE_TEXT[m])+'</button>').join('')+'</article>').join('')+'</div></section>':'')+
+    '<section><h2>활성 자동 승인</h2>'+(state.grants.length?state.grants.map(g=>'<article><p>'+esc(g.device)+' · '+esc(g.kind||'')+' · 남은 실행: '+esc(g.runs_left)+' · 만료: '+esc(when(g.expires_at))+
+      (g.expires_at?' (남은 시간 '+esc(left(g.expires_at))+')':'')+(g.client_bound?' · 요청 앱 고정':'')+(g.paused?' · 매번 승인 모드라 일시 중지':'')+'</p><button data-action="revoke" data-id="'+esc(g.grant_id)+'">즉시 철회</button></article>').join('')+
+      '<button data-action="revoke-all">모든 자동 승인 즉시 철회</button>':'<p>활성 권한 없음</p>')+
+    '</section><section><h2>최근 작업</h2><ul>'+state.jobs.map(j=>'<li>'+esc(j.device)+' · '+esc(j.kind)+' · '+esc(j.state)+(j.via_grant?' · 자동 승인':'')+' · '+esc(when(j.created_at))+'</li>').join('')+'</ul></section>'+
+    (targets.length?'<section><h2>다른 RIAN 관리센터</h2><p class="muted">이 로그인으로 다시 인증 없이 엽니다. 그곳에서의 권한 확대는 그곳에서 다시 확인해야 합니다.</p>'+
+      targets.map(x=>'<form method="POST" action="'+base+'/sso/issue"><input type="hidden" name="audience" value="'+esc(x.index)+'"><button type="submit">'+esc(x.label)+' 열기</button></form>').join('')+'</section>':'')+
     '<section><h2>최근 패스키 인증 기록</h2>'+(log.length?'<ul>'+log.map(e=>'<li>'+esc(when(e.at))+' · '+esc(e.action)+(e.detail?' · <code>'+esc(e.detail)+'</code>':'')+'</li>').join('')+'</ul>':'<p>기록 없음</p>')+'</section>';
 }
 let last='',failures=0,poller=null;
 function pollFailed(){failures++;pollNote('상태 자동 갱신 실패 '+failures+'회(네트워크). 승인 결과 메시지에는 영향이 없습니다.');}
 function expired(){
   if(poller){clearInterval(poller);poller=null;}
-  center.innerHTML='<section><h2>세션 만료</h2><p>관리센터 세션(30분)이 끝났습니다. 위 메시지를 확인한 뒤 <a href="'+base+'">다시 로그인</a>하세요.</p></section>';
+  center.innerHTML='<section><h2>세션 만료</h2><p>관리센터 세션이 끝났습니다. 위 메시지를 확인한 뒤 <a href="'+base+'">다시 로그인</a>하세요.</p></section>';
 }
 async function refresh(force=false){
   if(!center||active)return;
@@ -236,6 +291,27 @@ center?.addEventListener('click',async event=>{
     if(action==='register')await enroll();
     else if(action==='repeat-inventory')await approveJob(button.dataset.id,true);
     else if(action==='approve-job')await approveJob(button.dataset.id);
+    else if(action==='stepup')await stepUp();
+    else if(action==='decide'||action==='decide-grant'){
+      const decision=action==='decide'?button.dataset.decision:'approve';
+      const box=button.closest?.('article'),pick=name=>Number(box?.querySelector?.('select[data-grant="'+name+'"]')?.value);
+      const grant=action==='decide-grant'?{minutes:pick('minutes'),runs:pick('runs')}:undefined;
+      if(decision==='deny'&&!confirm('이 작업을 거부하시겠습니까? 실행되지 않습니다.'))return;
+      const result=await post('decide',{job_id:button.dataset.id,decision,digest:button.dataset.digest,...(grant?{grant}:{})});
+      notify(decision==='deny'?'거부 완료 · 작업 ID '+result.jobId:'승인 완료 · '+result.state+(result.grantId?' · 같은 범위 자동 승인 생성':'')+' · 작업 ID '+result.jobId);
+      await refresh(true);
+    }else if(action==='mode'){
+      const mode=button.dataset.mode;
+      if(confirm(button.dataset.device+'의 승인 모드를 '+MODE_TEXT[mode]+'(으)로 바꾸시겠습니까?')){
+        await post('mode',{device:button.dataset.device,mode});notify('승인 모드 변경 · '+button.dataset.device+' · '+MODE_TEXT[mode]);await refresh(true);
+      }
+    }else if(action==='revoke-all'){
+      if(confirm('모든 자동 승인을 즉시 철회하시겠습니까?')){const r=await post('revoke-all',{});notify('자동 승인 '+r.revoked+'개 철회');await refresh(true);}
+    }else if(action==='logout-all'){
+      if(confirm('이 관리센터의 모든 로그인을 끝내고, 자동 승인을 모두 철회하고, Auto 모드를 매번 승인으로 되돌리시겠습니까?')){
+        await post('logout-all',{});location.replace(base);
+      }
+    }
     else if(action==='revoke'){
       if(confirm('이 권한을 즉시 철회하시겠습니까?')){
         const result=await post('revoke',{grant_id:button.dataset.id});
