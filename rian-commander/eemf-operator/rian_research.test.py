@@ -118,6 +118,22 @@ class Research(unittest.TestCase):
         with self.assertRaisesRegex(R.ResearchError, "MODEL_NOT_FOUND"):
             R.read_model(self.tmp / "models", "gemma3:27b")
 
+    def test_inventory_reads_this_pc_and_owners_of_the_few_that_matter(self):
+        t0 = time.time()
+        out = R.inventory(self.cfg, lambda **k: None)
+        # Owners are asked only for GPU and research/ops processes: asking all of them took 37 s on a Windows PC.
+        self.assertLess(time.time() - t0, 40)
+        self.assertTrue(out["ok"])
+        self.assertEqual([(m["model"], m["pinned"], m["digest_matches_pin"]) for m in out["models"]], [(MODEL, True, True)])
+        me = [p for p in out["research_and_ops_processes"] if p["pid"] == os.getpid()]
+        self.assertEqual(len(me), 1, "this test's own python process is a research/ops process")
+        self.assertTrue(me[0]["owner"], "the owner of this user's own process is readable")
+        self.assertEqual(out["r11_scope"]["runs_used"], 0)
+        self.assertFalse(out["r11_active"])
+        rows = R.processes()
+        self.assertIn(os.getpid(), {r["pid"] for r in rows})
+        self.assertEqual(R.owners(rows, []), {})
+
     def test_model_hash_with_progress_and_a_damaged_file(self):
         seen = []
         out = R.model_hash(self.cfg, {"model": MODEL}, lambda **k: seen.append(k), lambda: False)

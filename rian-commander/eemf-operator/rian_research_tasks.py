@@ -111,24 +111,37 @@ def list_models(models_dir):
 
 
 # ------------------------------------------------------------------ processes (Windows: CIM; elsewhere: ps)
-def processes(owners=True):
-    """[{pid, ppid, name, owner, started}] for this PC; owner is None when this user may not read it (or owners=False,
-    the fast form the run's sampler uses)."""
+def processes():
+    """[{pid, ppid, name, owner, started}] for this PC. On Windows owner is None here: asking every process for its
+    owner takes about 0.13 s each (37 s for 272 processes on a test PC), so owners() asks only for the few that matter."""
     if WIN:
-        owner = ("$o = $null; try { $r = Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction Stop; "
-                 "if ($r.User) { $o = $r.Domain + '\\' + $r.User } } catch {}; ") if owners else "$o = $null; "
-        rows = fleet._ps("Get-CimInstance Win32_Process | ForEach-Object { " + owner +
-                         "[pscustomobject]@{pid=$_.ProcessId; ppid=$_.ParentProcessId; name=$_.Name; owner=$o; "
+        rows = fleet._ps("Get-CimInstance Win32_Process | ForEach-Object { "
+                         "[pscustomobject]@{pid=$_.ProcessId; ppid=$_.ParentProcessId; name=$_.Name; "
                          "started=if ($_.CreationDate) { $_.CreationDate.ToString('o') } else { $null }} }", timeout=60) or []
         rows = rows if isinstance(rows, list) else [rows]
         return [{"pid": int(r.get("pid") or 0), "ppid": int(r.get("ppid") or 0), "name": str(r.get("name") or ""),
-                 "owner": r.get("owner"), "started": r.get("started")} for r in rows if isinstance(r, dict)]
+                 "owner": None, "started": r.get("started")} for r in rows if isinstance(r, dict)]
     out = []
     for line in (fleet._run(["ps", "-A", "-o", "pid=,ppid=,user=,comm="], timeout=15) or "").splitlines():
         p = line.split(None, 3)
         if len(p) == 4 and p[0].isdigit() and p[1].isdigit():
             out.append({"pid": int(p[0]), "ppid": int(p[1]), "name": Path(p[3]).name, "owner": p[2], "started": None})
     return out
+
+
+def owners(rows, pids):
+    """{pid: owner} for these PIDs only (at most 120); None where this user may not read the owner."""
+    want = sorted({int(p) for p in pids if int(p) > 0})[:120]
+    if not want:
+        return {}
+    if not WIN:
+        return {r["pid"]: r["owner"] for r in rows if r["pid"] in set(want)}
+    found = fleet._ps("Get-CimInstance Win32_Process -Filter '" + " OR ".join("ProcessId=%d" % p for p in want) + "' | "
+                      "ForEach-Object { $o = $null; try { $r = Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction Stop; "
+                      "if ($r.User) { $o = $r.Domain + '\\' + $r.User } } catch {}; [pscustomobject]@{pid=$_.ProcessId; owner=$o} }",
+                      timeout=60) or []
+    found = found if isinstance(found, list) else [found]
+    return {int(r.get("pid") or 0): r.get("owner") for r in found if isinstance(r, dict)}
 
 
 def tree_pids(rows, root):
@@ -198,11 +211,13 @@ def inventory(cfg, progress):
     active = data.get("active") or {}
     ours = set(active.get("server_pids") or [])
     apps = gpu_apps() or []
+    ai_rows = [r for r in rows if fleet.AI_PROCESS.match(r["name"])
+               or r["name"].lower() in ("ollama app.exe", "ollama_llama_server.exe", "lm studio.exe")][:80]
+    who = owners(rows, [pid for pid, _, _ in apps] + [r["pid"] for r in ai_rows])
     gpu_procs = [{"pid": pid, "name": name or (by_pid.get(pid) or {}).get("name"), "used_mib": used,
-                  "owner": (by_pid.get(pid) or {}).get("owner"), "started": (by_pid.get(pid) or {}).get("started"),
+                  "owner": who.get(pid), "started": (by_pid.get(pid) or {}).get("started"),
                   "rian_job": active.get("job") if pid in ours else None} for pid, used, name in apps]
-    ai = [{"pid": r["pid"], "name": r["name"], "owner": r["owner"], "started": r["started"]} for r in rows
-          if fleet.AI_PROCESS.match(r["name"]) or r["name"].lower() in ("ollama app.exe", "ollama_llama_server.exe", "lm studio.exe")]
+    ai = [{"pid": r["pid"], "name": r["name"], "owner": who.get(r["pid"]), "started": r["started"]} for r in ai_rows]
     exe = ollama_exe(s)
     version = (fleet._run([exe, "--version"], timeout=20) or "").strip() if exe else None
     try:
@@ -333,7 +348,7 @@ class _Sampler(threading.Thread):
     def run(self):
         while not self.stop.is_set():
             try:
-                pids = tree_pids(processes(owners=False), self.root)
+                pids = tree_pids(processes(), self.root)
                 self.pids |= pids
                 self.peak_job_mib = max(self.peak_job_mib, sum(u for p, u, _ in self.gpu.apps() if p in pids))
                 used = self.gpu.used()
@@ -345,7 +360,7 @@ class _Sampler(threading.Thread):
 
 
 def _alive(pid):
-    return pid in {r["pid"] for r in processes(owners=False)}
+    return pid in {r["pid"] for r in processes()}
 
 
 def _release(gpu, before, before_pids, clock, sleep, wait_s=20):
@@ -490,7 +505,7 @@ def r11_run(cfg, params, job_id, progress, cancelled, owner_cancelled, serve_arg
         end = clock() + 20
         leftover = []
         while True:
-            alive = {r["pid"] for r in processes(owners=False)}
+            alive = {r["pid"] for r in processes()}
             leftover = sorted((sampler.pids | {proc.pid}) & alive)
             if not leftover or clock() > end:
                 break
