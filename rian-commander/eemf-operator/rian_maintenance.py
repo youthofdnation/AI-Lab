@@ -56,13 +56,28 @@ def root_too_broad(root, platform):
             or any(r.startswith(s + sep) and sep not in r[len(s) + 1:] for s in ONE_BELOW[family]))
 
 
+# A root may name a work folder under the agent user's home ("~/rian-exec-test", macOS and Linux only): the owner
+# does not need the account name, and the apply step creates that one folder (empty, private) if it is missing.
+HOME_ROOT = re.compile(r"~/(?!\.\.?(?:/|$))[^/\0\r\n]+(?:/[^/\0\r\n]+)*/?")
+
+
+def expand_root(root):
+    return os.path.join(os.path.expanduser("~"), root[2:].rstrip("/")) if root.startswith("~/") else root
+
+
+def expanded_policy(policy):
+    """The policy as the agent stores and enforces it: every root an absolute path."""
+    return {**policy, "roots": [expand_root(r) for r in policy["roots"]]}
+
+
 def validate_exec_policy(policy, platform):
     if not isinstance(policy, dict) or set(policy) != POLICY_KEYS or platform not in PLATFORM_SHELLS:
         raise MaintenanceError("INVALID_EXEC_POLICY")
     roots, shells = policy["roots"], policy["shells"]
     absolute = re.compile(r"[A-Za-z]:[\\/]" if platform == "win32" else r"/")
     if (not isinstance(roots, list) or not 1 <= len(roots) <= 16 or len(set(roots)) != len(roots) or
-            any(not isinstance(r, str) or len(r) > 1024 or not absolute.match(r) or any(c in r for c in "\0\r\n")
+            any(not isinstance(r, str) or len(r) > 1024 or any(c in r for c in "\0\r\n")
+                or not (absolute.match(r) or (platform != "win32" and HOME_ROOT.fullmatch(r)))
                 or re.search(r"(^|[\\/])\.\.?([\\/]|$)", r) for r in roots)):
         raise MaintenanceError("INVALID_EXEC_POLICY")
     if any(root_too_broad(r, platform) for r in roots):
@@ -260,7 +275,7 @@ def agent_status(cfg, agent_file, known_kinds, version=None):
         updates.append({k: j.get(k) for k in ("update_id", "kind", "release", "state", "started_at", "finished_at", "error")})
     return {"ok": True, "device": cfg["device_id"], "version": version, "platform": sys.platform,
             "python": "%d.%d.%d" % sys.version_info[:3], "agent_sha256": sha_file(agent_file), "files": installed_files(agent_dir), "known_kinds": sorted(known_kinds),
-            "allowed_kinds": sorted(cfg["allowed_kinds"]), "service": service_state(), "restart_target": restart_target(),
+            "allowed_kinds": sorted(cfg["allowed_kinds"]), "exec": cfg.get("exec"), "service": service_state(), "restart_target": restart_target(),
             "started": read_marker(cfg, "agent-started"), "online": read_marker(cfg, "agent-online"), "updates": updates}
 
 
@@ -297,7 +312,7 @@ def compare(agent_dir, release, cfg):
             "changed": sorted(n for n, h in files.items() if n in installed and installed[n] != h),
             "missing": sorted(n for n in files if n not in installed),
             "kinds_to_add": [k for k in release["add_kinds"] if k not in cfg["allowed_kinds"]],
-            "policy_change": "exec_policy" in release and release["exec_policy"] != cfg.get("exec"),
+            "policy_change": "exec_policy" in release and expanded_policy(release["exec_policy"]) != cfg.get("exec"),
             "installed": installed}
 
 
@@ -311,7 +326,7 @@ def update_check(cfg, agent_file, release):
             "up_to_date": not _pending(c),
             "files": {k: c[k] for k in ("same", "changed", "missing")}, "kinds_to_add": c["kinds_to_add"],
             "installed": c["installed"], "target": release["files"],
-            **({"exec_policy": {"current": cfg.get("exec"), "target": release["exec_policy"], "changes": c["policy_change"]}}
+            **({"exec_policy": {"current": cfg.get("exec"), "target": expanded_policy(release["exec_policy"]), "changes": c["policy_change"]}}
                if "exec_policy" in release else {})}
 
 
@@ -453,8 +468,14 @@ def update_apply(cfg, config_path, agent_file, release, job_id, progress=lambda 
         journal.step("current", files=c["installed"])
         if other_jobs(cfg, job_id):
             raise MaintenanceError("OTHER_JOBS_RUNNING")
-        if "exec_policy" in release:
-            roots = release["exec_policy"]["roots"]
+        policy = expanded_policy(release["exec_policy"]) if "exec_policy" in release else None
+        if policy:
+            roots = policy["roots"]
+            for given, root in zip(release["exec_policy"]["roots"], roots):
+                # Only a folder named under the home folder is created, and only that folder (its parent must exist).
+                if given.startswith("~/") and not os.path.lexists(root) and os.path.isdir(os.path.dirname(root)):
+                    os.mkdir(root, 0o700)
+                    journal.step("root_created", root=root)
             if not all(os.path.isdir(r) for r in roots):
                 raise MaintenanceError("EXEC_POLICY_ROOT_NOT_FOUND")  # a mistyped root must not become the scope
             if any(root_too_broad(os.path.realpath(r), release["platform"]) for r in roots):
@@ -476,7 +497,7 @@ def update_apply(cfg, config_path, agent_file, release, job_id, progress=lambda 
         new_cfg = {**cfg_now, "allowed_kinds": list(dict.fromkeys([*cfg_now["allowed_kinds"], *release["add_kinds"]]))}
         if "exec_policy" in release:
             # The owner approved this exact policy with the release; the staged agent checks it below.
-            new_cfg["exec"] = release["exec_policy"]
+            new_cfg["exec"] = policy
         config_bytes = json.dumps(new_cfg, ensure_ascii=False, sort_keys=True).encode("utf-8")
         progress(stage="validate", percent=40)
         staging = maint_dir(cfg) / "staging" / job_id
@@ -500,7 +521,7 @@ def update_apply(cfg, config_path, agent_file, release, job_id, progress=lambda 
                                               expected, journal, service, clock, sleep)
         result = {"ok": True, "update_id": job_id, "release": release["id"], "commit": release["commit"],
                   "changed": c["changed"], "added": c["missing"], "kinds_added": c["kinds_to_add"],
-                  "exec_policy_set": bool(c["policy_change"]),
+                  "exec_policy_set": bool(c["policy_change"]), **({"exec_policy": policy} if policy else {}),
                   "from_agent_sha256": before.get("rian-v2-agent.py"), "to_agent_sha256": expected,
                   "backup": job_id, "restart": restart_target(), "reconnected": joined, "health": health}
         journal.finish("SUCCEEDED", to=installed_files(agent_dir))

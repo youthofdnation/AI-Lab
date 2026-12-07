@@ -43,7 +43,7 @@ BASE_PATH = "rian-commander/eemf-operator"
 # SHA-256 (LF text) of the reviewed files at the release commit.
 FILES = {
     "rian-v2-agent.py": "4a9852c7b85d819309662d3ba27cd3134bb12bf3a6567c3a552dc42a711cb3df",
-    "rian_maintenance.py": "7d9674c949481fe05901c600d919427164e804585b9b9377e8e419660d30080e",
+    "rian_maintenance.py": "cebffa8f8ce5343941f1f99c068d7c75c9463e5a0e70145f475a355cfb92b668",
     "rian_mail_index.py": "03c8607d195285ab050bca3093f522f336d5b55b26cc1f83058575d08c1f8878",
     "tenant-artifact-agent.py": "01934c2dd9d8be560aa43a16b812497d617ec666361c1c8ec37be41ec1e6eab9",
     "storage_inventory.py": "b6590d3f894523b91b1c7cb3b4019fc3880ecb395861f6adc66ca51c03ac3904",

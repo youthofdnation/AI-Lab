@@ -368,8 +368,10 @@ export function rootTooBroad(root,platform){
 export function validateExecPolicy(p,platform){
   if(!p||typeof p!=='object'||Array.isArray(p)||Object.keys(p).sort().join(',')!=='allow_stdin,max_parallel,max_timeout_seconds,roots,shells')throw Error('INVALID_EXEC_POLICY');
   const abs=platform==='win32'?/^[A-Za-z]:[\\/]/:/^\//;
+  // "~/folder" (macOS, Linux): a work folder under the agent user's home, created empty by the apply step if missing.
+  const home=platform==='win32'?null:/^~\/(?!\.\.?(\/|$))[^\/\0\r\n]+(\/[^\/\0\r\n]+)*\/?$/;
   if(!Array.isArray(p.roots)||p.roots.length<1||p.roots.length>16||new Set(p.roots).size!==p.roots.length||
-    !p.roots.every(r=>typeof r==='string'&&r.length<=1024&&abs.test(r)&&!/[\0\r\n]/.test(r)&&!/(^|[\\/])\.\.?([\\/]|$)/.test(r)))throw Error('INVALID_EXEC_POLICY');
+    !p.roots.every(r=>typeof r==='string'&&r.length<=1024&&(abs.test(r)||!!home?.test(r))&&!/[\0\r\n]/.test(r)&&!/(^|[\\/])\.\.?([\\/]|$)/.test(r)))throw Error('INVALID_EXEC_POLICY');
   if(p.roots.some(r=>rootTooBroad(r,platform)))throw Error('EXEC_POLICY_ROOT_TOO_BROAD');
   const shells=PLATFORM_SHELLS[platform];
   if(!shells||!Array.isArray(p.shells)||!p.shells.length||new Set(p.shells).size!==p.shells.length||!p.shells.every(s=>shells.includes(s)))throw Error('INVALID_EXEC_POLICY');
@@ -420,7 +422,8 @@ function agentKinds(releases){
   const releaseLines=r=>['대상 PC: '+r.device+' ('+r.platform+')','릴리스: '+r.id+' · 고정 커밋 '+r.commit+' ('+r.repo+')',
     ...Object.entries(r.files).map(([n,h])=>'파일 '+n+' · SHA-256 '+h),
     'PC 허용 작업 추가: '+(r.add_kinds.length?r.add_kinds.join(', '):'없음'),
-    ...(r.exec_policy?['⚠ 이 PC의 원격 실행을 켬 — 로컬 실행 정책 설정: 허용 디렉터리 '+r.exec_policy.roots.join(', '),
+    ...(r.exec_policy?['⚠ 이 PC의 원격 실행을 켬 — 로컬 실행 정책 설정: 허용 디렉터리 '+r.exec_policy.roots.join(', ')+
+      (r.exec_policy.roots.some(x=>x.startsWith('~/'))?' (~ = 이 PC의 에이전트 사용자 홈 폴더. 없으면 그 폴더 하나만 빈 폴더로 새로 만듦)':''),
       '셸 '+r.exec_policy.shells.join(', ')+' · 명령 최대 '+Math.round(r.exec_policy.max_timeout_seconds/60)+'분 · 실행 중 입력 '+(r.exec_policy.allow_stdin?'허용':'불허')+' · 동시 실행 '+r.exec_policy.max_parallel+'개',
       '켠 뒤에도 모든 명령·파일 작업은 매번 또는 시간 제한 세션으로 패스키 승인, 위험 명령은 개별 승인, 차단 명령은 실행 불가. 에이전트 자신의 설치·상태·토큰 폴더는 파일 도구로 열 수 없음']:[])];
   return {

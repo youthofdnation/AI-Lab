@@ -250,6 +250,40 @@ class ExecPolicy(Install):
         self.assertEqual(rollback["removed"], ["rian_exec.py"])
         self.assertEqual(self.config.read_bytes(), self.old_config, "no exec policy and no exec kinds after the rollback")
 
+    def home(self):
+        home = Path(tempfile.mkdtemp(prefix="rian-exec-home-", dir=TMP_BASE))
+        self.addCleanup(shutil.rmtree, home, True)
+        old = os.environ.get("HOME")
+        os.environ["HOME"] = str(home)
+        self.addCleanup(lambda: os.environ.__setitem__("HOME", old) if old is not None else os.environ.pop("HOME", None))
+        return home
+
+    @unittest.skipIf(sys.platform == "win32", "home-relative roots are for macOS and Linux")
+    def test_a_home_relative_root_is_created_once_and_stored_as_an_absolute_path(self):
+        home = self.home()
+        release = {**self.release, "exec_policy": {**self.policy, "roots": ["~/rian-exec-test"]}}
+        target = home / "rian-exec-test"
+        self.assertEqual(maint.update_check(self.cfg, self.agent_file, release)["exec_policy"]["target"]["roots"], [str(target)])
+        update = self.apply(release)
+        self.assertTrue(target.is_dir())
+        self.assertEqual(target.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(list(target.iterdir()), [], "an empty folder, nothing else")
+        self.assertEqual(update["exec_policy"]["roots"], [str(target)], "the result tells the owner the real path")
+        self.cfg = json.loads(self.config.read_text("utf-8"))
+        self.assertEqual(self.cfg["exec"]["roots"], [str(target)], "the agent enforces the absolute path")
+        self.assertTrue(maint.update_check(self.cfg, self.agent_file, release)["up_to_date"], "the same release is no change")
+        self.assertEqual(maint.agent_status(self.cfg, self.agent_file, agent.KNOWN_KINDS)["exec"]["roots"], [str(target)])
+
+    @unittest.skipIf(sys.platform == "win32", "home-relative roots are for macOS and Linux")
+    def test_home_relative_roots_are_strict_and_create_one_folder_only(self):
+        home = self.home()
+        for roots, code in ((["~"], "INVALID_EXEC_POLICY"), (["~/"], "INVALID_EXEC_POLICY"), (["~/../x"], "INVALID_EXEC_POLICY"),
+                            (["~root/x"], "INVALID_EXEC_POLICY"), (["~/no-such-parent/inner"], "EXEC_POLICY_ROOT_NOT_FOUND")):
+            with self.assertRaisesRegex(maint.MaintenanceError, code):
+                self.apply({**self.release, "exec_policy": {**self.policy, "roots": roots}})
+            self.assert_untouched()
+        self.assertEqual(list(home.iterdir()), [], "nothing was created for a refused root")
+
     def test_a_policy_change_alone_is_an_update(self):
         self.apply()
         self.cfg = json.loads(self.config.read_text("utf-8"))

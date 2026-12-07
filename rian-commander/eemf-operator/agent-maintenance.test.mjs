@@ -64,6 +64,16 @@ test('the allowed-root rule is the same as on the PC (shared cases with rian_exe
   for(const [root,family,refused] of roots)assert.equal(rootTooBroad(root,family==='win32'?'win32':'darwin'),refused,root);
 });
 
+test('a release may name a work folder under the home folder (macOS), never the home itself or a Windows path form',()=>{
+  const exec={roots:['~/rian-exec-test'],shells:['zsh'],max_timeout_seconds:600,allow_stdin:true,max_parallel:2};
+  const withPolicy=(p,over={})=>release({add_kinds:['exec.run'],files:{'rian_exec.py':'3'.repeat(64)},exec_policy:p,...over});
+  assert.deepEqual(validateAgentReleases([withPolicy(exec)])[0].exec_policy.roots,['~/rian-exec-test']);
+  for(const bad of ['~','~/','~/..','~/../x','~root/x','~/a/../b','~\\x'])
+    assert.throws(()=>validateAgentReleases([withPolicy({...exec,roots:[bad]})]),/INVALID_EXEC_POLICY/,bad);
+  const lines=new LongJobKinds({agentReleases:[withPolicy(exec)]}).get('agent.update.apply').describe({release_id:'mac-agent-2026-12-05',release:validateAgentReleases([withPolicy(exec)])[0]}).join('\n');
+  assert.match(lines,/~ = 이 PC의 에이전트 사용자 홈 폴더/);
+});
+
 test('maintenance kinds expand a release id for their own device only, are never grantable and need a passkey',()=>{
   const kinds=new LongJobKinds({agentReleases:[release(),release({id:'other-pc-release',device:'pcB'})]});
   for(const k of AGENT_KIND_NAMES){
