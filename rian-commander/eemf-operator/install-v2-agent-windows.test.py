@@ -151,6 +151,8 @@ class Installer(unittest.TestCase):
                          ("agent", DEVICE, out["token_sha256"]))
         self.assertEqual((reg["fleet_device"]["gpuSlots"], reg["fleet_device"]["maxConcurrent"]), (0, 1))
         self.assertEqual(reg["fleet_device"]["allowedKinds"], out["allowed_kinds"])
+        self.assertEqual(reg["device"], {"id": DEVICE, "tenantId": "<same tenantId as the Mac>"},
+                         "with a fleet policy a device entry with kinds stops the server (FLEET_POLICY_OWNS_DEVICE_KINDS)")
         cfg = self.config()
         self.assertEqual(cfg, {"relay_url": RELAY, "device_id": DEVICE, "state_dir": str(self.pp["state"]),
                                "token_file": str(self.pp["token"]), "allowed_kinds": ["storage.inventory", "diag.wait"],
@@ -331,6 +333,9 @@ class ResearchProfile(unittest.TestCase):
         self.assertEqual(pinned["allowed_kinds"], ["research.inventory", "research.model_hash", "youngmin.r11"])
         self.assertEqual(json.loads(self.pp["config"].read_text("utf-8"))["research"]["model_sha256"], "ab" * 32)
         self.assertEqual(pinned["token_sha256"], out["token_sha256"], "the same research token is kept")
+        self.assertNotIn("allowedKinds", pinned["register_on_server"]["device"])
+        self.assertEqual(pinned["register_on_server"]["fleet_device"]["allowedKinds"], ["research.inventory", "research.model_hash"],
+                         "the server adds youngmin.r11 itself once it pins the model")
 
     def test_refusals(self):
         for research, code in (({**self.research, "model": "Qwen3:8B"}, "RESEARCH_MODEL_REQUIRED"),

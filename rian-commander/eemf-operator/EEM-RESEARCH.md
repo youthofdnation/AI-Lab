@@ -87,6 +87,7 @@ Youngmin R11 실제 자원 제어 검증이 멈춰 있다. 원인은 세 가지�
    - EEM의 `%USERPROFILE%\.ollama`에는 `models` 폴더가 없다(2026-12-07 읽기 전용 확인). 인벤토리의 `ollama.models_dir`와 `service_models`(PC의 Ollama 서비스가 아는 모델과 digest, GET 조회만)로 실제 위치와 이름을 먼저 확인한다.
 2. **서버 등록 (Mac Stage 재배포, 별도 승인)**
    - `RIAN_STAGE_PRINCIPALS_JSON`, `RIAN_STAGE_DEVICES_JSON`: `register_on_server`의 `principal`, `device`를 추가한다.
+     - `device` 항목에는 `allowedKinds`를 넣지 않는다. Fleet 정책이 있는 서버에서는 허용 작업을 `fleet_device`만 정하고, `device`에 넣으면 서버가 시작하지 않는다(`FLEET_POLICY_OWNS_DEVICE_KINDS`).
    - `RIAN_STAGE_FLEET_POLICY_JSON`:
      - `fleet_device`(`gpuSlots: 1`, `maxConcurrent: 1`, 연구 작업만, `synthetic`)를 추가한다.
      - **이 스테이지의 거부 목록에서 DESKTOP-EEMFO3L만 뺀다.** `DEVICE_DENIED`의 원인이 이것이다. 1Q 등 다른 거부는 그대로 둔다.

@@ -66,7 +66,7 @@
    출력의 `token_sha256`과 `register_on_server`를 서버 담당에게 전달한다. 토큰 자체는 출력되지 않는다.
 4. **서버 등록(스테이징 배포, 별도 승인):**
    - `RIAN_STAGE_PRINCIPALS_JSON`: `principal` 항목을 추가한다. `tenantId`는 Mac과 같은 값이다.
-   - `RIAN_STAGE_DEVICES_JSON`: `device` 항목을 추가한다.
+   - `RIAN_STAGE_DEVICES_JSON`: `device` 항목을 추가한다. `allowedKinds`는 넣지 않는다. Fleet 정책이 있으면 허용 작업은 `fleet_device`만 정하고, `device`에 넣으면 서버가 시작하지 않는다(`FLEET_POLICY_OWNS_DEVICE_KINDS`).
    - `RIAN_STAGE_FLEET_POLICY_JSON`: `devices`에 `fleet_device` 항목을 추가한다.
      - 1Q가 Fleet 거부 목록(denylist)에 있으면 추가할 수 없다. 서버가 시작할 때 거부하므로 소유자 결정이 먼저다.
    - `diag.wait`는 `RIAN_STAGE_ALLOW_DIAGNOSTICS=1`일 때만 서버가 안다. 꺼져 있으면 서버 쪽 항목에서 `diag.wait`를 빼야 한다. 빼지 않으면 `FLEET_POLICY_UNKNOWN_KIND`로 서버가 시작하지 않는다.

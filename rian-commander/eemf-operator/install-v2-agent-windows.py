@@ -283,20 +283,23 @@ def token_sha(pp, cfg):
 
 
 def registration(device, digest, kinds):
-    """What the owner adds on the server (RIAN_STAGE_PRINCIPALS_JSON, _DEVICES_JSON, _FLEET_POLICY_JSON)."""
+    """What the owner adds on the server (RIAN_STAGE_PRINCIPALS_JSON, _DEVICES_JSON, _FLEET_POLICY_JSON). With a fleet
+    policy the kinds live only in the fleet entry: a device entry with allowedKinds stops the server
+    (FLEET_POLICY_OWNS_DEVICE_KINDS)."""
     tenant = "<same tenantId as the Mac>"
     if FOLDER == PROFILES["research"]["folder"]:
         return {"principal": {"id": "agent-research-" + device.lower(), "tenantId": tenant, "kind": "agent", "deviceId": device,
                               "tokenSha256": digest},
-                "device": {"id": device, "tenantId": tenant, "allowedKinds": kinds},
+                "device": {"id": device, "tenantId": tenant},
                 "fleet_device": {"id": device, "hostname": device, "role": "EEM restricted AI research (separate from the mail agent)",
                                  "status": "ACTIVE", "maxConcurrent": 1, "gpuSlots": 1, "ramReserveMiB": 8192,
-                                 "allowedKinds": kinds, "dataClasses": ["synthetic"]},
+                                 # youngmin.r11 is added by the server itself once RIAN_STAGE_EEM_RESEARCH_JSON pins the model
+                                 "allowedKinds": [k for k in kinds if k != "youngmin.r11"], "dataClasses": ["synthetic"]},
                 "eem_research": {"device": device, "model": "<the pinned model>", "model_sha256": None},
                 "note": "remove this PC from that server's fleet denylist only for this research device entry"}
     return {"principal": {"id": "agent-" + device.lower(), "tenantId": tenant, "kind": "agent", "deviceId": device,
                           "tokenSha256": digest},
-            "device": {"id": device, "tenantId": tenant, "allowedKinds": kinds},
+            "device": {"id": device, "tenantId": tenant},
             "fleet_device": {"id": device, "hostname": device, "role": "SALPION production PC: read-only checks only",
                              "status": "ACTIVE", "maxConcurrent": 1, "gpuSlots": 0, "ramReserveMiB": 16384,
                              "allowedKinds": kinds, "dataClasses": ["synthetic", "storage_metadata"]}}

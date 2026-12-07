@@ -15,7 +15,7 @@ import {LongJobQueue} from './durable-long-jobs.mjs';
 import {LongJobKinds,RESEARCH_KIND_NAMES,validateResearchConfig} from './long-job-kinds.mjs';
 import {FleetPolicy} from './fleet-policy.mjs';
 import {createLongJobHandler,hashApprovalPassword} from './long-job-http.mjs';
-import {stagingConfigFromEnv} from './staging-server.mjs';
+import {stagingConfigFromEnv,createStagingService} from './staging-server.mjs';
 
 const sha=b=>createHash('sha256').update(b).digest('hex');
 const EEM='DESKTOP-EEMFO3L',MAC='Oui-MacStudio.local',PIN='ab'.repeat(32),MODEL='gemma3:4b-it-qat';
@@ -119,4 +119,29 @@ test('staging: the research device must be ACTIVE, research-only, and have a GPU
     assert.throws(()=>stagingConfigFromEnv({...env,...over}),code,JSON.stringify(over));
   const off=stagingConfigFromEnv({...env,RIAN_STAGE_EEM_RESEARCH_JSON:''});
   assert.equal(off.research,undefined);
+});
+
+test('staging boots with exactly what the research installer prints (device without kinds, fleet entry with them)',()=>{
+  const dir=mkdtempSync(join(tmpdir(),'rian-research-boot-'));
+  const store=new StagingSqlite({filename:join(dir,'s.db'),encryptionKeyHex:randomBytes(32).toString('hex')});
+  try{
+    // The installer's register_on_server for the research profile (install-v2-agent-windows.py registration()).
+    const reg={principal:{id:'agent-research-desktop-eemfo3l',tenantId:'A',kind:'agent',deviceId:EEM,tokenSha256:sha(randomBytes(40))},
+      device:{id:EEM,tenantId:'A'},
+      fleet_device:{id:EEM,hostname:EEM,role:'EEM restricted AI research (separate from the mail agent)',status:'ACTIVE',maxConcurrent:1,
+        gpuSlots:1,ramReserveMiB:8192,allowedKinds:['research.inventory','research.model_hash'],dataClasses:['synthetic']}};
+    const macFleet={id:MAC,hostname:MAC,status:'ACTIVE',maxConcurrent:1,allowedKinds:['fleet.inventory'],dataClasses:['synthetic']};
+    const env=(over={})=>({RIAN_STAGE_JOBS_ENABLED:'1',RIAN_STAGE_ALLOW_FLEET:'1',RIAN_STAGE_PUBLIC_URL:ORIGIN,RIAN_STAGE_FORM_SECRET:randomBytes(32).toString('hex'),
+      RIAN_STAGE_PRINCIPALS_JSON:JSON.stringify([{id:'oa',tenantId:'A',kind:'owner',tokenSha256:sha('o')},{id:'ob',tenantId:'B',kind:'owner',tokenSha256:sha('p')},reg.principal]),
+      RIAN_STAGE_DEVICES_JSON:JSON.stringify([{id:MAC,tenantId:'A'},{id:'pcB',tenantId:'B'},over.device||reg.device]),
+      RIAN_STAGE_APPROVERS_JSON:JSON.stringify([{tenantId:'A',ownerId:'oa',...hashApprovalPassword('synthetic-owner-password-boot')}]),
+      RIAN_STAGE_FLEET_POLICY_JSON:JSON.stringify({version:1,denylist:{deviceIds:over.deny||['DESKTOP-1QGT8D6']},devices:[macFleet,reg.fleet_device]}),
+      RIAN_STAGE_EEM_RESEARCH_JSON:JSON.stringify({device:EEM,model:MODEL})});
+    const boot=over=>createStagingService({store,config:stagingConfigFromEnv(env(over))});
+    const {server}=boot();
+    server.close();
+    assert.throws(()=>boot({device:{...reg.device,allowedKinds:['research.inventory']}}),/FLEET_POLICY_OWNS_DEVICE_KINDS/,
+      'with a fleet policy the device entry must not carry kinds');
+    assert.throws(()=>boot({deny:['DESKTOP-1QGT8D6',EEM]}),/FLEET_POLICY_DENIED_DEVICE_LISTED|FLEET_DENIED_DEVICE_REGISTERED/,'EEM must leave this stage\'s denylist');
+  }finally{store.close();rmSync(dir,{recursive:true,force:true});}
 });
