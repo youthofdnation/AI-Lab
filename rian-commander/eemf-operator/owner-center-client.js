@@ -233,7 +233,9 @@ function pendingHtml(j){
       '<button data-action="decide" data-decision="approve" data-id="'+esc(j.job_id)+'" data-digest="'+esc(j.digest)+'">승인</button>')+deny+
     (j.mode==='AUTO'&&j.auto_grantable?'<p><label class="inline">자동 승인 기간 <select data-grant="minutes"><option value="15">15분</option><option value="30">30분</option><option value="60" selected>60분</option></select></label>'+
       '<label class="inline">횟수 <select data-grant="runs"><option value="3">3회</option><option value="10" selected>10회</option><option value="30">30회</option></select></label>'+
-      '<button data-action="decide-grant" data-id="'+esc(j.job_id)+'" data-digest="'+esc(j.digest)+'">승인 + 같은 범위 자동 승인</button></p>':''):
+      '<button data-action="decide-grant" data-id="'+esc(j.job_id)+'" data-digest="'+esc(j.digest)+'">승인 + 같은 범위 자동 승인</button></p>':'')+
+    // The existing passkey repeat approval for storage inventory stays available outside Always Ask and Deny.
+    (j.grantable&&j.mode!=='ASK'&&j.mode!=='DENY'?'<button data-action="repeat-inventory" data-id="'+esc(j.job_id)+'">패스키로 저장장치 조회 24시간·추가 12회 승인</button>':''):
     how==='passkey'?'<button data-action="approve-job" data-id="'+esc(j.job_id)+'">패스키로 이번 작업만 승인</button>'+
       (j.grantable?'<button data-action="repeat-inventory" data-id="'+esc(j.job_id)+'">동일 장치 저장장치 조회를 24시간 동안 추가 12회 승인</button>':'')+deny:
     '<p class="muted">패스키 전용 작업이라 이 관리센터에서는 승인할 수 없습니다.</p>'+deny;
