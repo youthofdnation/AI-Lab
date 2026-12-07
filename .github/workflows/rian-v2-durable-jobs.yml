@@ -159,6 +159,8 @@ jobs:
           bun build gateway.deploy.input.ts --target=bun --minify --outfile=compact/rian-owner-compact.js
           node compact-utf8.mjs compact/rian-owner-compact.js | tee /tmp/utf8.json
           echo "::notice::$(cat /tmp/utf8.json)"
+          node compact-pack.mjs compact/rian-owner-compact.js | tee /tmp/pack.json
+          echo "::notice::$(cat /tmp/pack.json)"
       - name: Compact payload stays under the Railway Function limit
         working-directory: rian-commander/eemf-operator
         run: |

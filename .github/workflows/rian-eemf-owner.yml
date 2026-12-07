@@ -36,7 +36,12 @@ jobs:
           node compact-css.mjs
           bun build gateway.deploy.input.ts --target=bun --minify --outfile=/tmp/rian-owner-compact.js
           node compact-utf8.mjs /tmp/rian-owner-compact.js
-          node -e 'const fs=require("node:fs");const n=fs.statSync("/tmp/rian-owner-compact.js").size;console.log("RIAN_COMPACT_BYTES",n);if(n>=98295)process.exit(1)'
+          cp /tmp/rian-owner-compact.js /tmp/rian-owner-plain.js
+          node compact-pack.mjs /tmp/rian-owner-compact.js
+          node -e 'const fs=require("node:fs");const n=fs.statSync("/tmp/rian-owner-compact.js").size,p=fs.statSync("/tmp/rian-owner-plain.js").size;console.log("::notice::RIAN_COMPACT_BYTES="+n+" (unpacked "+p+") MAX=98295");if(n>=98295)process.exit(1)'
+      - name: Packed gateway serves the same pages and exports as the plain build under Bun
+        working-directory: rian-commander/eemf-operator
+        run: node compact-pack-check.mjs /tmp/rian-owner-plain.js /tmp/rian-owner-compact.js
       - name: Assert distinct credentials and explicit approval gates
         working-directory: rian-commander/eemf-operator
         run: bun test security.test.ts trusted-session.test.ts connection-preflight.test.ts v2-bridge.test.ts

@@ -33,14 +33,15 @@ jobs:
           const fs = require('node:fs');
           const file = 'gateway.deploy.min.js';
           const size = fs.statSync(file).size;
-          const max = 98295;
-          console.log('RIAN_OWNER_DEPLOY_BYTES=' + size + ' MAX=' + max);
-          if (size >= max) throw Error('Railway Function limit exceeded: ' + size);
+          console.log('RIAN_OWNER_UNPACKED_BYTES=' + size);
           const c = fs.readFileSync(file, 'utf8');
           if (!c.includes('RIAN_DEV_SCOPE_V1')) throw Error('Developer scope missing in generated artifact');
           if (!c.includes('RIAN Commander')) throw Error('Expected service identity missing');
           if (c.includes('dev-salpion-pr16-v1')) throw Error('Project-specific profile accidentally present');
           NODE
+          # Self-extracting payload (same bundle, deflated, SHA-256 checked at start): the plain bundle no longer fits.
+          node compact-pack.mjs gateway.deploy.min.js
+          node -e 'const n=require("node:fs").statSync("gateway.deploy.min.js").size;console.log("RIAN_OWNER_DEPLOY_BYTES="+n+" MAX=98295");if(n>=98295)throw Error("Railway Function limit exceeded: "+n)'
       - name: Import compiled Gateway without starting the service
         working-directory: rian-commander/eemf-operator
         env:
