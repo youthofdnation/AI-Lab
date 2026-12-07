@@ -196,23 +196,49 @@
    7. 루트 안에서 파일 쓰기·읽기를 확인한다.
    8. 위험 명령이 개별 승인을 기다리는지 확인한다.
    9. 세션을 철회하고, 대기 작업이 취소되는지 확인한다.
-   **릴리스 초안 (커밋 `b3e0284`, LF SHA-256).** `RIAN_STAGE_AGENT_RELEASES_JSON`에 넣는다. 소유자가 고를 값은 B의 `roots` 하나뿐이다.
-   - A는 SALPION `mac-agent-testshard-1`을 대신한다. 같은 자체 업데이트 실증(P1)이 되고, `dev.test_shard`도 함께 켠다(서버 쪽 SALPION 변수가 있어야 실제로 쓰인다).
-   - 이미 올라간 maint 릴리스는 넣지 않는다(에이전트가 내려간다).
+   **릴리스 A·B (최종, 커밋 `78e776a069bd18e08558e1262043e60fe1404625`, 파일은 LF 기준 SHA-256)**
+
+   | 릴리스 | 파일 | SHA-256 |
+   |---|---|---|
+   | A `mac-agent-exec-a` | `rian-v2-agent.py` | `4a9852c7b85d819309662d3ba27cd3134bb12bf3a6567c3a552dc42a711cb3df` |
+   | A | `rian_maintenance.py` | `cebffa8f8ce5343941f1f99c068d7c75c9463e5a0e70145f475a355cfb92b668` |
+   | A | `rian_fleet_tasks.py` | `f53ac2bf742ab7eefd73cbbf9a08d169949b77baded47b779c6b202667bac0c0` |
+   | B `mac-agent-exec-b` | `rian_exec.py` | `ebba73f1597c72aaac07e3ce1a7e2c6cdadfd9a003c42e01a395ef77558cd16a` |
+
+   - A는 SALPION `mac-agent-testshard-1`을 대신한다(같은 `rian_fleet_tasks.py`, 더 새 에이전트). 자체 업데이트 실증(P1)이 되고, `dev.test_shard`를 함께 켠다.
+   - B는 원격 실행 10종과 로컬 정책을 켠다. 허용 폴더는 **`~/rian-exec-test` 하나**다. B를 적용할 때 Mac 에이전트가 그 빈 폴더를 만들고(0700), 실제 절대 경로를 적용 결과와 `agent.status`에 알려 준다.
+   - 이 폴더는 시험용 출발점일 뿐 보안 경계가 아니다. 명령은 Mac 사용자 권한으로 실행되며, 작업 디렉터리 제한은 시작 위치와 파일 도구만 제한한다(2절 7).
+   - A·B 모두 서버 릴리스 검증과 작업 종류 정의를 통과한다(원격 실행을 켠 경우와 켜지 않은 경우 모두).
+
+   `RIAN_STAGE_AGENT_RELEASES_JSON`의 기존 목록 끝에 아래 두 항목을 더한다(한 줄 JSON 배열의 원소로).
 
 ```json
-[{"id":"mac-agent-exec-a","device":"Oui-MacStudio.local","platform":"darwin","repo":"youthofdnation/AI-Lab","commit":"b3e0284f447b0deb21eb87e01f038f6cd75ee031",
-  "base_path":"rian-commander/eemf-operator","add_kinds":["dev.test_shard"],
-  "files":{"rian-v2-agent.py":"4a9852c7b85d819309662d3ba27cd3134bb12bf3a6567c3a552dc42a711cb3df",
-           "rian_maintenance.py":"7d9674c949481fe05901c600d919427164e804585b9b9377e8e419660d30080e",
-           "rian_fleet_tasks.py":"f53ac2bf742ab7eefd73cbbf9a08d169949b77baded47b779c6b202667bac0c0"}},
- {"id":"mac-agent-exec-b","device":"Oui-MacStudio.local","platform":"darwin","repo":"youthofdnation/AI-Lab","commit":"b3e0284f447b0deb21eb87e01f038f6cd75ee031",
-  "base_path":"rian-commander/eemf-operator",
-  "add_kinds":["exec.run","exec.processes","file.read","file.list","file.info","file.search","file.write","file.edit","file.mkdir","file.move"],
-  "files":{"rian_exec.py":"ebba73f1597c72aaac07e3ce1a7e2c6cdadfd9a003c42e01a395ef77558cd16a"},
-  "exec_policy":{"roots":["<소유자가 고른 폴더, 예: /Users/<이름>/work>"],"shells":["zsh","bash","sh"],
-                 "max_timeout_seconds":3600,"allow_stdin":true,"max_parallel":2}}]
+{"id":"mac-agent-exec-a","device":"Oui-MacStudio.local","platform":"darwin","repo":"youthofdnation/AI-Lab","commit":"78e776a069bd18e08558e1262043e60fe1404625","base_path":"rian-commander/eemf-operator","add_kinds":["dev.test_shard"],"files":{"rian-v2-agent.py":"4a9852c7b85d819309662d3ba27cd3134bb12bf3a6567c3a552dc42a711cb3df","rian_maintenance.py":"cebffa8f8ce5343941f1f99c068d7c75c9463e5a0e70145f475a355cfb92b668","rian_fleet_tasks.py":"f53ac2bf742ab7eefd73cbbf9a08d169949b77baded47b779c6b202667bac0c0"}}
 ```
+
+```json
+{"id":"mac-agent-exec-b","device":"Oui-MacStudio.local","platform":"darwin","repo":"youthofdnation/AI-Lab","commit":"78e776a069bd18e08558e1262043e60fe1404625","base_path":"rian-commander/eemf-operator","add_kinds":["exec.run","exec.processes","file.read","file.list","file.info","file.search","file.write","file.edit","file.mkdir","file.move"],"files":{"rian_exec.py":"ebba73f1597c72aaac07e3ce1a7e2c6cdadfd9a003c42e01a395ef77558cd16a"},"exec_policy":{"roots":["~/rian-exec-test"],"shells":["zsh","bash","sh"],"max_timeout_seconds":1800,"allow_stdin":true,"max_parallel":2}}
+```
+
+   **Railway (`rian-v2-mac-stage`) 변수 변경.** 나머지 변수는 그대로 둔다. EEM 연구, SALPION, Google, 패스키, 메일 관련 값은 바꾸지 않는다.
+
+   | 변수 | 값 | 상태 |
+   |---|---|---|
+   | `RIAN_STAGE_AGENT_RELEASES_JSON` | 기존 목록 + 위 A·B | 있음, 항목만 추가 |
+   | `RIAN_STAGE_REMOTE_EXEC` | `1` | 새로 추가 |
+   | `RIAN_STAGE_REMOTE_EXEC_DEVICES` | `["Oui-MacStudio.local"]` | 새로 추가 |
+
+   `RIAN_STAGE_AGENT_MAINTENANCE`, `RIAN_STAGE_AGENT_MAINTENANCE_DEVICE`, Fleet 정책은 이미 있다. 원격 실행은 EEM 연구 장치에는 켤 수 없다(`REMOTE_EXEC_NOT_ON_RESEARCH_DEVICE`).
+
+   **배포.** 서비스는 `feature/rian-commander-v2-eem-research-20261207`을 따라간다. 이 브랜치를 이 커밋으로 fast-forward하고 "Deploy latest commit"으로 배포한다. 변수 변경도 같은 배포에 실린다.
+
+   **실기기 확인 (소유자 동작 최소: 패스키 3회, 클릭 2회).** 모든 요청은 ChatGPT가 한 번에 이어서 보낸다.
+   1. A 적용 → 패스키 1회. 에이전트가 다시 연결되면 끝.
+   2. B 적용 → 패스키 1회. 결과의 `exec_policy.roots`가 시험 폴더의 실제 경로다.
+   3. 권한센터에서 Mac을 Auto로 → 클릭 1회(로그인 10분 안이면 암호·패스키 없이).
+   4. 실행 세션 요청(15분, 6회, 그 폴더, 기능 run·read·write·edit) → 패스키 1회.
+   5. 세션 안에서 승인 없이: `pwd && ls -la` 실행과 출력 조회, 파일 생성(`file.write`), 정밀 편집(`file.edit`), 읽기(`file.read`), `cat`으로 확인.
+   6. 권한센터에서 세션 즉시 철회 → 클릭 1회. 이어서 같은 종류 요청 1건이 승인 대기로 바뀌는지 확인하고 거부한다.
 
 4. **소유자가 정할 것:** Mac의 허용 루트(예: 작업 폴더, 외장 SSD 안의 프로젝트 폴더). 홈 폴더 전체, 외장 볼륨 하나 전체, `/Volumes`는 규칙상 허용되지 않는다(그 안의 하위 폴더는 가능).
 5. **장치별 순서:** Mac → 1Q → EEM·기타 Windows. 장치마다 따로 승인한다.
