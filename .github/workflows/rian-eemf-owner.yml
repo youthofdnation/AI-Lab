@@ -22,6 +22,14 @@ jobs:
         run: |
           bun build gateway.ts --target=bun --outfile=/tmp/rian-eemf-gateway.js
           bun build relay.ts --target=bun --outfile=/tmp/rian-eemf-relay.js
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      # The real gateway.ts under Node (Bun.env/Bun.serve shim), a stand-in relay: OAuth, MCP, owner center login,
+      # click / password / auto decisions, DENY, grants, logout-all.
+      - name: Unified approval - click approval, modes, scoped grants, step-up
+        working-directory: rian-commander/eemf-operator
+        run: node --test --test-reporter=spec approval-center.test.mjs
       - name: Verify compact Railway Function payload preserves portal CSS
         working-directory: rian-commander/eemf-operator
         run: |

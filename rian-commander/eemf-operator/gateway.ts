@@ -678,6 +678,7 @@ async function smokeScopedWrite(id,args,clientId){
  }finally{s.busy=false}
 }
 export async function trustedDispatch(name,args,clientId){
+ if(name==="rian_eemf_request_trusted_session"||name==="rian_eemf_run_trusted_command")assertNotDenied();
  if(name==="rian_eemf_request_trusted_session")return newTrustedSession(clientId,args.profile);
  const s=ownedSession(args.session_id,clientId),state=currentSessionState(s);
  if(name==="rian_eemf_trusted_session_status")return sessionReply(sessionSummary(args.session_id,s));
@@ -725,6 +726,7 @@ async function sendBackend(name,args,clientId){
   if(!a||a.exp<now()||a.clientId!==clientId)throw Error("Unknown, expired or unauthorized action");
   return {content:[{type:"text",text:JSON.stringify({action_id:args.action_id,status:a.status,device,completed:a.done||null,summary:a.summary||null})}]};
  }
+ if(name==="rian_eemf_request_write"||name==="rian_eemf_request_command")assertNotDenied();
  if(name==="rian_eemf_request_write"){
   for(const [sid,s] of trustedSessions){
    if(s.clientId===clientId&&s.profile===SMOKE_PROFILE&&currentSessionState(s)==="ACTIVE"&&smokeWriteAllowed(args))
@@ -736,6 +738,7 @@ async function sendBackend(name,args,clientId){
    if(s.clientId===clientId&&s.profile===DEV_TASK_PROFILE&&currentSessionState(s)==="ACTIVE"&&s.scope&&devTaskAllowedWrite(args,s.scope))
     return devTaskWrite(sid,args,clientId);
   }
+  const auto=await autoRun("rian_eemf_write_file",args,clientId);if(auto)return auto;
  }
  if(name==="rian_eemf_request_command"){
   const {approval_mode,...command}=args;
@@ -750,6 +753,7 @@ async function sendBackend(name,args,clientId){
     if(s.clientId===clientId&&(s.profile||TRUSTED_PROFILE)===profile&&currentSessionState(s)==="ACTIVE")
      return trustedDispatch("rian_eemf_run_trusted_command",{session_id:sid,...command},clientId);
    }
+   const auto=await autoRun("rian_eemf_run_command",command,clientId);if(auto)return auto;
   }
   args=command;
  }
@@ -759,7 +763,7 @@ async function sendBackend(name,args,clientId){
  const operation=name==="rian_eemf_request_command"?"rian_eemf_run_command":"rian_eemf_write_file";
  const ttl=approvalRequestSeconds(operation,args),issuedAt=now();
  actionQueue.set(actionId,{operation,args,clientId,status:"PENDING_APPROVAL",issuedAt,exp:issuedAt+ttl});
- return {content:[{type:"text",text:JSON.stringify({action_id:actionId,device,status:"PENDING_APPROVAL",preview:operation==="rian_eemf_run_command"?{argv:args.argv,cwd:args.cwd||null,timeout:args.timeout}:{path:args.path,overwrite:args.overwrite,contentLength:args.content.length},approval_url:origin+"/approve/"+actionId,expires_in_seconds:ttl,expires_at:issuedAt+ttl,note:ttl===DEV_TASK_APPROVAL_SECONDS?"No command executed. Project-scope approval request valid up to 24 hours (lost on gateway restart). Approved session starts after owner password and lasts at most 60 minutes or 60 calls.":ttl===DEV_APPROVAL_SECONDS?"No action executed. Scoped request valid 30 minutes; owner may approve a timed session.":"No action executed. General command or write approval expires in 5 minutes and requires separate owner confirmation."})}]};
+ return {content:[{type:"text",text:JSON.stringify({action_id:actionId,device,status:"PENDING_APPROVAL",owner_mode:approvalPolicy.mode,preview:operation==="rian_eemf_run_command"?{argv:args.argv,cwd:args.cwd||null,timeout:args.timeout}:{path:args.path,overwrite:args.overwrite,contentLength:args.content.length},approval_url:origin+"/approve/"+actionId,expires_in_seconds:ttl,expires_at:issuedAt+ttl,note:ttl===DEV_TASK_APPROVAL_SECONDS?"No command executed. Project-scope approval request valid up to 24 hours (lost on gateway restart). Approved session starts after owner password and lasts at most 60 minutes or 60 calls.":ttl===DEV_APPROVAL_SECONDS?"No action executed. Scoped request valid 30 minutes; owner may approve a timed session.":"No action executed. General command or write approval expires in 5 minutes and requires separate owner confirmation."})}]};
 }
 
 const ownerPortalSessions=new Map();
@@ -784,6 +788,163 @@ function portalValid(req,form,s){
  return !!val&&val.type==="rian-owner-form"&&val.sid===s.sid;
 }
 
+/* Unified approval. The owner picks the device mode in the owner center: ASK (click each job in a logged-in
+   session), AUTO (jobs inside an owner-made scoped grant run without a click) or DENY (no new jobs). Logging in
+   approves nothing. High-risk jobs always need the password on that job; turning AUTO on and making a grant need a
+   password entered within the last 10 minutes. State lives in memory: a restart means ASK and no grants. No MCP
+   tool reads or changes any of it, so the AI cannot widen its own permissions. */
+const STEP_UP_SECONDS=600,GRANT_LIMIT=20;
+export const approvalPolicy={mode:"ASK",at:0};
+export const autoGrants=new Map();
+const HIGH_RISK_EXE=new Set("powershell pwsh cmd bash sh wsl wscript cscript mshta rundll32 regsvr32 reg regedit schtasks sc net net1 netsh icacls takeown attrib wmic msiexec winget choco scoop bcdedit diskpart format shutdown runas setx certutil bitsadmin curl wget ssh scp sftp ftp railway gh az aws gcloud vercel docker kubectl psexec taskkill sudo pip pip3 uv conda poetry pipx".split(" "));
+const AUTO_EXE=new Set("python py git node npm pnpm yarn bun pytest go cargo dotnet java mvn gradle tsc ruff black mypy eslint prettier nvidia-smi ollama".split(" "));
+const exeName=v=>String(v).replaceAll("\\","/").split("/").pop().toLowerCase().replace(/\.(exe|cmd|bat|com)$/,"");
+/** Why a job needs the password on that job ("" = an ordinary job). */
+export function riskOf(operation,args){
+ if(operation==="rian_eemf_write_file"){
+  const p=String(args.path).toLowerCase();
+  return /\.(ps1|psm1|bat|cmd|vbs|exe|dll|reg|lnk|scr|msi)$/.test(p)||/(^|\/)(\.github|startup|rian-commander-v2[^/]*)(\/|$)/.test(p)?"실행 파일·자동 실행 위치 변경":"";
+ }
+ const a=args.argv.map(String),x=exeName(a[0]),s=a.join(" ").toLowerCase();
+ if(HIGH_RISK_EXE.has(x))return "셸·시스템·설치·배포 도구";
+ if(/^(python[\d.]*|py|node|bun|deno|ruby|perl|php)$/.test(x)&&a.some(v=>/^(-c|-e|--eval|-p|--print|-r|--require|--import|--loader)$/.test(v)))return "인라인 코드 실행";
+ if(x==="git"&&a.some(v=>v==="-c"||/^--(config|upload-pack|receive-pack|exec)/.test(v)))return "Git 설정 주입";
+ if(/https?:\/\/|rian_dev_scope_v1/.test(s))return "다운로드 또는 권한 범위 생성";
+ if(/token|secret|password|credential|\.ssh|id_rsa|id_ed25519|\.dpapi|\.env\b/.test(s))return "인증정보 접근";
+ if(x==="git"&&/^(push|remote|config|credential|clean|reset|filter-branch|update-ref|gc)$/.test(a[1]||""))return "Git 원격·이력 변경";
+ if(/^(python|py|python3)$/.test(x)&&a[1]==="-m"&&/^(pip|ensurepip|venv)$/.test(a[2]||""))return "패키지 설치";
+ if(/^(npm|pnpm|yarn|bun)$/.test(x)&&/^(i|install|add|publish|update|upgrade|remove|uninstall|link|exec|x|dlx)$/.test(a[1]||""))return "패키지 설치·배포";
+ return "";
+}
+function assertNotDenied(){if(approvalPolicy.mode==="DENY")throw Error("OWNER_POLICY_DENY: 소유자가 이 장치의 새 작업을 차단했습니다")}
+const folderOf=p=>p.slice(0,p.lastIndexOf("/"));
+/** A grant made from one pending job: same client, device and kind, a bounded command prefix or folder, time and runs. */
+export function grantScope(item,f){
+ const op=item.operation,a=item.args,minutes=Number(f.get("grant_minutes")),runs=Number(f.get("grant_runs"));
+ if(riskOf(op,a))throw Error("고위험 작업은 자동 승인 범위에 넣을 수 없습니다");
+ if(!Number.isInteger(minutes)||minutes<1||minutes>60||!Number.isInteger(runs)||runs<1||runs>TRUSTED_MAX_CALLS)throw Error("유효시간(1~60분)·횟수(1~60회) 오류");
+ const g={clientId:item.clientId,device,operation:op,tree:f.get("grant_tree")==="1",until:now()+minutes*60,remaining:runs,max:runs,busy:false,at:now()};
+ if(op==="rian_eemf_run_command"){
+  // "exact": this argv only. A number k: these first k items (at least executable + subcommand), more arguments allowed.
+  const raw=f.get("grant_prefix")||"exact",exact=raw==="exact",k=exact?a.argv.length:Number(raw);
+  if(!AUTO_EXE.has(exeName(a.argv[0]))||!Number.isInteger(k)||k<(exact?1:2)||k>a.argv.length)throw Error("자동 승인할 수 있는 명령 범위가 아닙니다(실행 파일과 하위 명령까지 고정)");
+  Object.assign(g,{argv:a.argv.slice(0,k),exact,where:a.cwd||"",timeout:a.timeout});
+ }else Object.assign(g,{where:folderOf(a.path),path:g.tree?null:a.path,overwrite:a.overwrite});
+ return g;
+}
+export function grantMatch(g,clientId,op,a){
+ if(g.clientId!==clientId||g.operation!==op||g.until<=now()||g.remaining<=0||riskOf(op,a))return false;
+ const inside=p=>p===g.where||g.tree&&g.where!==""&&p.startsWith(g.where+"/");
+ if(op==="rian_eemf_run_command")return inside(a.cwd||"")&&a.timeout<=g.timeout&&(!g.exact||a.argv.length===g.argv.length)&&g.argv.every((v,i)=>a.argv[i]===v);
+ return (g.path?a.path===g.path:inside(folderOf(a.path)))&&(!a.overwrite||g.overwrite);
+}
+function auditApproval(event,id,extra={}){console.info("RIAN_APPROVAL_AUDIT",JSON.stringify({event,action_digest:createHash("sha256").update(id).digest("hex").slice(0,14),mode:approvalPolicy.mode,at:now(),...extra}))}
+/** AUTO mode: run a job inside a live grant of the same client at once; otherwise null (the job waits for the owner). */
+async function autoRun(op,args,clientId){
+ if(approvalPolicy.mode!=="AUTO")return null;
+ for(const [gid,g] of autoGrants){
+  if(g.busy||!grantMatch(g,clientId,op,args))continue;
+  g.busy=true;g.remaining--;
+  if(actionQueue.size>80)for(const [k,x] of actionQueue)if(x.exp<now()||x.status==="COMPLETE")actionQueue.delete(k);
+  const id=rand(32),item={operation:op,args,clientId,status:"RUNNING",issuedAt:now(),exp:now()+300,by:"auto"};
+  actionQueue.set(id,item);auditApproval("auto_run",id,{grant:gid.slice(0,8),remaining:g.remaining});
+  try{
+   const r=await relay(op,args,true);
+   item.status="COMPLETE";item.done=now();item.summary=JSON.stringify(r).slice(0,30000);
+   return sessionReply({action_id:id,device,status:"COMPLETE",approved_by:"owner_auto_grant",grant_remaining_runs:g.remaining,grant_expires_at:g.until,execution:r});
+  }catch(e){item.status="FAILED";item.done=now();item.summary=String(e.message).slice(0,300);throw e}
+  finally{g.busy=false}
+ }
+ return null;
+}
+const clientIp=req=>(req.headers.get("cf-connecting-ip")||req.headers.get("x-forwarded-for")||"global").split(",")[0].slice(0,60);
+/** Step-up: a password entered in this owner session within 10 minutes, or the password given now. */
+function stepUp(req,f,s,always=false){
+ const live=ownerPortalSessions.get(s.sid);
+ if(!live)return false;
+ if(!always&&now()-live.authAt<=STEP_UP_SECONDS)return true;
+ const key="owner-stepup:"+clientIp(req);
+ let fail=loginFailures.get(key)||{count:0,until:now()+900};
+ if(fail.until<=now())fail={count:0,until:now()+900};
+ if(fail.count>=6||!passwordOK(f.get("password")||"")){if(f.get("password")){fail.count++;loginFailures.set(key,fail)}return false}
+ loginFailures.delete(key);live.authAt=now();return true;
+}
+/** The owner's click (or password) decision on one pending job, from a logged-in owner session. */
+async function decide(req,f,s){
+ const id=f.get("action_id")||"",item=/^[A-Za-z0-9_-]{32,64}$/.test(id)?actionQueue.get(id):null,d=f.get("decision")||"";
+ if(req.headers.get("origin")!==origin)return portalPage(s,"다른 출처의 승인 요청을 차단했습니다.",403);
+ if(!item||item.exp<now()||item.status!=="PENDING_APPROVAL"||!["approve","deny","grant"].includes(d))return portalPage(s,"이미 처리되었거나 만료된 작업입니다.",409);
+ if(d==="deny"){item.status="DENIED";item.done=now();item.by="owner_deny";auditApproval("denied",id);return portalPage(s,"<p>작업을 거부했습니다. 실행하지 않았습니다.</p>")}
+ if(approvalPolicy.mode==="DENY")return approvalView(s,id,item,"차단 모드에서는 승인할 수 없습니다. 먼저 승인 모드를 바꾸세요.",409);
+ const risk=riskOf(item.operation,item.args);
+ if(d==="grant"&&approvalPolicy.mode!=="AUTO")return approvalView(s,id,item,"자동 승인 범위는 AUTO 모드에서만 만들 수 있습니다.",409);
+ if((risk||d==="grant")&&!stepUp(req,f,s,!!risk))return approvalView(s,id,item,risk?"고위험 작업입니다. 이 작업에 소유자 암호를 입력하세요.":"자동 승인 범위를 만들려면 최근 10분 안의 암호 확인이 필요합니다.",401);
+ let grant=null;
+ if(d==="grant"){
+  try{grant=grantScope(item,f)}catch(e){return approvalView(s,id,item,String(e.message),400)}
+  for(const [gid,g] of autoGrants)if(g.until<=now()||g.remaining<=0)autoGrants.delete(gid);
+  if(autoGrants.size>=GRANT_LIMIT)return approvalView(s,id,item,"자동 승인 범위가 너무 많습니다. 먼저 철회하세요.",429);
+ }
+ item.status="RUNNING";item.by=risk?"owner_password":"owner_click";auditApproval("approved",id,{by:item.by,grant:!!grant});
+ try{
+  const r=await relay(item.operation,item.args,true);
+  item.status="COMPLETE";item.done=now();item.summary=JSON.stringify(r).slice(0,30000);
+  if(grant){autoGrants.set(rand(18),grant);auditApproval("grant_created",id,{runs:grant.max,until:grant.until})}
+  return portalPage(s,"<p>승인한 작업을 실행했습니다."+(grant?" 같은 범위의 다음 작업은 "+Math.round((grant.until-now())/60)+"분 동안 최대 "+grant.max+"회 자동 승인됩니다.":"")+"</p>");
+ }catch(err){
+  const failure=String(err.message),match=/^RIAN_(?:RELAY|EEMF)_([A-Z_]+)$/.exec(failure);
+  item.status="FAILED";item.done=now();item.summary=match?failure+" — "+eemfFailureGuidance(match[1]):failure.slice(0,300);
+  return portalPage(s,"<p>실행 실패: "+escape(item.summary)+"</p>",409);
+ }
+}
+
+const OP_LABEL=o=>o==="rian_eemf_write_file"?"파일 쓰기":"명령 실행";
+const MODES={ASK:"매번 승인 (Always Ask)",AUTO:"범위 자동 승인 (Auto)",DENY:"새 작업 차단 (Deny)"};
+const jobText=a=>a.argv?a.argv.join(" ")+(a.cwd?" @ "+a.cwd:""):a.path+(a.overwrite?" (덮어쓰기)":"");
+function clientLabel(cid){if(String(cid).startsWith("rian.browser."))return "관리 화면";try{return new URL(client(cid).redirects[0]).hostname}catch{return "알 수 없는 클라이언트"}}
+const left=t=>Math.max(0,Math.ceil((t-now())/60))+"분";
+const hidden=(csrf,extra)=>'<input type="hidden" name="csrf" value="'+escape(csrf)+'">'+Object.entries(extra).map(([k,v])=>'<input type="hidden" name="'+k+'" value="'+escape(v)+'">').join("");
+const postForm=(action,csrf,extra,label,cls="")=>'<form method="POST" action="'+action+'">'+hidden(csrf,extra)+'<button'+(cls?' class="'+cls+'"':"")+'>'+label+'</button></form>';
+const pwField=(id,label,required)=>'<div class="field"><label for="'+id+'">'+label+'</label><input id="'+id+'" type="password" name="password" maxlength="299" autocomplete="current-password"'+(required?' required minlength="20"':"")+'></div>';
+/** One pending job in a logged-in owner session: approve / deny by click; password only for high-risk work or a new grant. */
+function approvalView(s,id,item,msg="",status=200){
+ const csrf=portalCSRF(s),risk=riskOf(item.operation,item.args),a=item.args,cmd=item.operation==="rian_eemf_run_command";
+ let grant="";
+ if(!risk&&approvalPolicy.mode==="AUTO"&&(!cmd||AUTO_EXE.has(exeName(a.argv[0])))){
+  const opts=cmd?'<option value="exact" selected>'+escape(a.argv.join(" "))+' (같은 명령만)</option>'+a.argv.map((_,i)=>i+1).filter(k=>k>=2).map(k=>'<option value="'+k+'">'+escape(a.argv.slice(0,k).join(" "))+' … (뒤 인자 허용)</option>').join(""):"";
+  grant='<details><summary>승인하고 이 범위를 자동 승인에 추가</summary><form method="POST" action="/operator/decide" class="fields">'+hidden(csrf,{action_id:id,decision:"grant"})+
+   (cmd?'<div class="field"><label for="gp">명령 범위</label><select id="gp" name="grant_prefix">'+opts+'</select></div>':"")+
+   '<label class="checkbox"><input type="checkbox" name="grant_tree" value="1">'+escape(cmd?"하위 폴더에서도 허용 ("+(a.cwd||"기본 폴더")+")":"같은 폴더의 다른 파일도 허용 ("+folderOf(a.path)+")")+'</label>'+
+   '<div class="field"><label for="gm">유효시간 (분, 1~60)</label><input id="gm" name="grant_minutes" type="number" min="1" max="60" value="60" required></div>'+
+   '<div class="field"><label for="gr">최대 횟수 (1~60)</label><input id="gr" name="grant_runs" type="number" min="1" max="60" value="30" required></div>'+
+   pwField("gpw","소유자 암호 (최근 10분 안에 확인했으면 비워 두기)",false)+'<button type="submit">승인하고 범위 자동 승인</button></form></details>';
+ }
+ const body='<div class="eyebrow">APPROVAL / '+device+'</div><h1>작업 승인</h1>'+(msg?'<div class="notice warning">'+escape(msg)+'</div>':"")+
+  '<section class="panel"><p>요청: '+escape(clientLabel(item.clientId))+' · '+OP_LABEL(item.operation)+' · 남은 승인 시간 '+left(item.exp)+'</p><pre>'+escape(JSON.stringify(cmd?{argv:a.argv,cwd:a.cwd||null,timeout:a.timeout}:{path:a.path,overwrite:a.overwrite,content:a.content},null,1))+'</pre>'+
+  (risk?'<div class="notice warning">고위험 작업 ('+escape(risk)+'): 이 작업에는 소유자 암호가 필요합니다.</div>':"")+
+  '<div class="row"><form method="POST" action="/operator/decide" class="fields">'+hidden(csrf,{action_id:id,decision:"approve"})+(risk?pwField("apw","소유자 암호",true):"")+'<button type="submit">승인하고 실행</button></form>'+
+  postForm("/operator/decide",csrf,{action_id:id,decision:"deny"},"거부","secondary")+'</div>'+grant+
+  '<p class="muted"><a href="/approve/'+id+'?password=1">암호 승인 화면 (시간 제한 세션 포함)</a> · <a href="/operator">관리센터</a></p></section>';
+ return portalShell(body,status);
+}
+/** Owner center: pending jobs with buttons, the device policy, live grants and sessions, recent history. */
+function centerHtml(csrf){
+ const pending=[...actionQueue.entries()].filter(([,a])=>a.status==="PENDING_APPROVAL"&&a.exp>now()).reverse();
+ const grants=[...autoGrants.entries()].filter(([,g])=>g.until>now()&&g.remaining>0),trusted=[...trustedSessions.entries()].filter(([,t])=>currentSessionState(t)==="ACTIVE");
+ const line=(main,sub,actions)=>'<div class="history"><span>'+main+'<br><small class="muted">'+sub+'</small></span><span class="row">'+actions+'</span></div>';
+ const job=(id,a)=>{const r=riskOf(a.operation,a.args);return line(OP_LABEL(a.operation)+' · <code>'+escape(jobText(a.args).slice(0,90))+'</code>',escape(clientLabel(a.clientId))+' · '+left(a.exp)+' 남음'+(r?' · 고위험: '+escape(r):""),
+  (r?'<a class="button" href="/approve/'+id+'">암호로 승인</a>':postForm("/operator/decide",csrf,{action_id:id,decision:"approve"},"승인"))+postForm("/operator/decide",csrf,{action_id:id,decision:"deny"},"거부","secondary")+'<a href="/approve/'+id+'">자세히</a>')};
+ return '<section class="panel"><h2>승인 대기 ('+pending.length+')</h2>'+(pending.length?pending.map(([id,a])=>job(id,a)).join(""):'<p>승인 대기 작업이 없습니다.</p>')+'</section>'+
+  '<section class="panel"><h2>장치별 승인 정책</h2><p>'+device+' · 현재 <strong>'+MODES[approvalPolicy.mode]+'</strong></p><form method="POST" action="/operator/policy" class="fields">'+hidden(csrf,{})+
+  '<div class="field"><label for="mode">승인 모드</label><select id="mode" name="mode">'+Object.entries(MODES).map(([k,v])=>'<option value="'+k+'"'+(k===approvalPolicy.mode?" selected":"")+'>'+v+'</option>').join("")+'</select></div>'+
+  pwField("ppw","소유자 암호 (AUTO로 바꿀 때만, 최근 10분 안에 확인했으면 비워 두기)",false)+'<button type="submit">정책 저장</button></form>'+
+  '<p class="muted">Always Ask: 작업마다 이 화면에서 클릭 승인. Auto: 소유자가 만든 범위(장치·작업 종류·폴더·명령·시간·횟수) 안의 작업만 바로 실행. Deny: 새 작업 차단. 셸·설치·배포·인증정보·Git 원격 변경 같은 고위험 작업은 모드와 관계없이 그 작업에 암호가 필요합니다. 모드는 이 화면에서만 바뀌고 AI 도구로는 바꿀 수 없습니다.</p></section>'+
+  '<section class="panel"><h2>활성 자동 승인</h2>'+(grants.length||trusted.length?grants.map(([gid,g])=>line(OP_LABEL(g.operation)+' · <code>'+escape(g.argv?g.argv.join(" ")+(g.exact?"":" …")+" @ "+(g.where||"기본")+(g.tree?"/**":""):(g.path||g.where+"/*"))+'</code>',escape(clientLabel(g.clientId))+' · '+left(g.until)+' · '+g.remaining+'/'+g.max+'회 남음'+(approvalPolicy.mode==="AUTO"?"":" · AUTO 모드가 아니어서 쉬는 중"),postForm("/operator/revoke",csrf,{grant:gid},"철회","secondary"))).join("")+
+  trusted.map(([tid,t])=>line('시간 제한 세션 · '+escape(t.profile||TRUSTED_PROFILE),left(t.validUntil)+' · '+t.remaining+'회 남음',postForm("/operator/revoke",csrf,{session:tid},"철회","secondary"))).join(""):'<p>활성 자동 승인이 없습니다.</p>')+
+  postForm("/operator/revoke",csrf,{all:"1"},"모든 자동 승인·세션 즉시 철회","secondary")+'</section>'+
+  '<section class="panel"><h2>작업 이력</h2>'+([...actionQueue.values()].slice(-12).reverse().map(a=>'<div class="history"><span>'+OP_LABEL(a.operation)+' · <code>'+escape(jobText(a.args).slice(0,70))+'</code></span><span class="status">'+escape(a.status+(a.by?" · "+a.by:""))+'</span></div>').join("")||'<p>이력이 없습니다.</p>')+'</section>';
+}
+
 const PORTAL_CSS=String.raw`
 *{box-sizing:border-box}html{color-scheme:dark}body{margin:0;color:#e7f0fd;font:14px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;background:#0b1423}a{color:#a8cafd;text-decoration:none}h1{font-size:32px;letter-spacing:-.045em;line-height:1.2;margin:5px 0 10px}h2{font-size:18px;margin:0 0 7px}h3{font-size:14px;margin:0}p{color:#a7bcd7;margin:6px 0 15px}.shell{display:grid;grid-template-columns:215px minmax(0,1fr);min-height:100vh;max-width:1330px;margin:auto}.side{padding:26px 16px;background:#101c2e;border-right:1px solid #304360}.brand{font-size:19px;font-weight:850;letter-spacing:.04em;color:#fff}.brand span{color:#84b7ff}.nav{display:grid;gap:7px;margin-top:35px}.nav a{padding:12px;border-radius:9px;color:#a8bbd4}.nav a:hover,.nav a.selected{background:#213857;color:#fff}.side-note{margin-top:30px;border:1px solid #34506d;background:#12263f;border-radius:11px;padding:15px;color:#bad0e8;font-size:12px}.main{padding:35px clamp(16px,4vw,48px) 60px;min-width:0}.eyebrow{font-size:11px;letter-spacing:.14em;color:#8bb8fc;font-weight:750}.headline{display:flex;justify-content:space-between;align-items:flex-start;gap:15px;flex-wrap:wrap}.chip{font-size:12px;border-radius:20px;background:#183253;color:#bad6fa;border:1px solid #3c5d80;padding:6px 11px;white-space:nowrap}.tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:13px;margin:23px 0}.tile,.panel{border:1px solid #304764;border-radius:14px;background:#14243a;padding:20px}.tile small{display:block;color:#9bb5d1;font-size:12px}.tile b{display:block;font-size:17px;margin-top:7px}.tile p{font-size:12px;margin:0}.panel{margin:15px 0}.panel-heading{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}.fields{display:grid;gap:13px}.field label{display:block;font-size:12px;font-weight:750;color:#c0d1e6;margin-bottom:6px}.field input,.field textarea,.field select{width:100%;border-radius:9px;border:1px solid #48617f;background:#0e1d32;color:#f3f8ff;padding:12px;font:14px system-ui;outline-offset:3px}.field textarea{min-height:115px;resize:vertical;font-family:ui-monospace,Consolas,monospace}.field input:focus,.field textarea:focus,.field select:focus{outline:2px solid #78aefe}.mono,code,pre{font-family:ui-monospace,Consolas,monospace}button,.button{font:inherit;font-weight:750;cursor:pointer;border:0;border-radius:9px;background:#4c8afa;color:#fff;padding:12px 17px;display:inline-block;text-align:center}button:hover,.button:hover{background:#71a3ff;color:#fff}.secondary{background:#253e5c;border:1px solid #45617e}.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.between{justify-content:space-between}.muted{color:#94aecb}.notice{border-left:3px solid #72aafb;background:#10253f;border-radius:6px;padding:12px 15px;margin:14px 0;color:#cedff6}.warning{border-left-color:#edc079;background:#30291e}.links{display:flex;flex-wrap:wrap;gap:10px}.links a{padding:10px 12px;border:1px solid #425f82;border-radius:9px}details{margin-top:14px;border:1px solid #34506f;border-radius:10px;padding:15px;background:#101e32}summary{cursor:pointer;font-weight:750;color:#d7e5f6}summary:hover{color:#fff}.checkbox{display:flex;align-items:flex-start;gap:9px;color:#e8cfa7}.checkbox input{width:16px;margin-top:4px}pre{background:#0c192c;padding:13px;border-radius:9px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}.history{display:flex;justify-content:space-between;gap:8px;border-top:1px solid #304762;padding:8px 0}.status{color:#a7d4ff}footer{font-size:12px;color:#809bb9;margin-top:30px}@media(max-width:840px){.shell{grid-template-columns:1fr}.side{padding:15px;border-right:0;border-bottom:1px solid #304360}.nav{display:flex;gap:6px;margin-top:12px;overflow:auto}.nav a{white-space:nowrap}.side-note{display:none}.main{padding:22px 16px}.tiles{grid-template-columns:1fr}}
 `;
@@ -796,11 +957,12 @@ function portalLogin(msg="",status=200){
  const csrf=ticket({type:"rian-owner-login",exp:now()+600,nonce:rand(12)});
  const notice=msg?'<div class="notice warning">'+escape(msg)+'</div>':"";
  const content='<div class="eyebrow">OWNER ACCESS</div><h1>원격 개발 관리</h1><p>PC의 파일을 관리하고 터미널 명령을 승인할 수 있는 소유자 전용 화면입니다.</p>'+
- '<div class="tiles"><div class="tile"><small>대상 PC</small><b>EEMFO3L</b><p>등록된 Windows PC</p></div><div class="tile"><small>실행 방식</small><b>승인 필수</b><p>로그인만으로 작업하지 않음</p></div><div class="tile"><small>유지시간</small><b>1–60분</b><p>사용자 직접 선택</p></div></div>'+notice+
- '<section class="panel"><h2>소유자 로그인</h2><p>로그인은 관리 화면 접근용입니다. 명령 실행·파일 변경은 별도로 승인해야 합니다.</p>'+
+ '<div class="tiles"><div class="tile"><small>대상 PC</small><b>EEMFO3L</b><p>등록된 Windows PC</p></div><div class="tile"><small>실행 방식</small><b>클릭 승인</b><p>로그인만으로 작업하지 않음</p></div><div class="tile"><small>유지시간</small><b>30분–8시간</b><p>사용자 직접 선택</p></div></div>'+notice+
+ '<section class="panel"><h2>소유자 로그인</h2><p>한 번 로그인하면 유지시간 동안 작업을 암호 없이 클릭으로 승인·거부합니다. 로그인 자체는 어떤 작업도 승인하지 않습니다.</p>'+
  '<form method="POST" action="/operator/login" class="fields"><input type="hidden" name="csrf" value="'+escape(csrf)+'">'+
  '<div class="field"><label for="portal-password">RIAN Commander 소유자 암호</label><input id="portal-password" type="password" name="password" minlength="20" maxlength="299" required autocomplete="current-password"></div>'+
- '<div class="field"><label for="portal-minutes">화면 로그인 유지시간 (분)</label><input id="portal-minutes" name="minutes" type="number" min="1" max="60" step="1" value="30" required></div>'+
+ '<div class="field"><label for="portal-minutes">로그인 유지시간</label><select id="portal-minutes" name="minutes"><option value="30">30분</option><option value="60" selected>1시간</option><option value="240">4시간</option><option value="480">8시간</option></select></div>'+
+ '<div class="field"><label for="portal-mode">승인 모드</label><select id="portal-mode" name="mode"><option value="">지금 모드 유지 ('+MODES[approvalPolicy.mode]+')</option>'+Object.entries(MODES).map(([k,v])=>'<option value="'+k+'">'+v+'</option>').join("")+'</select></div>'+
  '<button type="submit">관리 화면 열기</button></form></section>'+
  '<section class="panel"><h2>파일을 조회하려면</h2><p>다른 PC까지 파일을 탐색하고 미리보려면 읽기 전용 관리 콘솔을 사용하세요.</p><div class="links"><a href="https://rian-commander-oauth-gateway-production.up.railway.app/console">파일 관리 콘솔 열기</a></div></section>';
  const response=portalShell(content,status);
@@ -813,7 +975,7 @@ function portalPage(s,msg="",status=200){
  const actions=[...actionQueue.entries()].filter(([,a])=>a.clientId===s.clientId).slice(-5).reverse();
  const recent=actions.length?actions.map(([id,a])=>'<div class="history"><span><code>'+escape(id.slice(0,12))+'…</code> '+escape(a.operation==="rian_eemf_write_file"?"파일 변경":"명령 실행")+' · <span class="status">'+escape(a.status||"UNKNOWN")+'</span></span><form method="POST" action="/operator/status"><input type="hidden" name="csrf" value="'+escape(csrf)+'"><input type="hidden" name="action_id" value="'+escape(id)+'"><button type="submit" class="secondary">결과 확인</button></form></div>').join(""):'<p>이 로그인 세션에서 요청한 작업이 없습니다.</p>';
  const header='<div class="headline"><div><div class="eyebrow">EEMFO3L / OWNER WORKSPACE</div><h1>원격 작업</h1><p>파일 확인, 명령 승인, 작업 결과 확인을 한 곳에서 관리합니다.</p></div><span class="chip">소유자 로그인됨</span></div>'+
- '<div class="tiles"><div class="tile"><small>대상 PC</small><b>DESKTOP-EEMFO3L</b><p>다른 PC 제어 권한 없음</p></div><div class="tile"><small>명령·파일 변경</small><b>승인 요청만</b><p>별도 암호 승인 후 실행</p></div><div class="tile"><small>로그인 만료</small><b style="font-size:15px">'+expire+'</b><p>만료 시 자동 종료</p></div></div>';
+ '<div class="tiles"><div class="tile"><small>대상 PC</small><b>DESKTOP-EEMFO3L</b><p>다른 PC 제어 권한 없음</p></div><div class="tile"><small>승인 모드</small><b>'+MODES[approvalPolicy.mode]+'</b><p>아래 정책에서 변경</p></div><div class="tile"><small>로그인 만료</small><b style="font-size:15px">'+expire+'</b><p>만료 시 클릭 승인 중지</p></div></div>';
  const files='<section class="panel"><div class="panel-heading"><div><h2>파일 탐색</h2><p>등록 PC의 파일·폴더 조회, 검색 및 코드 미리보기</p></div><span class="chip">읽기 전용</span></div><div class="links"><a href="https://rian-commander-oauth-gateway-production.up.railway.app/console">파일 관리 콘솔 열기</a><a href="https://rian-commander-oauth-gateway-production.up.railway.app/verify">실기기 검증</a></div></section>';
  const terminal='<section class="panel"><div class="panel-heading"><div><h2>원격 터미널</h2><p>기본 명령을 선택하면 복잡한 JSON 입력 없이 요청할 수 있습니다.</p></div><span class="chip">별도 승인</span></div>'+
  '<form method="POST" action="/operator/draft" class="fields"><input type="hidden" name="csrf" value="'+escape(csrf)+'"><input type="hidden" name="kind" value="command"><input type="hidden" name="cwd" value="Documents"><input type="hidden" name="timeout" value="30">'+
@@ -836,9 +998,9 @@ function portalPage(s,msg="",status=200){
  '<form method="POST" action="/operator/status" class="fields"><input type="hidden" name="csrf" value="'+escape(csrf)+'">'+
  '<div class="field"><label for="action-id">작업 ID</label><input name="action_id" id="action-id" required maxlength="64" placeholder="승인 요청 후 발급된 작업 ID"></div>'+
  '<button class="secondary" type="submit">작업 상태 확인</button></form></section>';
- const logout='<section class="panel"><div class="row between"><div><h3>세션 종료</h3><p>현재 원격 작업 화면에서 로그아웃합니다.</p></div><form method="POST" action="/operator/logout"><input type="hidden" name="csrf" value="'+escape(csrf)+'"><button class="secondary">로그아웃</button></form></div></section>';
- const note='<div class="notice">이 페이지는 <strong>승인 요청을 작성하는 화면</strong>입니다. 소유자 암호로 별도 승인하기 전에는 파일을 수정하거나 명령을 실행하지 않습니다.</div>';
- return portalShell(header+note+notice+files+terminal+writing+requests+logout,status);
+ const logout='<section class="panel"><div class="row between"><div><h3>세션 종료</h3><p>이 화면에서 로그아웃하거나, 모든 로그인을 끝내고 자동 승인·세션을 한 번에 철회합니다.</p></div><div class="row"><form method="POST" action="/operator/logout"><input type="hidden" name="csrf" value="'+escape(csrf)+'"><button class="secondary">로그아웃</button></form>'+postForm("/operator/logout-all",csrf,{},"전체 로그아웃·권한 철회","secondary")+'</div></div></section>';
+ const note='<div class="notice">로그인만으로는 아무 작업도 실행되지 않습니다. 승인 대기 작업은 이 화면에서 클릭으로 승인하거나 거부합니다.</div>';
+ return portalShell(header+note+notice+centerHtml(csrf)+files+terminal+writing+requests+logout,status);
 }
 
 async function portalHandle(req,p,m){
@@ -847,11 +1009,13 @@ async function portalHandle(req,p,m){
   const orig=req.headers.get("origin")||"";
   if(orig!==""&&orig!=="null"&&orig!==origin)return portalLogin("외부 출처 요청 차단",403);
   let f;try{f=await portalForm(req,1300)}catch{return portalLogin("입력 오류",400)}
-  if([...f.keys()].some(x=>!["csrf","password","minutes"].includes(x)))return portalLogin("허용되지 않는 필드",400);
+  if([...f.keys()].some(x=>!["csrf","password","minutes","mode"].includes(x)))return portalLogin("허용되지 않는 필드",400);
+  const mode=f.get("mode")||"";
+  if(mode&&!Object.hasOwn(MODES,mode))return portalLogin("승인 모드 오류",400);
   const csrf=f.get("csrf")||"",t=csrf.length<600?unticket(csrf):null;
   if(!t||t.type!=="rian-owner-login"||portalCookie(req,"__Host-rian_owner_login")!==csrf)return portalLogin("보안 검증 실패",403);
   const minutes=f.get("minutes")||"";
-  if(!/^(?:[1-9]|[1-5]\d|60)$/.test(minutes))return portalLogin("유효시간 오류",400);
+  if(!/^[1-9]\d{0,2}$/.test(minutes)||Number(minutes)>480)return portalLogin("유효시간 오류",400);
   const key="owner-portal:"+((req.headers.get("cf-connecting-ip")||req.headers.get("x-forwarded-for")||"unknown").split(",")[0]).slice(0,60);
   let fail=loginFailures.get(key)||{count:0,until:now()+900};
   if(fail.until<=now())fail={count:0,until:now()+900};
@@ -861,9 +1025,11 @@ async function portalHandle(req,p,m){
   if(ownerPortalSessions.size>=20)for(const [id,x] of ownerPortalSessions){if(x.exp<=now())ownerPortalSessions.delete(id)}
   if(ownerPortalSessions.size>=20)return portalLogin("활성 세션 제한",429);
   const sid=rand(18),exp=now()+Number(minutes)*60;
-  ownerPortalSessions.set(sid,{exp});
+  ownerPortalSessions.set(sid,{exp,authAt:now()});
+  if(mode){approvalPolicy.mode=mode;approvalPolicy.at=now();auditApproval("policy_changed","policy:"+mode,{at_login:true})}
   const out=portalPage({sid,exp,clientId:"rian.browser."+sid});
-  out.headers.append("Set-Cookie",OWNER_PORTAL_COOKIE+"="+ticket({type:"rian-owner-session",sid,exp})+"; Path=/; Max-Age="+Number(minutes)*60+"; Secure; HttpOnly; SameSite=Strict");
+  // Lax: an approval link opened from ChatGPT carries the session (GET only renders); every change is a POST with a CSRF ticket.
+  out.headers.append("Set-Cookie",OWNER_PORTAL_COOKIE+"="+ticket({type:"rian-owner-session",sid,exp})+"; Path=/; Max-Age="+Number(minutes)*60+"; Secure; HttpOnly; SameSite=Lax");
   out.headers.append("Set-Cookie","__Host-rian_owner_login=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict");
   return out;
  }
@@ -874,7 +1040,29 @@ async function portalHandle(req,p,m){
  if(p==="/operator/logout"&&m==="POST"){
   ownerPortalSessions.delete(s.sid);
   const out=portalLogin("로그아웃 완료");
-  out.headers.append("Set-Cookie",OWNER_PORTAL_COOKIE+"=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict");
+  out.headers.append("Set-Cookie",OWNER_PORTAL_COOKIE+"=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax");
+  return out;
+ }
+ if(p==="/operator/decide"&&m==="POST")return decide(req,f,s);
+ if(p==="/operator/policy"&&m==="POST"){
+  const mode=f.get("mode")||"";
+  if(!Object.hasOwn(MODES,mode))return portalPage(s,"승인 모드 오류",400);
+  if(mode==="AUTO"&&approvalPolicy.mode!=="AUTO"&&!stepUp(req,f,s))return portalPage(s,"<p>AUTO 모드를 켜려면 최근 10분 안의 소유자 암호 확인이 필요합니다. 암호를 입력해 다시 저장하세요.</p>",401);
+  approvalPolicy.mode=mode;approvalPolicy.at=now();auditApproval("policy_changed","policy:"+mode);
+  return portalPage(s,"<p>승인 모드를 "+MODES[mode]+"(으)로 저장했습니다.</p>");
+ }
+ const revokeAll=()=>{autoGrants.clear();for(const x of trustedSessions.values()){x.state="REVOKED";x.remaining=0}};
+ if(p==="/operator/revoke"&&m==="POST"){
+  const g=f.get("grant")||"",t=f.get("session")||"";
+  if(f.get("all")==="1")revokeAll();
+  else if(!(g&&autoGrants.delete(g))){const x=trustedSessions.get(t);if(!x)return portalPage(s,"철회할 항목이 없습니다.",404);x.state="REVOKED";x.remaining=0}
+  auditApproval("revoked","revoke:"+(f.get("all")==="1"?"all":g?"grant":"session"));
+  return portalPage(s,"<p>철회했습니다. 다음 작업부터 다시 승인이 필요합니다.</p>");
+ }
+ if(p==="/operator/logout-all"&&m==="POST"){
+  ownerPortalSessions.clear();revokeAll();approvalPolicy.mode="ASK";approvalPolicy.at=now();auditApproval("logout_all","logout-all");
+  const out=portalLogin("모든 로그인을 끝내고 자동 승인·세션을 철회했습니다. 승인 모드는 매번 승인으로 돌아갔습니다.");
+  out.headers.append("Set-Cookie",OWNER_PORTAL_COOKIE+"=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax");
   return out;
  }
  if(p==="/operator/status"&&m==="POST"){
@@ -951,7 +1139,7 @@ function actionPage(id,item,msg=""){
   '<label for="duration_minutes">시간 제한 세션 유효시간 (분, 1~60)</label><input id="duration_minutes" name="duration_minutes" type="number" min="1" max="60" step="1" value="'+(profile===DEV_TASK_PROFILE?"60":"30")+'" required>'+
   '<p>시간 제한 방식에서만 적용됩니다. 최대 60회 실행하면 시간과 관계없이 만료됩니다.</p>':
   '<input type="hidden" name="approval_mode" value="once"><p>이 명령은 반복 허용 대상이 아니므로 이번 1회만 승인할 수 있습니다.</p>';
- return html('<h1>EEMFO3L 작업 승인</h1><p>대상 PC: DESKTOP-EEMFO3L</p><p>승인 요청 만료 시각: '+escape(new Date(item.exp*1000).toLocaleString("ko-KR",{timeZone:"Asia/Seoul"}))+' (한국시간). '+escape(profile===DEV_TASK_PROFILE?'개발 작업 범위 승인 요청은 최대 24시간 유효하지만 서버가 재시작하면 만료될 수 있습니다. 이 페이지를 연 뒤 10분 이내 승인 양식을 제출하세요. 승인된 실행 세션은 최대 60분·60회입니다.':'버전 확인 및 격리 테스트 승인 요청은 최대 30분, 일반 명령·파일 쓰기는 5분간 유효합니다.')+'</p><p>사용자가 승인 방식과 시간을 선택합니다.</p><pre style="white-space:pre-wrap;overflow-wrap:anywhere;background:#0b1423;padding:12px">'+escape(description)+'</pre>'+(msg?'<p role="alert">'+escape(msg)+'</p>':"")+'<form method="POST" action="/action/approve"><input type="hidden" name="request" value="'+escape(proof)+'">'+options+'<label for="password">소유자 암호</label><input name="password" id="password" type="password" minlength="20" autocomplete="current-password" required><button type="submit">선택한 방식으로 승인 및 실행</button></form>',200,"same-origin");
+ return html('<h1>EEMFO3L 작업 승인</h1><p>대상 PC: DESKTOP-EEMFO3L</p><p>승인 요청 만료 시각: '+escape(new Date(item.exp*1000).toLocaleString("ko-KR",{timeZone:"Asia/Seoul"}))+' (한국시간). '+escape(profile===DEV_TASK_PROFILE?'개발 작업 범위 승인 요청은 최대 24시간 유효하지만 서버가 재시작하면 만료될 수 있습니다. 이 페이지를 연 뒤 10분 이내 승인 양식을 제출하세요. 승인된 실행 세션은 최대 60분·60회입니다.':'버전 확인 및 격리 테스트 승인 요청은 최대 30분, 일반 명령·파일 쓰기는 5분간 유효합니다.')+'</p><p>사용자가 승인 방식과 시간을 선택합니다. <a href="/operator">관리센터에 로그인</a>되어 있으면 이 링크에서 암호 없이 클릭으로 승인합니다.</p><pre style="white-space:pre-wrap;overflow-wrap:anywhere;background:#0b1423;padding:12px">'+escape(description)+'</pre>'+(msg?'<p role="alert">'+escape(msg)+'</p>':"")+'<form method="POST" action="/action/approve"><input type="hidden" name="request" value="'+escape(proof)+'">'+options+'<label for="password">소유자 암호</label><input name="password" id="password" type="password" minlength="20" autocomplete="current-password" required><button type="submit">선택한 방식으로 승인 및 실행</button></form>',200,"same-origin");
 }
 function trustedSessionPage(id,s){
  const nonce=ticket({type:"eemf-trusted-session-approval",id,exp:now()+240,nonce:rand(16)});
@@ -989,6 +1177,7 @@ if(env.RIAN_TEST_MODE!=="1")Bun.serve({hostname:"0.0.0.0",port:Number(env.PORT||
   if(!proof||proof.type!=="eemf-trusted-session-approval"||!validSessionId(proof.id))return html("<h1>승인 링크가 만료되었습니다.</h1>",400);
   const s=trustedSessions.get(proof.id);
   if(!s||currentSessionState(s)!=="PENDING_APPROVAL")return html("<h1>승인 대기 세션이 없습니다.</h1>",409);
+  if(approvalPolicy.mode==="DENY")return html("<h1>차단 모드</h1><p>소유자가 새 작업을 차단했습니다.</p>",409);
   const ip=(req.headers.get("cf-connecting-ip")||req.headers.get("x-forwarded-for")||"global").split(",")[0].slice(0,60),key="eemf-trusted:"+ip;
   let failure=loginFailures.get(key)||{count:0,until:now()+600};
   if(failure.until<now())failure={count:0,until:now()+600};
@@ -1014,7 +1203,9 @@ if(env.RIAN_TEST_MODE!=="1")Bun.serve({hostname:"0.0.0.0",port:Number(env.PORT||
  if(/^\/approve\/[A-Za-z0-9_-]{32,64}$/.test(p)&&m==="GET"){
   const id=p.slice("/approve/".length),item=actionQueue.get(id);
   if(!item||item.exp<now()||item.status!=="PENDING_APPROVAL")return html("<h1>작업이 만료되거나 이미 처리되었습니다.</h1>",409);
-  return actionPage(id,item);
+  // A logged-in owner approves by click (password only for high-risk work); otherwise the password page as before.
+  const owner=u.searchParams.get("password")==="1"?null:portalSession(req);
+  return owner?approvalView(owner,id,item):actionPage(id,item);
  }
  if(p==="/action/approve"&&m==="POST"){
   let f;try{f=await form(req)}catch{return html("<h1>잘못된 승인</h1>",400)}
@@ -1024,6 +1215,7 @@ if(env.RIAN_TEST_MODE!=="1")Bun.serve({hostname:"0.0.0.0",port:Number(env.PORT||
   if(!item||item.exp<now()||item.status!=="PENDING_APPROVAL")return html("<h1>작업 만료 또는 처리 완료</h1>",409);
   const originHeader=req.headers.get("origin");
   if(originHeader&&originHeader!==origin)return html("<h1>다른 출처의 요청 차단</h1>",403);
+  if(approvalPolicy.mode==="DENY")return html("<h1>차단 모드</h1><p>소유자가 새 작업을 차단했습니다. 관리센터에서 승인 모드를 바꾼 뒤 승인하세요.</p>",409);
   const mode=f.get("approval_mode")||"once";
   if(mode!=="once"&&mode!=="timed")return html("<h1>유효하지 않은 승인 방식</h1>",400);
   const profile=eligibleTrustProfile(item.operation,item.args);
