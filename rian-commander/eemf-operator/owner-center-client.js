@@ -247,7 +247,7 @@ function render(state){
   const fresh=state.fresh_until&&state.fresh_until*1000>Date.now();
   center.innerHTML='<section><h2>소유자 보안</h2><p>'+esc(state.device)+' · 로그인 방식: '+esc(state.auth_method)+' · 세션 만료: '+esc(when(state.session_expires_at))+
     (state.session_expires_at?' (남은 시간 '+esc(left(state.session_expires_at))+')':'')+'</p><p class="muted">로그인만으로는 아무 작업도 승인되지 않습니다. 본인 확인: '+
-    (fresh?esc(left(state.fresh_until))+' 동안 유효 (Auto 전환·범위 자동 승인 가능)':'필요 시 다시 확인')+'</p><p>등록된 패스키: '+state.passkeys.length+'개</p>'+
+    (fresh?esc(left(state.fresh_until))+' 동안 유효 (Auto 전환·범위 자동 승인 가능)':'필요 시 다시 확인')+'</p><p class="muted">소유자 식별자(다른 RIAN 서비스와 로그인 한 번 설정용): <code>'+esc(state.tenant)+'/'+esc(state.owner)+'</code></p><p>등록된 패스키: '+state.passkeys.length+'개</p>'+
     (state.auth_method==='password'||state.auth_method==='google'?'<button data-action="register">Windows Hello·Touch ID·모바일 패스키 등록</button>'+state.passkeys.map(k=>'<p>패스키 …'+esc(k.id_suffix)+' · '+esc(when(k.created_at))+' <button data-action="revoke-passkey" data-id="'+esc(k.id)+'">패스키 철회</button></p>').join(''):'')+
     (state.passkeys.length&&!fresh?'<button data-action="stepup">본인 다시 확인(패스키)</button>':'')+
     '<button data-action="logout">로그아웃</button><button data-action="logout-all">전체 로그아웃·권한 철회</button></section>'+

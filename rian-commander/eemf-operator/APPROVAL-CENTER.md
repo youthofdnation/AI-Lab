@@ -187,6 +187,8 @@ Gateway는 Railway Function 한 파일로 배포되고, 한도는 98,295바이�
 
 ## 9. 다음 단계 (아직 안 함)
 
+운영 반영 절차, 권장 결정, 되돌리기, 완료 판정 표는 `DEPLOY-UNIFIED-APPROVAL.md`에 있다. 서비스별 키는 `owner-sso-keygen.mjs`로 만든다.
+
 1. **배포 승인.**
    - Gateway 배포 방식 (a)/(b)를 정한다.
    - Mac 스테이지 재배포를 승인받는다(볼륨 보존, 롤백 대상은 이전 커밋).

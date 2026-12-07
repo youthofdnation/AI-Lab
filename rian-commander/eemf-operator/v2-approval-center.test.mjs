@@ -260,7 +260,7 @@ test('the center page and the client script render modes, grants and buttons on 
   assert.match(html,/로그인만으로는 아무 작업도 승인되지 않습니다/);
   assert.match(html,/grid-template-columns:repeat\(auto-fit,minmax\(280px,1fr\)\)/);
   const client=await (await f.get('/v2/permissions/app.js')).text();
-  for(const text of ['장치별 승인 정책','활성 자동 승인','모든 자동 승인 즉시 철회','전체 로그아웃·권한 철회','본인 다시 확인(패스키)','다른 RIAN 관리센터','data-action="decide"'])
+  for(const text of ['장치별 승인 정책','활성 자동 승인','모든 자동 승인 즉시 철회','전체 로그아웃·권한 철회','본인 다시 확인(패스키)','다른 RIAN 관리센터','data-action="decide"','소유자 식별자'])
     assert.ok(client.includes(text),text);
 });
 
