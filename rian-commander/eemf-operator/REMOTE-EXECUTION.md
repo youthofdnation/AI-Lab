@@ -281,6 +281,8 @@
 - 새 시험 `exec-unified-approval.test.mjs`: 일반 명령의 버튼 승인, 암호 페이지 거부, 위험 명령 패스키, 실행 세션과 모드(Ask 멈춤·Deny 차단)·요청 앱 결합, 전체 철회 시 세션 종료
 - `remote-exec.test.mjs`는 바뀐 승인 규칙에 맞춰 두 시험을 고쳤다(일반 명령은 권한센터 버튼, 암호 페이지는 `CENTER_APPROVAL_REQUIRED`).
 - V2 Node 시험 133개 통과(로컬, 키 도구의 저장소 검사 1건은 CI에서), `rian_exec.test.py` 24개, 설치 스크립트 시험 통과. Fleet 메모리 압박 1건은 이 PC 상태 때문이다.
+- CI (2026-12-08, `85fc3fc`): 4개 워크플로 18개 작업 통과. Node 단위, Python(Windows·Ubuntu), EEM Python 3.11·3.13, 실제 프로세스 E2E(Windows·macOS·Ubuntu), Mac 설치 스크립트, 스테이징 이미지, Gateway 묶음이 포함된다.
+- 같은 코드에서 GitHub가 macOS 실행기를 내주지 못해 두 작업이 취소됐다(Python 단위 macOS, SALPION 샌드박스 브라우저). SALPION 샌드박스 브라우저는 `6af76f5`에서 통과했고 그 뒤 관련 코드는 바뀌지 않았다.
 
 - **위험 분류:** JS·Python 같은 사례 묶음으로 교차 시험
 - **에이전트 단위 시험:** 실행·출력·입력·시간 제한·트리 종료·경로 탈출·원자적 쓰기·편집 횟수 불일치·검색 상한. CI에서 Windows·macOS·Ubuntu 모두 실행한다.
