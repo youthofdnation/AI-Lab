@@ -257,11 +257,13 @@ def token_sha(pp, cfg):
 
 
 def registration(device, digest, kinds):
-    """What the owner adds on the server (RIAN_STAGE_PRINCIPALS_JSON, _DEVICES_JSON, _FLEET_POLICY_JSON)."""
+    """What the owner adds on the server (RIAN_STAGE_PRINCIPALS_JSON, _DEVICES_JSON, _FLEET_POLICY_JSON). With a fleet
+    policy the kinds live only in the fleet entry: a device entry with allowedKinds stops the server
+    (FLEET_POLICY_OWNS_DEVICE_KINDS)."""
     tenant = "<same tenantId as the Mac>"
     return {"principal": {"id": "agent-" + device.lower(), "tenantId": tenant, "kind": "agent", "deviceId": device,
                           "tokenSha256": digest},
-            "device": {"id": device, "tenantId": tenant, "allowedKinds": kinds},
+            "device": {"id": device, "tenantId": tenant},
             "fleet_device": {"id": device, "hostname": device, "role": "SALPION production PC: read-only checks only",
                              "status": "ACTIVE", "maxConcurrent": 1, "gpuSlots": 0, "ramReserveMiB": 16384,
                              "allowedKinds": kinds, "dataClasses": ["synthetic", "storage_metadata"]}}

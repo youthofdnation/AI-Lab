@@ -151,6 +151,8 @@ class Installer(unittest.TestCase):
                          ("agent", DEVICE, out["token_sha256"]))
         self.assertEqual((reg["fleet_device"]["gpuSlots"], reg["fleet_device"]["maxConcurrent"]), (0, 1))
         self.assertEqual(reg["fleet_device"]["allowedKinds"], out["allowed_kinds"])
+        self.assertEqual(reg["device"], {"id": DEVICE, "tenantId": "<same tenantId as the Mac>"},
+                         "with a fleet policy a device entry with kinds stops the server (FLEET_POLICY_OWNS_DEVICE_KINDS)")
         cfg = self.config()
         self.assertEqual(cfg, {"relay_url": RELAY, "device_id": DEVICE, "state_dir": str(self.pp["state"]),
                                "token_file": str(self.pp["token"]), "allowed_kinds": ["storage.inventory", "diag.wait"],

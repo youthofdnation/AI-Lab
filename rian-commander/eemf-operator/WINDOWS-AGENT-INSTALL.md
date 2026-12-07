@@ -66,7 +66,7 @@
    출력의 `token_sha256`과 `register_on_server`를 서버 담당에게 전달한다. 토큰 자체는 출력되지 않는다.
 4. **서버 등록(스테이징 배포, 별도 승인):**
    - `RIAN_STAGE_PRINCIPALS_JSON`: `principal` 항목을 추가한다. `tenantId`는 Mac과 같은 값이다.
-   - `RIAN_STAGE_DEVICES_JSON`: `device` 항목을 추가한다.
+   - `RIAN_STAGE_DEVICES_JSON`: `device` 항목을 추가한다. `allowedKinds`는 넣지 않는다. Fleet 정책이 있으면 허용 작업은 `fleet_device`만 정하고, `device`에 넣으면 서버가 시작하지 않는다(`FLEET_POLICY_OWNS_DEVICE_KINDS`).
    - `RIAN_STAGE_FLEET_POLICY_JSON`: `devices`에 `fleet_device` 항목을 추가한다.
      - 1Q가 Fleet 거부 목록(denylist)에 있으면 추가할 수 없다. 서버가 시작할 때 거부하므로 소유자 결정이 먼저다.
    - `diag.wait`는 `RIAN_STAGE_ALLOW_DIAGNOSTICS=1`일 때만 서버가 안다. 꺼져 있으면 서버 쪽 항목에서 `diag.wait`를 빼야 한다. 빼지 않으면 `FLEET_POLICY_UNKNOWN_KIND`로 서버가 시작하지 않는다.
@@ -102,6 +102,9 @@
   - 가짜 작업 스케줄러·네트워크로 동작을 시험한다. 설정 검증은 실제 에이전트의 `status`로 한다.
   - 실제 `icacls`로 임시 폴더 권한 제한을 시험한다(`RIAN_TEST_ICACLS=1`).
   - 실제 예약 작업을 고유 이름으로 등록·조회·삭제한다. 시작하지 않으며 CI에서만 돈다(`RIAN_TEST_SCHEDULED_TASK=1`).
+- **`windows-agent-registration.test.mjs`:** 설치 스크립트가 실제로 출력하는 `register_on_server`로 Fleet 정책 스테이징 서버를 띄운다.
+  - 서버가 시작하는지, 1Q가 설치 스크립트와 같은 작업만 받는지, 모든 작업이 승인 대기로 들어가는지 확인한다.
+  - 예전 출력(`device`에 `allowedKinds`)은 서버가 거부하는 것도 확인한다.
 - **CI:** `.github/workflows/rian-v2-windows-agent-install.yml`(windows-latest)
 - **고정 해시:** 에이전트 파일이 바뀌면 설치 스크립트의 `FILES`를 다시 고정해야 한다.
   - 시험이 바꿀 줄을 그대로 알려 준다.

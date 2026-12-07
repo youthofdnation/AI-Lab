@@ -5,6 +5,9 @@ on:
   pull_request:
     paths:
       - 'rian-commander/eemf-operator/install-v2-agent-windows*.py'
+      - 'rian-commander/eemf-operator/windows-agent-registration.test.mjs'
+      - 'rian-commander/eemf-operator/staging-server.mjs'
+      - 'rian-commander/eemf-operator/fleet-policy.mjs'
       - 'rian-commander/eemf-operator/rian-v2-agent.py'
       - 'rian-commander/eemf-operator/rian_*.py'
       - 'rian-commander/eemf-operator/storage_inventory.py'
@@ -22,6 +25,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
       # Pinned files, a token made on the PC, the folder limited to the runner account, and the real
       # logon task registered, inspected and removed under a unique test name (never started).
       - name: Windows per-user agent install - no service start, no remote execution
@@ -37,3 +43,10 @@ jobs:
           grep -q "test_the_folder_is_limited_to_the_current_user .*\.\.\. ok" installer-test.log
           grep -q "test_register_inspect_remove .*\.\.\. ok" installer-test.log
           python install-v2-agent-windows.py status
+      # The installer's own register_on_server (real Python output) boots a fleet-policy staging service as printed.
+      - name: Server registration the installer prints - staging boots and 1Q gets only its kinds
+        working-directory: rian-commander/eemf-operator
+        shell: bash
+        env:
+          PYTHON: python
+        run: node --test --test-reporter=spec windows-agent-registration.test.mjs
