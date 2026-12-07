@@ -1,6 +1,18 @@
 # 통합 승인 운영 반영 절차 (Mac 스테이지 · EEM Gateway · 로그인 한 번)
 
 브랜치 `feature/rian-commander-v2-unified-approval-20261207`의 최신 커밋(이 문서가 들어 있는 커밋)을 배포한다.
+
+**배포 기록 (2026-12-07, 소유자 승인)**
+- Mac 스테이지
+  - 서비스 `rian-v2-mac-stage`는 브랜치 `feature/rian-commander-v2-eem-research-20261207`을 따라 배포된다.
+  - Railway가 브랜치 목록을 불러오지 못해 연결 브랜치를 바꿀 수 없었다. 그래서 그 브랜치를 8271bc5에서 6642de4로 fast-forward하고 "Deploy latest commit"으로 배포했다.
+  - 되돌릴 때는 배포 이력의 8271bc5 배포를 다시 배포한다.
+  - 실기기 클릭 승인 1건을 통과했다(작업 379235dd, 저장장치 조회 SUCCEEDED).
+- Gateway
+  - 서비스 `rian-eemf-owner-gateway`는 Bun Function이다. 코드는 Railway의 Source Code 편집기에 있다.
+  - 운영 중이던 코드는 `ce6106f`의 배포본이었다(SHA-256 45046465…, 96,608바이트). 배포 브랜치 끝의 배포본(c1ccd75)이 아니었다.
+  - 배포 브랜치를 6642de4로 이어 붙였고, CI가 만든 `572f0d6` 배포본(SHA-256 7c6d5088…, 52,125바이트)을 편집기에 넣었다. 편집기 내용의 SHA-256을 확인한 뒤 Deploy Changes로 배포했다.
+  - 되돌릴 때는 `git show ce6106f:rian-commander/eemf-operator/gateway.deploy.min.js`의 내용을 같은 방법으로 넣는다.
 기능 설명은 `APPROVAL-CENTER.md`에 있다.
 
 이 문서의 각 단계는 소유자가 승인하고 직접 하거나, Railway 권한이 있는 작업자가 한다.
@@ -22,7 +34,7 @@ Claude 세션에는 Railway 접근 권한이 없다.
 2. **되돌릴 대상 기록.** Railway에서 두 서비스의 현재 배포를 기록한다.
    - `rian-v2-mac-stage`: 커밋 또는 배포 ID
    - `rian-eemf-owner-gateway`: 함수 코드
-   - Gateway의 되돌릴 대상은 배포 브랜치 c1ccd75의 `gateway.deploy.min.js`다.
+   - Gateway는 Railway 편집기에 있는 지금 코드의 SHA-256을 재서, 배포본 이력의 어느 커밋과 같은지 찾아 둔다(2026-12-07에는 `ce6106f`).
 3. **진행 중인 작업 확인.**
    - Gateway를 다시 띄우면 메모리에 있던 것이 사라진다: 승인 대기 작업, 시간 제한 세션, 관리센터 로그인.
    - 진행 중인 EEM 작업이 없을 때 한다.
@@ -127,7 +139,7 @@ node rian-commander\eemf-operator\owner-sso-keygen.mjs C:\rian-keys\plan.json C:
   - 그다음 1절에서 기록한 이전 배포로 되돌린다.
   - 새 표와 열은 남아도 이전 코드가 무시한다.
 - **Gateway.**
-  - 1절에서 기록한 이전 함수 코드(배포본 c1ccd75)를 다시 반영한다.
+  - 1절에서 기록한 이전 함수 코드(2026-12-07 기준 `ce6106f` 배포본)를 다시 반영한다.
   - 메모리 상태는 초기화된다.
   - 배포 브랜치는 그대로 두어도 된다(배포는 Railway 쪽에서 정해진다).
 - **로그인 한 번만 끄기.** 해당 서비스의 SSO 변수를 지우고 다시 배포한다. 다른 기능은 그대로다.
