@@ -42,7 +42,7 @@ REPO = "youthofdnation/AI-Lab"
 BASE_PATH = "rian-commander/eemf-operator"
 # SHA-256 (LF text) of the reviewed files at the release commit.
 FILES = {
-    "rian-v2-agent.py": "577b26e442bcd71cddb123cd814e3033a2d9a4ca7dd646e9babf866033e9d0dd",
+    "rian-v2-agent.py": "1acd7ebc706cc210c34a375214f2e7e74458361c8c9ce8ab607755e508be5286",
     "rian_maintenance.py": "81a27f4ce31fbfeeb3d66453afbf1f2a146f7e65c0eefc90d435db36368ff8ab",
     "rian_mail_index.py": "03c8607d195285ab050bca3093f522f336d5b55b26cc1f83058575d08c1f8878",
     "tenant-artifact-agent.py": "01934c2dd9d8be560aa43a16b812497d617ec666361c1c8ec37be41ec1e6eab9",

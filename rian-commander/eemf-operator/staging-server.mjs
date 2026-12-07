@@ -10,7 +10,7 @@ import {TenantDirectory,OwnerTransferApproval} from './tenant-artifact-core.mjs'
 import {DurableTenantArtifactBroker} from './durable-tenant-artifacts.mjs';
 import {createStagingArtifactHandler} from './tenant-artifact-http.mjs';
 import {LongJobQueue} from './durable-long-jobs.mjs';
-import {LongJobKinds,AGENT_KIND_NAMES,validateAgentReleases} from './long-job-kinds.mjs';
+import {LongJobKinds,AGENT_KIND_NAMES,validateAgentReleases,validateResearchConfig,RESEARCH_KIND_NAMES} from './long-job-kinds.mjs';
 import {createLongJobHandler} from './long-job-http.mjs';
 import {FleetPolicy,STORAGE_METADATA,AGENT_MAINTENANCE} from './fleet-policy.mjs';
 
@@ -74,6 +74,19 @@ export function stagingConfigFromEnv(env){
     member.allowedKinds=[...new Set([...member.allowedKinds,...AGENT_KIND_NAMES])];
     member.dataClasses=[...new Set([...member.dataClasses,AGENT_MAINTENANCE])];
   }else if(env.RIAN_STAGE_AGENT_RELEASES_JSON)throw Error('AGENT_MAINTENANCE_NOT_ENABLED');
+  // EEM restricted AI research: a separate research agent registered as its own device entry, research kinds only.
+  // The EEM mail stage is another service and is not touched; here the research device may hold no mail kind.
+  if(env.RIAN_STAGE_EEM_RESEARCH_JSON){
+    const research=validateResearchConfig(parseJson(env.RIAN_STAGE_EEM_RESEARCH_JSON,'EEM_RESEARCH_CONFIGURATION'));
+    const member=cfg.fleetPolicy?.devices?.find(d=>d.id===research.device);
+    if(!member||member.status!=='ACTIVE'||!Array.isArray(member.allowedKinds)||!Array.isArray(member.dataClasses))throw Error('EEM_RESEARCH_DEVICE_NOT_ACTIVE');
+    if(member.allowedKinds.some(k=>k.startsWith('mail.')||k.startsWith('exec.')||k.startsWith('file.')))throw Error('EEM_RESEARCH_DEVICE_MUST_BE_RESEARCH_ONLY');
+    const kinds=RESEARCH_KIND_NAMES.filter(k=>k!=='youngmin.r11'||research.modelSha256);
+    if(kinds.includes('youngmin.r11')&&!(member.gpuSlots>=1))throw Error('EEM_RESEARCH_DEVICE_NEEDS_ONE_GPU_SLOT');
+    member.allowedKinds=[...new Set([...member.allowedKinds,...kinds])];
+    member.dataClasses=[...new Set([...member.dataClasses,'synthetic'])];
+    cfg.research=research;
+  }
   // SALPION regression shards (dev.test_shard, repo form): only the device the permission center serves (each job
   // needs a passkey there), only while the owner's end time has not passed. Off unless both variables are set.
   if(env.RIAN_STAGE_DEV_TEST_DEVICES||env.RIAN_STAGE_DEV_TEST_UNTIL){
@@ -121,7 +134,7 @@ export function createStagingService({store,config,ownerCenterFactory=null,clock
     const deviceKinds=new Map((config.devices||[]).filter(d=>d&&d.allowedKinds!==undefined).map(d=>[d.id,d.allowedKinds]));
     const allowFleet=config.fleetPolicy!==undefined;
     const kinds=new LongJobKinds({allowStorageInventory:config.allowStorageInventory===true,allowDiagnostics:config.allowDiagnostics===true,allowFleet,
-      agentReleases:config.agentReleases??null,devTest:config.devTest??null,clock});
+      agentReleases:config.agentReleases??null,devTest:config.devTest??null,research:config.research??null,clock});
     let fleet=null;
     if(allowFleet){
       fleet=new FleetPolicy(config.fleetPolicy,{knownKinds:new Set(kinds.names())});

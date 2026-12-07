@@ -42,14 +42,16 @@ _artifact = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_artifact)
 Client, TransferError = _artifact.Client, _artifact.TransferError
 
-AGENT_VERSION = "2026.12.06-testshard.1"
+AGENT_VERSION = "2026.12.07-research.1"
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 AI_WORKER_KINDS = {"salpion.worker.status", "salpion.worker.start", "salpion.worker.stop"}
 FLEET_KINDS = {"fleet.inventory", "fleet.cpu_bench", "fleet.blob_verify", "dev.test_shard", "fleet.gpu_probe", "youngmin.qlora_probe"} | AI_WORKER_KINDS
 # Self-maintenance of this agent (rian_maintenance.py): pinned releases only, never argv or paths.
 MAINT_KINDS = {"agent.status", "agent.health", "agent.update.check", "agent.update.plan",
                "agent.update.apply", "agent.update.status", "agent.update.rollback"}
-KNOWN_KINDS = {"storage.inventory", "mail.sync", "mail.search", "mail.read", "diag.wait"} | FLEET_KINDS | MAINT_KINDS
+# Restricted AI research (rian_research_tasks.py): only in a separate research agent, never next to mail.
+RESEARCH_KINDS = {"research.inventory", "research.model_hash", "youngmin.r11"}
+KNOWN_KINDS = {"storage.inventory", "mail.sync", "mail.search", "mail.read", "diag.wait"} | FLEET_KINDS | MAINT_KINDS | RESEARCH_KINDS
 MAX_OUTPUT = 96 * 1024
 # The result travels as an ASCII-escaped JSON string (Korean = 6 bytes/char) inside a
 # request the relay caps at 110,000 bytes, so bound the *wire* size, not the UTF-8 size.
@@ -81,6 +83,15 @@ def load_config(path):
             raise SystemExit("CONFIG_MISSING_" + key.upper())
     if not set(cfg["allowed_kinds"]) <= KNOWN_KINDS:
         raise SystemExit("CONFIG_UNKNOWN_KIND")
+    if set(cfg["allowed_kinds"]) & RESEARCH_KINDS:
+        # Mail rights and AI research rights never share one agent (own folder, token and task each).
+        if not set(cfg["allowed_kinds"]) <= RESEARCH_KINDS | {"diag.wait"}:
+            raise SystemExit("CONFIG_RESEARCH_AGENT_MUST_BE_SEPARATE")
+        import rian_research_tasks as research
+        try:
+            research.settings(cfg)
+        except research.ResearchError:
+            raise SystemExit("CONFIG_RESEARCH_SETTINGS_INVALID") from None
     # On a Mac, dev.test_shard alone needs no fleet section: its SALPION repo form refuses every OS but macOS (so never
     # 1Q, the PC the denylist exists for), and its suite form needs this PC's own fleet.test_suites to do anything.
     needs_denylist = (set(cfg["allowed_kinds"]) & FLEET_KINDS) - ({"dev.test_shard"} if sys.platform == "darwin" else set())
@@ -151,6 +162,14 @@ def validate_local(kind, params, cfg):
     elif kind == "mail.read":
         if keys != {"messageId"} or not mail.MESSAGE_ID.fullmatch(str(params["messageId"])):
             raise mail.MailError("INVALID_MESSAGE_ID")
+    elif kind in RESEARCH_KINDS:
+        import rian_research_tasks as research
+        r = research.settings(cfg)
+        want = {"research.inventory": {}, "research.model_hash": {"model": r["model"]},
+                "youngmin.r11": {"campaign": "R11", "model": r["model"], "model_sha256": r["model_sha256"]}}[kind]
+        # Exactly this PC's own pinned model (and, for R11, its pinned digest): the server cannot pick another.
+        if params != want or (kind == "youngmin.r11" and not r["model_sha256"]):
+            raise mail.MailError("RESEARCH_PARAMS_NOT_ALLOWED_ON_THIS_PC")
     elif kind == "dev.test_shard" and "repo" in params:
         # SALPION's regression shard (repo form): Mac only, its own strict rules in rian_fleet_tasks.
         import rian_fleet_tasks as fleet
@@ -268,6 +287,22 @@ def run_job(job_dir, cfg, config_path=None):
         elif job["kind"] == "storage.inventory":
             from storage_inventory import inventory
             output = inventory()
+        elif job["kind"] in RESEARCH_KINDS:
+            import rian_research_tasks as research
+            try:
+                if job["kind"] == "research.inventory":
+                    output = research.inventory(cfg, progress)
+                elif job["kind"] == "research.model_hash":
+                    output = research.model_hash(cfg, params, progress, cancelled)
+                else:
+                    # The owner's cancel (not the server's run deadline) is part of the R11 scope: the run stops its
+                    # own server, verifies the release and reports it as CANCELLED with that evidence.
+                    output = research.r11_run(cfg, params, job["jobId"], progress, cancelled,
+                                              lambda: (job_dir / "cancel").exists() and time.time() < deadline - 5)
+            except research.ResearchCancelled:
+                raise mail.MailCancelled("CANCELLED")
+            except research.ResearchError as err:
+                raise mail.MailError(str(err))
         elif job["kind"] in MAINT_KINDS:
             import rian_maintenance as maint
             if not config_path:
@@ -305,6 +340,8 @@ def run_job(job_dir, cfg, config_path=None):
                     limit //= 2
                     output = mail.read_message(data_dir, params["messageId"], max_bytes=limit)
         outcome, code = "SUCCEEDED", 0
+        if isinstance(output, dict) and output.get("cancelled_by_owner") is True:
+            outcome, code = "CANCELLED", 130  # with the run's own evidence (server stopped, memory returned)
     except mail.MailCancelled:
         outcome = "TIMED_OUT" if time.time() >= deadline else "CANCELLED"
         code, output = 130, {"ok": False, "error": outcome}

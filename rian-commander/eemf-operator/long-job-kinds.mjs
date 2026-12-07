@@ -283,6 +283,51 @@ function devTestKind(base,devices,until,clock){
 }
 
 /**
+ * Restricted AI research on one GPU PC (EEM), run by a separate research agent (rian_research_tasks.py), never the
+ * mail agent. The server only names this PC's pinned model; the PC checks it against its own pin. Enabled by
+ * RIAN_STAGE_EEM_RESEARCH_JSON; youngmin.r11 only once the model's SHA-256 is pinned there (after the inventory and
+ * the hash job have shown it).
+ */
+export const RESEARCH_KIND_NAMES=Object.freeze(['research.inventory','research.model_hash','youngmin.r11']);
+const RESEARCH_MODEL=/^[a-z0-9][a-z0-9._-]{0,63}(:[a-z0-9][a-z0-9._-]{0,63})?$/;
+export function validateResearchConfig(c){
+  if(!isObj(c)||Object.keys(c).some(k=>!['device','model','model_sha256'].includes(k))||typeof c.device!=='string'||!/^[A-Za-z0-9][A-Za-z0-9_.-]{2,62}$/.test(c.device)||
+    typeof c.model!=='string'||!RESEARCH_MODEL.test(c.model)||(c.model_sha256!=null&&(typeof c.model_sha256!=='string'||!/^[0-9a-f]{64}$/.test(c.model_sha256))))
+    throw Error('INVALID_EEM_RESEARCH_CONFIGURATION');
+  return Object.freeze({device:c.device,model:c.model,modelSha256:c.model_sha256??null});
+}
+function researchKinds({device,model,modelSha256}){
+  const onDevice=d=>{if(d!==device)throw Error('RESEARCH_DEVICE_NOT_ALLOWED');};
+  const base={leaseSeconds:60,gpu:false,dataClass:'synthetic',ramMiB:64};
+  const kinds={
+    'research.inventory':{...base,label:'연구 자원 인벤토리 (읽기 전용: CPU·RAM·GPU·VRAM·GPU 프로세스와 소유자·Python·Ollama·모델 크기·실행 중 서비스)',
+      lockGroup:null,maxRuntimeSeconds:300,grantable:true,
+      validate(p,deviceId){onDevice(deviceId);exactKeys(p,[]);return {};},
+      describe:()=>['EEM 연구 전용 에이전트가 이 PC의 자원 상태만 읽음 (업무메일 에이전트와 분리, 메일·파일 내용·명령 없음)',
+        'GPU 프로세스는 PID·이름·사용 메모리·소유자·RIAN 작업 여부, Ollama 모델은 이름·크기·digest만','아무것도 바꾸거나 멈추지 않음']},
+    'research.model_hash':{...base,label:'고정 모델 SHA-256 검증 ('+model+', 읽기 전용, 진행률 조회)',lockGroup:'research-hash',maxRuntimeSeconds:1800,grantable:true,ramMiB:128,
+      validate(p,deviceId){onDevice(deviceId);exactKeys(p,['model'],[]);if((p.model??model)!==model)throw Error('RESEARCH_MODEL_NOT_PINNED');return {model};},
+      describe:()=>['Ollama 저장소에서 '+model+'의 manifest와 모든 파일을 SHA-256으로 검증 (큰 파일도 진행률로 조회)',
+        '파일 내용은 보내지 않고 digest·크기·일치 여부만, 결과는 R11 실행 전 확인 기록으로 PC에 남김','새 다운로드 없음, 아무것도 바꾸지 않음']}};
+  if(modelSha256)kinds['youngmin.r11']={...base,label:'Youngmin R11 제한형 모델 실행 (EEM RTX3070, 고정 '+model+', 합성 입력)',
+    lockGroup:'gpu',maxRuntimeSeconds:900,grantable:true,gpu:true,ramMiB:4096,
+    // The approved scope is two runs: approving the first may allow exactly one more, within an hour.
+    grantLimit:{runs:1,minutes:60},
+    validate(p,deviceId){
+      onDevice(deviceId);exactKeys(p,['campaign','model','model_sha256'],[]);
+      if((p.campaign??'R11')!=='R11'||(p.model??model)!==model||(p.model_sha256??modelSha256)!==modelSha256)throw Error('R11_PARAMS_NOT_THE_APPROVED_SCOPE');
+      return {campaign:'R11',model,model_sha256:modelSha256};
+    },
+    describe:()=>['기존 승인 범위 그대로: EEM RTX3070, '+model+' (SHA-256 '+modelSha256.slice(0,16)+'… 고정), 합성 입력만',
+      '전체 최대 2회 (정상 완료 1회 + 소유자 취소 1회), 동시 1개, 합계 15분, 추가 비용 0원 — PC가 자기 기록으로도 강제',
+      '작업 전용 Ollama 서버를 loopback 포트에 띄워 실행하고 끝나면 종료, 서버 프로세스 소멸과 VRAM 반환을 측정해 보고',
+      'PC의 기존 Ollama 서비스와 다른 GPU 작업은 멈추거나 바꾸지 않음 (VRAM이 부족하면 시작하지 않음)',
+      '새 다운로드·다른 모델(Qwen 등)·A100·운영 서비스 종료 없음, 일반 PowerShell 실행 권한 없음',
+      '첫 실행 승인 때 반복 승인 1회(60분 이내)를 고르면 두 번째(소유자 취소 시험)는 다시 승인하지 않음']};
+  return kinds;
+}
+
+/**
  * Self-maintenance of the RIAN agent (rian_maintenance.py on the PC). The server never sends a URL,
  * path or command: only a pinned release from staging configuration (repository, 40-hex commit, agent
  * file names with SHA-256, kinds to add) or an update id. Every one needs the owner's passkey in the
@@ -359,7 +404,7 @@ function agentKinds(releases){
 export class LongJobKinds {
   #kinds;
   #releases;
-  constructor({allowStorageInventory=false,allowDiagnostics=false,allowFleet=false,agentReleases=null,devTest=null,clock=()=>Date.now()}={}){
+  constructor({allowStorageInventory=false,allowDiagnostics=false,allowFleet=false,agentReleases=null,devTest=null,research=null,clock=()=>Date.now()}={}){
     this.#releases=agentReleases===null?null:validateAgentReleases(agentReleases);
     this.#kinds=new Map(Object.entries({...MAIL_KINDS,...(allowStorageInventory ? {
       'storage.inventory': {label:'저장장치 메타데이터 조회',lockGroup:'storage-inventory',maxRuntimeSeconds:180,dataClass:STORAGE_METADATA,
@@ -373,6 +418,11 @@ export class LongJobKinds {
       const devices=Array.isArray(devTest?.devices)?[...devTest.devices]:[];
       if(!devices.length||!devices.every(d=>typeof d==='string'&&d)||!Number.isInteger(devTest.until))throw Error('INVALID_DEV_TEST_CONFIGURATION');
       this.#kinds.set('dev.test_shard',devTestKind(FLEET_KINDS['dev.test_shard'],Object.freeze(devices),devTest.until,clock));
+    }
+    if(research!==null){
+      if(allowFleet!==true)throw Error('EEM_RESEARCH_REQUIRES_FLEET');
+      for(const [name,spec] of Object.entries(researchKinds(validateResearchConfig({device:research.device,model:research.model,model_sha256:research.modelSha256??research.model_sha256}))))
+        this.#kinds.set(name,spec);
     }
   }
   /** Releases the owner may approve for one device (configuration only). */

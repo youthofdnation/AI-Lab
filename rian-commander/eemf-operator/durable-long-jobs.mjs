@@ -314,6 +314,8 @@ export class LongJobQueue {
         if(!this.#grantAllowed(j,kind))throw Error('GRANT_NOT_ALLOWED_FOR_KIND');
         const {minutes,maxRuns}=grant;
         if(!Number.isInteger(minutes)||minutes<1||minutes>this.#limits.grantMaxMinutes||!Number.isInteger(maxRuns)||maxRuns<1||maxRuns>this.#limits.grantMaxRuns)throw Error('INVALID_GRANT');
+        // A kind with an approved scope (e.g. Youngmin R11: two runs in all) caps what one approval may add.
+        if(kind.grantLimit&&(maxRuns>kind.grantLimit.runs||minutes>kind.grantLimit.minutes))throw Error('GRANT_EXCEEDS_APPROVED_SCOPE');
         const dup=db.prepare("SELECT id FROM long_job_grants WHERE tenant=? AND owner=? AND device=? AND kind=? AND spec_sha=? AND state='ACTIVE' AND expires>?").get(j.tenant,j.owner,j.device,j.kind,j.spec_sha,now);
         if(dup)throw Error('GRANT_ALREADY_ACTIVE');
         grantId=randomUUID();
