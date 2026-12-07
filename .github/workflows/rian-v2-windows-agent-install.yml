@@ -1,0 +1,39 @@
+name: RIAN Commander V2 Windows agent installer (1Q)
+on:
+  push:
+    branches: ['feature/rian-commander-v2-**']
+  pull_request:
+    paths:
+      - 'rian-commander/eemf-operator/install-v2-agent-windows*.py'
+      - 'rian-commander/eemf-operator/rian-v2-agent.py'
+      - 'rian-commander/eemf-operator/rian_*.py'
+      - 'rian-commander/eemf-operator/storage_inventory.py'
+      - 'rian-commander/eemf-operator/tenant-artifact-agent.py'
+      - '.github/workflows/rian-v2-windows-agent-install.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-installer:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      # Pinned files, a token made on the PC, the folder limited to the runner account, and the real
+      # logon task registered, inspected and removed under a unique test name (never started).
+      - name: Windows per-user agent install - no service start, no remote execution
+        working-directory: rian-commander/eemf-operator
+        shell: bash
+        env:
+          RIAN_TEST_ICACLS: '1'
+          RIAN_TEST_SCHEDULED_TASK: '1'
+        run: |
+          python -m py_compile install-v2-agent-windows.py
+          python install-v2-agent-windows.test.py -v 2>&1 | tee installer-test.log
+          # The two real-Windows checks must have run here, not been skipped.
+          grep -q "test_the_folder_is_limited_to_the_current_user .*\.\.\. ok" installer-test.log
+          grep -q "test_register_inspect_remove .*\.\.\. ok" installer-test.log
+          python install-v2-agent-windows.py status
