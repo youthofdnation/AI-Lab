@@ -300,6 +300,11 @@ class Runner(unittest.TestCase):
         git(self.origin, "config", "uploadpack.allowAnySHA1InWant", "true")
         self.home = self.tmp / "salpion-mac"
         self.progress = []
+        # The start gate reads the real CPU load; a busy CI runner must not change what these tests see (one test
+        # patches a busy CPU on purpose, over this).
+        quiet = mock.patch.object(F.os, "getloadavg", lambda: (0.1, 0.1, 0.1))
+        quiet.start()
+        self.addCleanup(quiet.stop)
 
     def run_shard(self, paths=("tests/test_ok.py",), args=None, limits=None, memory=None, **kw):
         p = canonical({"set": {"commit": kw.pop("commit", self.commit), "shard.paths": list(paths),

@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 import socket
 import sys
 import tempfile
@@ -132,7 +133,11 @@ class AgentConfig(unittest.TestCase):
     def test_runner_gets_an_absolute_config_path(self):
         # 2026-11-22 real Mac run: "--config ../run/agent.json" broke the runner, which starts in the job dir.
         p = self.cfg(fleet={"denied_hosts": ["SOME-OTHER-PC"]})
-        rel = Path(__import__("os").path.relpath(p))
+        here = os.getcwd()
+        os.chdir(p.parent.parent)  # a relative path needs the same drive (Windows CI: checkout on D:, temp on C:)
+        self.addCleanup(os.chdir, here)
+        rel = Path(os.path.relpath(p))
+        self.assertFalse(rel.is_absolute())
         sup = A.Supervisor(A.load_config(p), rel, client=None)
         self.assertTrue(Path(sup.config_path).is_absolute())
         self.assertEqual(Path(sup.config_path), p.resolve())
