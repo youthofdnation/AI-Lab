@@ -196,6 +196,24 @@
    7. 루트 안에서 파일 쓰기·읽기를 확인한다.
    8. 위험 명령이 개별 승인을 기다리는지 확인한다.
    9. 세션을 철회하고, 대기 작업이 취소되는지 확인한다.
+   **릴리스 초안 (커밋 `b3e0284`, LF SHA-256).** `RIAN_STAGE_AGENT_RELEASES_JSON`에 넣는다. 소유자가 고를 값은 B의 `roots` 하나뿐이다.
+   - A는 SALPION `mac-agent-testshard-1`을 대신한다. 같은 자체 업데이트 실증(P1)이 되고, `dev.test_shard`도 함께 켠다(서버 쪽 SALPION 변수가 있어야 실제로 쓰인다).
+   - 이미 올라간 maint 릴리스는 넣지 않는다(에이전트가 내려간다).
+
+```json
+[{"id":"mac-agent-exec-a","device":"Oui-MacStudio.local","platform":"darwin","repo":"youthofdnation/AI-Lab","commit":"b3e0284f447b0deb21eb87e01f038f6cd75ee031",
+  "base_path":"rian-commander/eemf-operator","add_kinds":["dev.test_shard"],
+  "files":{"rian-v2-agent.py":"4a9852c7b85d819309662d3ba27cd3134bb12bf3a6567c3a552dc42a711cb3df",
+           "rian_maintenance.py":"7d9674c949481fe05901c600d919427164e804585b9b9377e8e419660d30080e",
+           "rian_fleet_tasks.py":"f53ac2bf742ab7eefd73cbbf9a08d169949b77baded47b779c6b202667bac0c0"}},
+ {"id":"mac-agent-exec-b","device":"Oui-MacStudio.local","platform":"darwin","repo":"youthofdnation/AI-Lab","commit":"b3e0284f447b0deb21eb87e01f038f6cd75ee031",
+  "base_path":"rian-commander/eemf-operator",
+  "add_kinds":["exec.run","exec.processes","file.read","file.list","file.info","file.search","file.write","file.edit","file.mkdir","file.move"],
+  "files":{"rian_exec.py":"ebba73f1597c72aaac07e3ce1a7e2c6cdadfd9a003c42e01a395ef77558cd16a"},
+  "exec_policy":{"roots":["<소유자가 고른 폴더, 예: /Users/<이름>/work>"],"shells":["zsh","bash","sh"],
+                 "max_timeout_seconds":3600,"allow_stdin":true,"max_parallel":2}}]
+```
+
 4. **소유자가 정할 것:** Mac의 허용 루트(예: 작업 폴더, 외장 SSD 안의 프로젝트 폴더). 홈 폴더 전체, 외장 볼륨 하나 전체, `/Volumes`는 규칙상 허용되지 않는다(그 안의 하위 폴더는 가능).
 5. **장치별 순서:** Mac → 1Q → EEM·기타 Windows. 장치마다 따로 승인한다.
    - 1Q는 V2 에이전트 설치가 먼저다.
