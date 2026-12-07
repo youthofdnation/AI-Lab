@@ -10,9 +10,9 @@ import {TenantDirectory,OwnerTransferApproval} from './tenant-artifact-core.mjs'
 import {DurableTenantArtifactBroker} from './durable-tenant-artifacts.mjs';
 import {createStagingArtifactHandler} from './tenant-artifact-http.mjs';
 import {LongJobQueue} from './durable-long-jobs.mjs';
-import {LongJobKinds,AGENT_KIND_NAMES,validateAgentReleases,validateResearchConfig,RESEARCH_KIND_NAMES} from './long-job-kinds.mjs';
+import {LongJobKinds,AGENT_KIND_NAMES,EXEC_KIND_NAMES,validateAgentReleases,validateResearchConfig,RESEARCH_KIND_NAMES} from './long-job-kinds.mjs';
 import {createLongJobHandler} from './long-job-http.mjs';
-import {FleetPolicy,STORAGE_METADATA,AGENT_MAINTENANCE} from './fleet-policy.mjs';
+import {FleetPolicy,STORAGE_METADATA,AGENT_MAINTENANCE,REMOTE_EXEC} from './fleet-policy.mjs';
 
 const LIMIT=110000;
 function parseJson(text,label){
@@ -103,6 +103,27 @@ export function stagingConfigFromEnv(env){
     member.dataClasses=[...new Set([...member.dataClasses,'synthetic'])];
     cfg.research=research;
   }
+  // Owner-approved remote execution (REMOTE-EXECUTION.md): only for listed devices of the permission
+  // center's owner that the fleet policy keeps ACTIVE. Approved in that center: a button in a live owner session
+  // for ordinary commands and file jobs, a passkey for dangerous commands and for a new execution session.
+  if(env.RIAN_STAGE_REMOTE_EXEC==='1'){
+    const devices=parseJson(env.RIAN_STAGE_REMOTE_EXEC_DEVICES||'[]','REMOTE_EXEC_DEVICES');
+    const center=cfg.macOwnerCenterDevice||cfg.ownerCenterDevice;
+    if(!cfg.fleetPolicy||!center||!Array.isArray(devices)||!devices.length||devices.length>8||
+      new Set(devices).size!==devices.length||!devices.every(d=>typeof d==='string'&&d.length>0))throw Error('REMOTE_EXEC_REQUIRES_OWNER_CENTER');
+    // The EEM research agent stays research-only.
+    if(cfg.research&&devices.includes(cfg.research.device))throw Error('REMOTE_EXEC_NOT_ON_RESEARCH_DEVICE');
+    const centerTenant=cfg.devices.find(d=>d.id===center)?.tenantId;
+    for(const id of devices){
+      const member=cfg.fleetPolicy.devices?.find(d=>d.id===id);
+      if(!member||member.status!=='ACTIVE'||!Array.isArray(member.allowedKinds)||!Array.isArray(member.dataClasses))throw Error('REMOTE_EXEC_DEVICE_NOT_ACTIVE');
+      if(cfg.devices.find(d=>d.id===id)?.tenantId!==centerTenant)throw Error('REMOTE_EXEC_DEVICE_NOT_OWNED');
+      member.allowedKinds=[...new Set([...member.allowedKinds,...EXEC_KIND_NAMES])];
+      member.dataClasses=[...new Set([...member.dataClasses,REMOTE_EXEC])];
+    }
+    cfg.allowRemoteExec=true;
+    cfg.remoteExecDevices=devices;
+  }else if(env.RIAN_STAGE_REMOTE_EXEC_DEVICES)throw Error('REMOTE_EXEC_NOT_ENABLED');
   // SALPION regression shards (dev.test_shard, repo form): only the device the permission center serves (each job
   // needs a passkey there), only while the owner's end time has not passed. Off unless both variables are set.
   if(env.RIAN_STAGE_DEV_TEST_DEVICES||env.RIAN_STAGE_DEV_TEST_UNTIL){
@@ -150,7 +171,7 @@ export function createStagingService({store,config,ownerCenterFactory=null,clock
     const deviceKinds=new Map((config.devices||[]).filter(d=>d&&d.allowedKinds!==undefined).map(d=>[d.id,d.allowedKinds]));
     const allowFleet=config.fleetPolicy!==undefined;
     const kinds=new LongJobKinds({allowStorageInventory:config.allowStorageInventory===true,allowDiagnostics:config.allowDiagnostics===true,allowFleet,
-      agentReleases:config.agentReleases??null,devTest:config.devTest??null,research:config.research??null,clock});
+      agentReleases:config.agentReleases??null,devTest:config.devTest??null,research:config.research??null,allowRemoteExec:config.allowRemoteExec===true,clock});
     let fleet=null;
     if(allowFleet){
       fleet=new FleetPolicy(config.fleetPolicy,{knownKinds:new Set(kinds.names())});
@@ -167,10 +188,10 @@ export function createStagingService({store,config,ownerCenterFactory=null,clock
       if(config.ownerSsoRaw&&!config.ownerSso)throw Error('OWNER_SSO_NOT_LOADED');
       ownerCenter=ownerCenterFactory({store,queue:jobs,directory,approvers:config.approvers,publicOrigin:config.publicOrigin,
         formSecret:config.formSecret,deviceId:centerDevice,googleOwner:config.googleOwner??null,ownerSso:config.ownerSso??null,
-        label:config.macOwnerCenterDevice?'Mac':'V2',clock,log});
+        label:config.macOwnerCenterDevice?'Mac':'V2',clock,log,extraDevices:(config.remoteExecDevices||[]).filter(d=>d!==centerDevice)});
     }
     jobHandler=createLongJobHandler({directory,queue:jobs,approvers:config.approvers,publicOrigin:config.publicOrigin,formSecret:config.formSecret,
-      ownerCenterDevice:ownerCenter?centerDevice:null,ownerClick:ownerCenter?.clickApproval??null,clock});
+      ownerCenterDevice:ownerCenter?[centerDevice,...(config.remoteExecDevices||[])]:null,ownerClick:ownerCenter?.clickApproval??null,clock});
     ownerApprovals=ownerApprovalCoverage(config.principals,config.approvers);
     if(ownerApprovals.withApprover<ownerApprovals.owners)log('RIAN_APPROVER_COVERAGE '+JSON.stringify(ownerApprovals));
   }

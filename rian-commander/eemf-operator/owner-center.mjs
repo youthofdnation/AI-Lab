@@ -85,15 +85,18 @@ function html(content,status=200){
       'referrer-policy':'no-referrer','content-security-policy':"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}});
 }
 
-export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,formSecret,deviceId,googleOwner=null,googleClient=null,ownerSso=null,label='Mac',clock=()=>Date.now(),log=()=>{}}){
+export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,formSecret,deviceId,extraDevices=[],googleOwner=null,googleClient=null,ownerSso=null,label='Mac',clock=()=>Date.now(),log=()=>{}}){
   const rpID=new URL(publicOrigin).hostname;
   if(!/^https:\/\//.test(publicOrigin)&&!/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(publicOrigin))throw Error('HTTPS_ORIGIN_REQUIRED');
   if(typeof formSecret!=='string'||Buffer.byteLength(formSecret)<48)throw Error('INVALID_FORM_SECRET');
   if(!Array.isArray(approvers)||approvers.length<1||approvers.length>32)throw Error('INVALID_APPROVERS');
   if(typeof deviceId!=='string'||!deviceId)throw Error('INVALID_OWNER_CENTER_DEVICE');
+  // The center's own device plus the devices it approves remote execution for (same owner).
+  if(!Array.isArray(extraDevices)||extraDevices.some(d=>typeof d!=='string'||!d||d===deviceId))throw Error('INVALID_OWNER_CENTER_DEVICE');
+  const devices=[deviceId,...new Set(extraDevices)],IN='('+devices.map(()=>'?').join(',')+')';
   // A browser ceremony can represent only the configured owner of this device.
   const eligible=approvers.filter(a=>{
-    try{directory.assertDevice(a.tenantId,deviceId);directory.ownerFromVerifiedSession(a.tenantId,a.ownerId);return true;}catch{return false;}
+    try{for(const d of devices)directory.assertDevice(a.tenantId,d);directory.ownerFromVerifiedSession(a.tenantId,a.ownerId);return true;}catch{return false;}
   });
   if(eligible.length!==1)throw Error('AMBIGUOUS_OWNER_CENTER_OWNER');
   approvers=eligible;
@@ -117,12 +120,14 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
   const session=request=>{const s=auth.session(cookie(request,'__Host-rian_owner'));return s&&isOwner(s.tenant,s.owner)?s:null;};
   const actor=s=>directory.ownerFromVerifiedSession(s.tenant,s.owner);
   const passkeys=s=>auth.credentials(s.tenant,s.owner);
-  // Storage inventory, the RIAN agent's own maintenance (agent.*) and SALPION's test shards on this one device only.
-  const centerKind=kind=>kind==='storage.inventory'||kind.startsWith('agent.')||kind==='dev.test_shard';
-  const CENTER_KINDS="(kind='storage.inventory' OR kind LIKE 'agent.%' OR kind='dev.test_shard')";
+  // Center kinds are approved with a passkey on the center's devices (the center's own device and the remote
+  // execution devices): storage inventory, the RIAN agent's own maintenance, SALPION shards, remote execution.
+  // Ordinary jobs of every device of the owner are approved with a button (approveWith below).
+  const centerKind=kind=>kind==='storage.inventory'||kind.startsWith('agent.')||kind==='dev.test_shard'||kind.startsWith('exec.')||kind.startsWith('file.');
+  const CENTER_KINDS="(kind='storage.inventory' OR kind LIKE 'agent.%' OR kind='dev.test_shard' OR kind LIKE 'exec.%' OR kind LIKE 'file.%')";
   const centerJob=(id,tenant,ownerId)=>typeof id==='string'&&UUID.test(id)?
-    store.db.prepare(`SELECT id,state,approved_at,approval_expires FROM long_jobs WHERE id=? AND tenant=? AND owner=? AND device=? AND ${CENTER_KINDS}`)
-      .get(id,tenant,ownerId,deviceId)??null:null;
+    store.db.prepare(`SELECT id,state,approved_at,approval_expires FROM long_jobs WHERE id=? AND tenant=? AND owner=? AND device IN ${IN} AND ${CENTER_KINDS}`)
+      .get(id,tenant,ownerId,...devices)??null:null;
   // Diagnostics are owner-only evidence, never a log sink: 20 reports per 10 minutes per session or login flow.
   const diagWindows=new Map();
   const diagAllowed=key=>{
@@ -134,14 +139,14 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
   };
   const storagePreview=(jobId,s)=>{
     const p=queue.approvalPreview(jobId);
-    if(p.tenantId!==s.tenant||p.ownerId!==s.owner||p.device!==deviceId||
+    if(p.tenantId!==s.tenant||p.ownerId!==s.owner||!devices.includes(p.device)||
        !centerKind(p.kind)||p.state!=='AWAITING_APPROVAL')throw Error('APPROVAL_NOT_PENDING');
     return p;
   };
   /** "Current version" for a release approval: the newest agent.status/check result of this device. */
   const currentLines=(a,p)=>{
     if(!p.params?.release)return [];
-    const latest=['agent.status','agent.update.check','agent.update.plan'].map(kind=>queue.latestSucceeded({actor:a,deviceId,kind}))
+    const latest=['agent.status','agent.update.check','agent.update.plan'].map(kind=>queue.latestSucceeded({actor:a,deviceId:p.device,kind}))
       .filter(Boolean).sort((x,y)=>y.finished-x.finished)[0];
     if(!latest)return ['현재 설치본: 아직 조회 결과 없음 (agent.status 또는 agent.update.check를 먼저 실행하면 여기에 표시)'];
     const files=latest.result?.files||latest.result?.installed||{};
@@ -152,7 +157,9 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
   const fresh=s=>s.auth_at!==null&&now()-s.auth_at<=STEP_UP_SECONDS;
   // How the owner approves this pending job here: a passkey (center kinds on the center device, as before),
   // a button (every other job), or not here (passkey-only work on another device).
-  const approveWith=p=>centerKind(p.kind)&&p.device===deviceId&&(p.passkeyOnly||p.kind!=='storage.inventory')?'passkey':p.passkeyOnly?'none':'click';
+  // A passkey for passkey-only work (agent maintenance, dangerous commands, a new execution session) and SALPION
+  // shards, on the center's devices; a button for everything else; passkey-only work elsewhere is not approved here.
+  const approveWith=p=>p.passkeyOnly||p.kind==='dev.test_shard'?(centerKind(p.kind)&&devices.includes(p.device)?'passkey':'none'):'click';
   const ownPending=(jobId,s)=>{
     const p=queue.approvalPreview(jobId);
     if(p.tenantId!==s.tenant||p.ownerId!==s.owner)throw Error('JOB_NOT_FOUND');   // another owner's job: not even confirmed
@@ -172,13 +179,14 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       .all(s.tenant,s.owner).map(r=>({action:r.action,at:r.ts,
         detail:r.action.startsWith('PASSKEY_CLIENT_')?r.object_id:r.action==='LONG_JOB_APPROVED_WITH_PASSKEY'?'job='+r.object_id.slice(0,8):''}));
     const seen=new Map(store.db.prepare('SELECT device,seen FROM agent_seen WHERE tenant=?').all(s.tenant).map(x=>[x.device,x.seen]));
-    return {owner:s.owner,tenant:s.tenant,device:deviceId,session_expires_at:s.expires_at,auth_method:s.method,
+    return {owner:s.owner,tenant:s.tenant,device:deviceId,center_devices:devices,session_expires_at:s.expires_at,auth_method:s.method,
       fresh_until:s.auth_at===null?null:s.auth_at+STEP_UP_SECONDS,
       passkeys:passkeys(s).map(k=>({id:k.id,id_suffix:k.id.slice(-8),created_at:k.created})),
       devices:directory.listOwnDevices(a).map(d=>({device:d.id,mode:queue.approvalMode(s.tenant,d.id),last_seen:seen.get(d.id)??null})),
       grants:queue.listGrants(a),
+      exec_sessions:queue.kinds.names().includes('exec.session')?queue.listExecSessions(a):[],
       pending_jobs:pendingJobs.map(p=>({job_id:p.jobId,device:p.device,kind:p.kind,label:p.label,lines:[...currentLines(a,p),...p.lines],
-        params:p.params,state:p.state,grantable:p.grantable&&p.kind==='storage.inventory'&&p.device===deviceId,expires_at:p.approvalExpiresAt,
+        params:p.params,state:p.state,grantable:p.grantable&&p.kind==='storage.inventory'&&devices.includes(p.device),expires_at:p.approvalExpiresAt,
         approve_with:approveWith(p),mode:p.mode,auto_grantable:p.grantable&&!!p.clientRef&&approveWith(p)==='click',digest:jobDigest(p,null)})),
       sso_targets:(ownerSso?.audiences??[]).map((x,i)=>({index:i,label:x.label})),
       jobs,audit,passkey_log:passkeyLog};
@@ -378,9 +386,17 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
     }
     if(path==='/v2/permissions/api/revoke'){
       exact(x,['grant_id'],['grant_id']);
-      const a=actor(s),g=queue.listGrants(a).find(g=>g.grant_id===x.grant_id&&g.device===deviceId&&g.kind==='storage.inventory');
+      // Any standing grant of this owner (revoking only takes rights away).
+      const a=actor(s),g=queue.listGrants(a).find(g=>g.grant_id===x.grant_id);
       if(!g)throw Error('GRANT_NOT_FOUND');
       return json(queue.revokeGrant({actor:a,grantId:x.grant_id}));
+    }
+    if(path==='/v2/permissions/api/exec/revoke'){
+      // Ending a session only takes rights away, so the signed-in owner may do it without a passkey.
+      exact(x,['session_id'],['session_id']);
+      const a=actor(s);
+      if(!queue.kinds.names().includes('exec.session')||!queue.listExecSessions(a).some(g=>g.session_id===x.session_id&&devices.includes(g.device)))throw Error('GRANT_NOT_FOUND');
+      return json(queue.revokeExecSession({actor:a,sessionId:x.session_id}));
     }
     if(path==='/v2/permissions/api/approve/options'){
       exact(x,['job_id','scope'],['job_id']);

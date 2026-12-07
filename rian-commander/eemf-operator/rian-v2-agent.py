@@ -42,7 +42,7 @@ _artifact = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_artifact)
 Client, TransferError = _artifact.Client, _artifact.TransferError
 
-AGENT_VERSION = "2026.12.07-research.1"
+AGENT_VERSION = "2026.12.07-exec.1"
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 AI_WORKER_KINDS = {"salpion.worker.status", "salpion.worker.start", "salpion.worker.stop"}
 FLEET_KINDS = {"fleet.inventory", "fleet.cpu_bench", "fleet.blob_verify", "dev.test_shard", "fleet.gpu_probe", "youngmin.qlora_probe"} | AI_WORKER_KINDS
@@ -51,7 +51,11 @@ MAINT_KINDS = {"agent.status", "agent.health", "agent.update.check", "agent.upda
                "agent.update.apply", "agent.update.status", "agent.update.rollback"}
 # Restricted AI research (rian_research_tasks.py): only in a separate research agent, never next to mail.
 RESEARCH_KINDS = {"research.inventory", "research.model_hash", "youngmin.r11"}
-KNOWN_KINDS = {"storage.inventory", "mail.sync", "mail.search", "mail.read", "diag.wait"} | FLEET_KINDS | MAINT_KINDS | RESEARCH_KINDS
+# Owner-approved remote execution (rian_exec.py, loaded only when used): commands and file operations,
+# only with a local "exec" policy (allowed roots, shells, limits) - see load_config and REMOTE-EXECUTION.md.
+EXEC_KINDS = {"exec.run", "exec.processes", "file.read", "file.list", "file.info", "file.search",
+              "file.write", "file.edit", "file.mkdir", "file.move"}
+KNOWN_KINDS = {"storage.inventory", "mail.sync", "mail.search", "mail.read", "diag.wait"} | FLEET_KINDS | MAINT_KINDS | RESEARCH_KINDS | EXEC_KINDS
 MAX_OUTPUT = 96 * 1024
 # The result travels as an ASCII-escaped JSON string (Korean = 6 bytes/char) inside a
 # request the relay caps at 110,000 bytes, so bound the *wire* size, not the UTF-8 size.
@@ -102,6 +106,16 @@ def load_config(path):
             raise SystemExit("CONFIG_FLEET_DENYLIST_REQUIRED")
     if (cfg.get("fleet") or {}).get("quarantined") is True and set(cfg["allowed_kinds"]) != {"fleet.inventory"}:
         raise SystemExit("CONFIG_QUARANTINE_INVENTORY_ONLY")
+    if set(cfg["allowed_kinds"]) & EXEC_KINDS:
+        # Remote execution needs the owner's local policy on this PC: fail closed without one.
+        try:
+            import rian_exec
+        except ImportError:
+            raise SystemExit("CONFIG_EXEC_MODULE_MISSING")
+        try:
+            rian_exec.local_policy(cfg)
+        except rian_exec.ExecError:
+            raise SystemExit("CONFIG_EXEC_POLICY_REQUIRED")
     assert_host_allowed(cfg)
     return cfg
 
@@ -147,6 +161,13 @@ def validate_local(kind, params, cfg):
         try:
             maint.validate_params(kind, params, cfg)
         except maint.MaintenanceError as err:
+            raise mail.MailError(str(err))
+    elif kind in EXEC_KINDS:
+        import rian_exec
+        try:
+            rian_exec.local_policy(cfg)
+            rian_exec.validate(kind, params)
+        except rian_exec.ExecError as err:
             raise mail.MailError(str(err))
     elif kind == "diag.wait":
         if keys != {"seconds"} or not isinstance(params["seconds"], int) or not 1 <= params["seconds"] <= 900:
@@ -284,6 +305,20 @@ def run_job(job_dir, cfg, config_path=None):
                 write_json(job_dir / "result.json", {"outcome": outcome, "exitCode": code, "output": text})
                 stop.set()
                 return 0
+        elif job["kind"] in EXEC_KINDS:
+            import rian_exec
+            try:
+                # "approval" and "scope" come from the claim: a dangerous command needs approval "owner".
+                outcome, code, output = rian_exec.run(job["kind"], params, cfg, job.get("scope"), job.get("approval") or "grant",
+                                                      job_dir, cancelled, progress, deadline)
+            except rian_exec.ExecError as err:
+                raise mail.MailError(str(err))
+            text = json.dumps(output, ensure_ascii=False)
+            if len(text.encode("utf-8")) > MAX_OUTPUT or len(json.dumps(text)) > MAX_WIRE:
+                text, outcome, code = json.dumps({"ok": False, "error": "OUTPUT_TOO_LARGE"}), "FAILED", 3
+            write_json(job_dir / "result.json", {"outcome": outcome, "exitCode": code, "output": text})
+            stop.set()
+            return 0
         elif job["kind"] == "storage.inventory":
             from storage_inventory import inventory
             output = inventory()
@@ -487,6 +522,10 @@ class Supervisor:
         job_dir.mkdir(parents=True, exist_ok=False, mode=0o700)
         record = {"jobId": job_id, "kind": job["kind"], "params": job["params"], "leaseToken": job["leaseToken"],
                   "leaseSeconds": job["leaseSeconds"], "runDeadline": time.time() + job["maxRuntimeSeconds"], "claimedAt": time.time()}
+        if job["kind"] in EXEC_KINDS:
+            # How the owner approved this job (one approval, or a session scope) bounds what the PC runs.
+            record["approval"] = job.get("approval") if job.get("approval") in ("owner", "grant") else "grant"
+            record["scope"] = job.get("scope") if isinstance(job.get("scope"), dict) else None
         try:
             validate_local(job["kind"], job["params"], self.cfg)
         except mail.MailError as err:
@@ -518,6 +557,8 @@ class Supervisor:
                 write_json(job_dir / "result.json", result)
                 log("JOB_INTERRUPTED", job=job["jobId"])
         if result is not None:
+            if job.get("kind") == "exec.run" and not self._drained(job_dir, job, path):
+                return  # the rest of the command's output goes up first; the result follows next round
             try:
                 self.client.request("POST", path + "/complete", {"leaseToken": job["leaseToken"], **result})
                 log("JOB_REPORTED", job=job["jobId"], outcome=result["outcome"])
@@ -537,20 +578,120 @@ class Supervisor:
         due = job.get("nextHeartbeat", 0)
         if time.time() < due:
             return
-        progress = read_json(job_dir / "progress.json") or {}
         try:
-            reply = self.client.request("POST", path + "/heartbeat", {"leaseToken": job["leaseToken"], "progress": progress})
-            self.online()
-            if reply.get("cancel"):
-                (job_dir / "cancel").write_text(str(reply.get("reason") or "CANCEL"))
+            self._heartbeat(job_dir, job, path)
         except TransferError as err:
             if str(err) in ("BROKER_HTTP_409", "BROKER_HTTP_404"):
                 # Relay no longer holds this lease: stop the work; the result is still reported once.
                 (job_dir / "cancel").write_text("LEASE_LOST")
             else:
                 raise
-        job["nextHeartbeat"] = time.time() + max(2, min(15, job["leaseSeconds"] // 3))
+        # A running command streams its output and takes input: once a second instead of every 2-15 s.
+        fast = job.get("kind") == "exec.run"
+        job["nextHeartbeat"] = time.time() + (1 if fast else max(2, min(15, job["leaseSeconds"] // 3)))
         write_json(job_dir / "job.json", job)
+
+    OUT_WIRE = 60_000                  # ASCII-escaped JSON bytes of output per heartbeat (relay body cap 110,000)
+    OUT_BACKLOG = 4 * 1024 * 1024      # beyond this backlog only the newest output is sent
+
+    @staticmethod
+    def _output_left(job_dir, job):
+        if job.get("outPending"):
+            return True
+        try:
+            return (job_dir / "output.jsonl").stat().st_size > job.get("outCommitted", 0)
+        except OSError:
+            return False
+
+    def _next_output(self, job_dir, job):
+        """The next output chunk. A chunk that was sent but not acknowledged is resent byte for byte."""
+        if job.get("outPending"):
+            return job["outPending"]
+        path = job_dir / "output.jsonl"
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return None
+        start, note = job.get("outCommitted", 0), None
+        try:
+            with open(path, "rb") as fh:
+                if size - start > self.OUT_BACKLOG:
+                    # Far behind (e.g. after a long disconnection): keep the newest output, say what was skipped.
+                    fh.seek(size - self.OUT_BACKLOG // 2)
+                    fh.readline()
+                    note = "[RIAN: %d bytes of earlier output not sent]\n" % (fh.tell() - start)
+                    start = fh.tell()
+                fh.seek(start)
+                data = fh.read(512 * 1024)
+        except OSError:
+            return None
+        end = data.rfind(b"\n") + 1
+        chunks, used, consumed = ([{"stream": "system", "text": note}] if note else []), 0, 0
+        for raw in data[:end].splitlines(keepends=True):
+            try:
+                rec = json.loads(raw.decode("utf-8"))
+                stream, text = ("stdout" if rec["s"] == "o" else "stderr"), str(rec["t"])
+            except (ValueError, KeyError, TypeError):
+                consumed += len(raw)
+                continue
+            cost = len(json.dumps(text))
+            if chunks and used + cost > self.OUT_WIRE:
+                break
+            if chunks and chunks[-1]["stream"] == stream:
+                chunks[-1]["text"] += text
+            else:
+                chunks.append({"stream": stream, "text": text})
+            used += cost
+            consumed += len(raw)
+        if not chunks:
+            if consumed:
+                job["outCommitted"] = start + consumed  # only unreadable lines: skip them
+            return None
+        job["outPending"] = {"seq": job.get("outSeq", 0) + 1, "end": start + consumed, "chunks": chunks}
+        write_json(job_dir / "job.json", job)  # persisted before sending, so a resend is identical
+        return job["outPending"]
+
+    def _heartbeat(self, job_dir, job, path):
+        body = {"leaseToken": job["leaseToken"], "progress": read_json(job_dir / "progress.json") or {}}
+        out = None
+        if job.get("kind") == "exec.run":
+            out = self._next_output(job_dir, job)
+            if out:
+                body["output"] = {"seq": out["seq"], "chunks": out["chunks"]}
+            body["inputAck"] = job.get("inAck", 0)
+        reply = self.client.request("POST", path + "/heartbeat", body)
+        self.online()
+        if out and isinstance(reply.get("outputSeq"), int) and reply["outputSeq"] >= out["seq"]:
+            job["outCommitted"], job["outSeq"] = out["end"], out["seq"]
+            job.pop("outPending", None)
+        items = reply.get("input") if job.get("kind") == "exec.run" else None
+        if isinstance(items, list) and items:
+            with open(job_dir / "input.jsonl", "a", encoding="utf-8") as fh:
+                for item in sorted((i for i in items if isinstance(i, dict) and isinstance(i.get("seq"), int)), key=lambda i: i["seq"]):
+                    if item["seq"] > job.get("inAck", 0):
+                        fh.write(json.dumps({"seq": item["seq"], "text": str(item.get("text") or ""), "eof": item.get("eof") is True},
+                                            ensure_ascii=False) + "\n")
+                        job["inAck"] = item["seq"]
+        if reply.get("cancel"):
+            (job_dir / "cancel").write_text(str(reply.get("reason") or "CANCEL"))
+        return reply
+
+    def _drained(self, job_dir, job, path):
+        """Send what is left of a finished command's output before its result is reported."""
+        for _ in range(8):
+            if job.get("drained") or not self._output_left(job_dir, job):
+                return True
+            try:
+                reply = self._heartbeat(job_dir, job, path)
+            except TransferError as err:
+                if str(err) not in ("BROKER_HTTP_409", "BROKER_HTTP_404", "BROKER_HTTP_400"):
+                    raise
+                reply = {"reason": "NOT_RUNNING"}
+            if reply.get("reason") == "NOT_RUNNING" or not isinstance(reply.get("outputSeq"), int):
+                # The relay takes no more output for this job (lease lost, or a relay without streaming).
+                job["drained"] = True
+            write_json(job_dir / "job.json", job)
+        return job.get("drained") or not self._output_left(job_dir, job)
 
     def active(self):
         return sorted(p for p in self.jobs.iterdir() if p.is_dir())
@@ -558,7 +699,11 @@ class Supervisor:
     @property
     def max_parallel(self):
         n = self.cfg.get("max_parallel", 1)
-        return n if isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= 16 else 1
+        n = n if isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= 16 else 1
+        if set(self.cfg["allowed_kinds"]) & EXEC_KINDS:
+            import rian_exec  # a long-running command must not hold back every other job
+            n = max(n, rian_exec.local_policy(self.cfg)["max_parallel"])
+        return n
 
     def loop(self, poll_seconds=5, max_seconds=None):
         started = time.time()
@@ -586,6 +731,11 @@ def status(cfg):
     state = Path(cfg["state_dir"]) / "jobs"
     jobs = [p.name for p in state.iterdir() if p.is_dir()] if state.exists() else []
     out = {"device": cfg["device_id"], "allowed_kinds": cfg["allowed_kinds"], "journal_jobs": jobs}
+    if set(cfg["allowed_kinds"]) & EXEC_KINDS:
+        import rian_exec
+        p = rian_exec.local_policy(cfg)  # counts and limits only: no paths
+        out["exec"] = {"roots": len(p["roots"]), "shells": p["shells"], "max_timeout_seconds": p["max_timeout_seconds"],
+                       "allow_stdin": p["allow_stdin"], "max_parallel": p["max_parallel"]}
     if (cfg.get("mail") or {}).get("data_dir"):
         try:
             out["mail_index"] = mail.doctor(cfg["mail"]["data_dir"])

@@ -48,11 +48,11 @@ BASE_PATH = "rian-commander/eemf-operator"
 # SHA-256 (LF text) of the reviewed agent files. Left out on purpose: rian_exec.py (remote execution)
 # and youngmin_qlora_measure.py (GPU probe); this installer enables neither.
 FILES = {
-    "rian-v2-agent.py": "1acd7ebc706cc210c34a375214f2e7e74458361c8c9ce8ab607755e508be5286",
+    "rian-v2-agent.py": "4a9852c7b85d819309662d3ba27cd3134bb12bf3a6567c3a552dc42a711cb3df",
     "rian_mail_index.py": "03c8607d195285ab050bca3093f522f336d5b55b26cc1f83058575d08c1f8878",
     "tenant-artifact-agent.py": "01934c2dd9d8be560aa43a16b812497d617ec666361c1c8ec37be41ec1e6eab9",
     "storage_inventory.py": "b6590d3f894523b91b1c7cb3b4019fc3880ecb395861f6adc66ca51c03ac3904",
-    "rian_maintenance.py": "81a27f4ce31fbfeeb3d66453afbf1f2a146f7e65c0eefc90d435db36368ff8ab",
+    "rian_maintenance.py": "7d9674c949481fe05901c600d919427164e804585b9b9377e8e419660d30080e",
     "rian_fleet_tasks.py": "f53ac2bf742ab7eefd73cbbf9a08d169949b77baded47b779c6b202667bac0c0",
     "rian_ai_worker.py": "a59c82835ad73a9a86dcbe1170976af60cf7415d08e7c6079392f8863dd3fc15",
 }
@@ -62,7 +62,7 @@ FLEET_INVENTORY = "fleet.inventory"
 # only (the agent refuses to start with mail kinds and research kinds together). Files: the agent, the two modules it
 # loads at start (mail index, artifact agent), the fleet helpers (GPU readings) and the research module. SHA-256 of the LF text, this commit.
 RESEARCH_FILES = {
-    "rian-v2-agent.py": "1acd7ebc706cc210c34a375214f2e7e74458361c8c9ce8ab607755e508be5286",
+    "rian-v2-agent.py": "4a9852c7b85d819309662d3ba27cd3134bb12bf3a6567c3a552dc42a711cb3df",
     "rian_mail_index.py": "03c8607d195285ab050bca3093f522f336d5b55b26cc1f83058575d08c1f8878",
     "tenant-artifact-agent.py": "01934c2dd9d8be560aa43a16b812497d617ec666361c1c8ec37be41ec1e6eab9",
     "rian_fleet_tasks.py": "f53ac2bf742ab7eefd73cbbf9a08d169949b77baded47b779c6b202667bac0c0",

@@ -20,7 +20,9 @@
 export const STORAGE_METADATA = 'storage_metadata';
 // Self-maintenance of the RIAN agent itself (agent.* kinds): never pooled with workload data.
 export const AGENT_MAINTENANCE = 'agent_maintenance';
-export const DATA_CLASSES = Object.freeze(['public', 'synthetic', 'private', STORAGE_METADATA, AGENT_MAINTENANCE]);
+// Owner-approved commands and file operations (exec.*, file.*): only on a device whose policy lists this class.
+export const REMOTE_EXEC = 'remote_exec';
+export const DATA_CLASSES = Object.freeze(['public', 'synthetic', 'private', STORAGE_METADATA, AGENT_MAINTENANCE, REMOTE_EXEC]);
 export const DEFAULT_RAM_RESERVE_MIB = 2048;
 const STATUS = new Set(['ACTIVE', 'QUARANTINED']);
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
@@ -103,6 +105,7 @@ export class FleetPolicy {
     if (!d.allowedKinds.includes(kind)) throw Error('KIND_NOT_ALLOWED_FOR_DEVICE');
     if ((kind === 'storage.inventory') !== (dataClass === STORAGE_METADATA)) throw Error('DATA_CLASS_NOT_ALLOWED');
     if (kind.startsWith('agent.') !== (dataClass === AGENT_MAINTENANCE)) throw Error('DATA_CLASS_NOT_ALLOWED');
+    if ((kind.startsWith('exec.') || kind.startsWith('file.')) !== (dataClass === REMOTE_EXEC)) throw Error('DATA_CLASS_NOT_ALLOWED');
     if (!d.dataClasses.includes(dataClass) || (dataClass === 'private' && !d.privateDataApproved)) throw Error('DATA_CLASS_NOT_ALLOWED');
     if (needsGpu && d.gpuSlots < 1) throw Error('NO_GPU_SLOT');
     return d;

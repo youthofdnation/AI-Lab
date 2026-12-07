@@ -53,7 +53,13 @@ export class StagingSqlite {
         // Unified approval (additive): the owner's approval mode per device (no row: grants apply as before)
         // and the single-use ids of owner sign-in assertions from another RIAN service.
         'CREATE TABLE IF NOT EXISTS owner_approval_modes (tenant TEXT NOT NULL, device TEXT NOT NULL, mode TEXT NOT NULL, owner TEXT NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(tenant,device))',
-        'CREATE TABLE IF NOT EXISTS owner_sso_used (jti TEXT PRIMARY KEY, expires INTEGER NOT NULL)'
+        'CREATE TABLE IF NOT EXISTS owner_sso_used (jti TEXT PRIMARY KEY, expires INTEGER NOT NULL)',
+        // Additive remote execution tables: owner-approved session scopes (encrypted), streamed command
+        // output and queued input per job (encrypted; purged after the job ends, see durable-long-jobs).
+        'CREATE TABLE IF NOT EXISTS exec_grants (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, owner TEXT NOT NULL, device TEXT NOT NULL, scope_cipher BLOB NOT NULL, scope_iv BLOB NOT NULL, scope_tag BLOB NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL, runs_left INTEGER NOT NULL, max_runs INTEGER NOT NULL, state TEXT NOT NULL, source_job TEXT NOT NULL)',
+        'CREATE INDEX IF NOT EXISTS idx_exec_grants ON exec_grants(tenant,owner,device,state,expires)',
+        'CREATE TABLE IF NOT EXISTS long_job_output (job_id TEXT NOT NULL REFERENCES long_jobs(id) ON DELETE CASCADE, seq INTEGER NOT NULL, at INTEGER NOT NULL, bytes INTEGER NOT NULL, cipher BLOB NOT NULL, iv BLOB NOT NULL, tag BLOB NOT NULL, PRIMARY KEY(job_id,seq))',
+        'CREATE TABLE IF NOT EXISTS long_job_input (job_id TEXT NOT NULL REFERENCES long_jobs(id) ON DELETE CASCADE, seq INTEGER NOT NULL, at INTEGER NOT NULL, eof INTEGER NOT NULL, cipher BLOB NOT NULL, iv BLOB NOT NULL, tag BLOB NOT NULL, PRIMARY KEY(job_id,seq))'
       ];
       this.#db.exec(ddl.join(';')+';');
       // fleet_jobs gained work_units after its first version: add it to an older table in place.

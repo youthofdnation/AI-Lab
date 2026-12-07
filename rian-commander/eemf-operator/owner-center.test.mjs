@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os';
 import {TenantDirectory} from './tenant-artifact-core.mjs';
 import {StagingSqlite} from './staging-sqlite.mjs';
 import {LongJobQueue} from './durable-long-jobs.mjs';
-import {LongJobKinds,AGENT_KIND_NAMES} from './long-job-kinds.mjs';
+import {LongJobKinds,AGENT_KIND_NAMES,EXEC_KIND_NAMES} from './long-job-kinds.mjs';
 import {hashApprovalPassword} from './long-job-http.mjs';
 import {createOwnerCenter} from './owner-center.mjs';
 import {OwnerCenterStore} from './owner-center-store.mjs';
@@ -42,7 +42,7 @@ function syntheticPasskey(){
     }
   };
 }
-function fixture(t,clock=()=>Date.now(),{agentReleases=null}={}){
+function fixture(t,clock=()=>Date.now(),{agentReleases=null,remoteExec=false}={}){
   const dir=mkdtempSync(join(tmpdir(),'rian-owner-center-'));
   const filename=join(dir,'stage.db'),storageKey=randomBytes(32).toString('hex');
   const tokens=['oa','ob','aa','ab'].map(()=>randomBytes(40).toString('base64url'));
@@ -51,8 +51,8 @@ function fixture(t,clock=()=>Date.now(),{agentReleases=null}={}){
   const devices=[{id:'pcA',tenantId:'A'},{id:'pcB',tenantId:'B'}];
   const directory=new TenantDirectory({principals,devices});
   const store=new StagingSqlite({filename,encryptionKeyHex:storageKey});
-  const queue=new LongJobQueue({directory,store,clock,kinds:new LongJobKinds({allowStorageInventory:true,allowDiagnostics:true,agentReleases}),
-    deviceKinds:{pcA:['storage.inventory','diag.wait',...(agentReleases?AGENT_KIND_NAMES:[])],pcB:['storage.inventory']}});
+  const queue=new LongJobQueue({directory,store,clock,kinds:new LongJobKinds({allowStorageInventory:true,allowDiagnostics:true,agentReleases,allowRemoteExec:remoteExec}),
+    deviceKinds:{pcA:['storage.inventory','diag.wait',...(agentReleases?AGENT_KIND_NAMES:[]),...(remoteExec?EXEC_KIND_NAMES:[])],pcB:['storage.inventory']}});
   const pw='synthetic-center-owner-password-'+randomBytes(6).toString('hex');
   const approvers=[{tenantId:'A',ownerId:'oa',...hashApprovalPassword(pw)},
     {tenantId:'B',ownerId:'ob',...hashApprovalPassword('different-synthetic-owner-password')}];
@@ -380,4 +380,34 @@ test('browser diagnostics are strict enumerations, owner-bound, readable by the 
   let limited=0;
   for(let i=0;i<25;i++)if((await diag(good)).status===429)limited++;
   assert.equal(limited,6,'20 reports per session in 10 minutes');
+});
+
+test('remote execution: one passkey approval on the center opens a session, which the center can end at once',async t=>{
+  const f=fixture(t,()=>Date.now(),{remoteExec:true}),passkey=syntheticPasskey();
+  const cookie=await passkeySession(f,passkey);
+  const work='/Users/o/work';
+  const danger=f.queue.request({actor:f.oa,deviceId:'pcA',kind:'exec.run',params:{shell:'zsh',command:'rm -rf build',cwd:work}});
+  const req=f.queue.request({actor:f.oa,deviceId:'pcA',kind:'exec.session',
+    params:{minutes:15,max_runs:2,roots:[work],capabilities:['run'],command_policy:{mode:'any_normal'}}});
+  const state=await (await f.get('/v2/permissions/api/state',cookie)).json();
+  const pd=state.pending_jobs.find(j=>j.job_id===danger.job_id),ps=state.pending_jobs.find(j=>j.job_id===req.job_id);
+  assert.ok(pd.lines.some(l=>l.startsWith('⚠ 위험 명령')),'the danger is shown on the approval screen');
+  assert.ok(ps.lines.some(l=>l.startsWith('기간: 15분'))&&ps.grantable===false);
+  assert.equal((await f.post('/v2/permissions/api/approve/options',{job_id:req.job_id,scope:{repeat_inventory:true}},cookie)).status,400);
+  const o=await (await f.post('/v2/permissions/api/approve/options',{job_id:req.job_id},cookie)).json();
+  const v=await f.post('/v2/permissions/api/approve/verify',{challenge_id:o.challenge_id,kind:'approve_job',
+    response:passkey.assertion(o.optionsJSON.challenge,2)},cookie);
+  assert.equal(v.status,200,await v.clone().text());
+  const body=await v.json();
+  assert.equal(body.state,'SUCCEEDED');assert.match(body.sessionId,/^[0-9a-f-]{36}$/);
+  const after=await (await f.get('/v2/permissions/api/state',cookie)).json();
+  assert.deepEqual(after.exec_sessions.map(x=>[x.session_id,x.runs_left,x.roots]),[[body.sessionId,2,[work]]]);
+  assert.equal(f.queue.request({actor:f.oa,deviceId:'pcA',kind:'exec.run',params:{shell:'zsh',command:'npm test',cwd:work}}).state,'QUEUED');
+  assert.equal(f.queue.get({actor:f.oa,jobId:danger.job_id}).state,'AWAITING_APPROVAL','a dangerous command still needs its own approval');
+  assert.equal((await f.post('/v2/permissions/api/exec/revoke',{session_id:'00000000-0000-4000-8000-000000000000'},cookie)).status,400);
+  const revoked=await (await f.post('/v2/permissions/api/exec/revoke',{session_id:body.sessionId},cookie)).json();
+  assert.deepEqual([revoked.state,revoked.cancelled],['REVOKED',1]);
+  assert.equal((await (await f.get('/v2/permissions/api/state',cookie)).json()).exec_sessions.length,0);
+  const status=await (await f.post('/v2/permissions/api/approve/status',{job_id:req.job_id},cookie)).json();
+  assert.deepEqual([status.state,status.approved_with_passkey],['SUCCEEDED',true]);
 });

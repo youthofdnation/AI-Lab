@@ -27,6 +27,7 @@ import {TenantDirectory} from './tenant-artifact-core.mjs';
 import {StagingSqlite} from './staging-sqlite.mjs';
 import {LongJobKinds} from './long-job-kinds.mjs';
 import {FleetPolicy,verifyGpuRelease} from './fleet-policy.mjs';
+import {classify,scopeCovers} from './exec-policy.mjs';
 
 const KEY=/^[A-Za-z0-9_-]{16,80}$/;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -40,6 +41,9 @@ const TERMINAL=new Set(['SUCCEEDED','FAILED','CANCELLED','TIMED_OUT','INTERRUPTE
 export const APPROVAL_MODES=Object.freeze(['ASK','AUTO','DENY']);
 export const LONG_JOB_LIMITS=Object.freeze({approvalTtlSeconds:900,queueTtlSeconds:21600,bootGraceSeconds:180,maxOpenPerDevice:5,maxResultBytes:100000,onlineSeconds:60,lateResultSeconds:86400,grantMaxMinutes:1440,grantMaxRuns:50,mailBodyRetentionSeconds:3600});
 const placeholder=(n)=>Array(n).fill('?').join(',');
+// Remote execution: newest output kept per job, how long output outlives the job, input limits.
+const EXEC_OUTPUT_KEEP=2*1024*1024,EXEC_OUTPUT_RETENTION=86400,EXEC_INPUT_MAX=16384,EXEC_INPUT_ITEMS=1024;
+const STREAMS=['stdout','stderr','system'];
 
 /** Korean guidance shown to ChatGPT so it never asks the user to rerun PowerShell or to retry blindly. */
 export function longJobGuidance(state){
@@ -109,12 +113,24 @@ export class LongJobQueue {
     const g=typeof kind.grantableFor==='function'?kind.grantableFor(params===undefined?this.#params(j):params)===true:!!kind.grantable;
     return g&&!(j.kind==='storage.inventory'&&!j.client_ref);
   }
-  // A kind may decide these from its params (dev.test_shard: SALPION's repo form needs a passkey every time).
+  // A kind may decide these from its params (dev.test_shard: SALPION's repo form needs a passkey every time;
+  // exec.run: only a dangerous command needs one, an ordinary one is approved with a click).
   #passkeyOnly(kind,params){return typeof kind.passkeyOnlyFor==='function'?kind.passkeyOnlyFor(params)===true:kind.passkeyOnly===true;}
   #runtime(kind,params){return typeof kind.runtimeFor==='function'?Math.min(kind.maxRuntimeSeconds,kind.runtimeFor(params)):kind.maxRuntimeSeconds;}
   #label(kind,params){return typeof kind.labelFor==='function'&&params?kind.labelFor(params):kind.label;}
   #lockGroup(kind,params){return typeof kind.lockGroupFor==='function'?kind.lockGroupFor(params):kind.lockGroup;}
   #expired(kind,params){return typeof kind.expiredFor==='function'&&kind.expiredFor(params)===true;}
+  #execGrant(id){return typeof id==='string'?this.#db().prepare('SELECT * FROM exec_grants WHERE id=?').get(id):undefined;}
+  #execScope(g){return JSON.parse(this.#store.decrypt({cipher:g.scope_cipher,iv:g.scope_iv,tag:g.scope_tag},'exec-grant|'+g.tenant+'|'+g.id).toString('utf8'));}
+  /**
+   * The first active session of this owner and device whose scope covers the request, or null. A session is bound
+   * to the OAuth client whose request created it (the source job's client reference), like a center grant.
+   */
+  #matchExecGrant(actor,deviceId,kind,params,now,clientRef){
+    const rows=this.#db().prepare("SELECT g.*,lj.client_ref AS source_client FROM exec_grants g LEFT JOIN long_jobs lj ON lj.id=g.source_job WHERE g.tenant=? AND g.owner=? AND g.device=? AND g.state='ACTIVE' AND g.expires>? AND g.runs_left>0 ORDER BY g.expires")
+      .all(actor.tenantId,actor.id,deviceId,now);
+    return rows.find(g=>(!g.source_client||g.source_client===clientRef)&&scopeCovers(this.#execScope(g),kind,params).covered)||null;
+  }
   #ownedRow(actor,jobId){
     this.#directory.assertOwner(actor);
     if(typeof jobId!=='string'||!UUID.test(jobId))throw Error('JOB_NOT_FOUND');
@@ -157,7 +173,7 @@ export class LongJobQueue {
     // A kind's own data class is the floor: a caller cannot relabel private work as synthetic.
     const declaredClass=spec.dataClass??'private';
     const dataClass=r.dataClass===undefined?declaredClass:r.dataClass;
-    if((kind==='storage.inventory'||kind.startsWith('agent.')||spec.dataClass==='private') && dataClass!==declaredClass)throw Error('INVALID_FLEET_REQUEST');
+    if((kind==='storage.inventory'||kind.startsWith('agent.')||kind.startsWith('exec.')||kind.startsWith('file.')||spec.dataClass==='private') && dataClass!==declaredClass)throw Error('INVALID_FLEET_REQUEST');
     this.#fleet.assertDispatchable(deviceId,kind,{needsGpu,dataClass});
     // Work units: the kind knows its size (e.g. hash units); the caller may only state it for kinds that do not.
     const units=typeof spec.workUnits==='function'?spec.workUnits(params):n(r.workUnits,1,1,1_000_000);
@@ -205,6 +221,10 @@ export class LongJobQueue {
       if(done.changes===1){this.#store.audit(r.tenant,'system',r.id,'LONG_JOB_'+next,now);changed.push(r.id);}
     }
     db.prepare("UPDATE long_job_grants SET state='EXPIRED' WHERE state='ACTIVE' AND expires<=?").run(now);
+    db.prepare("UPDATE exec_grants SET state='EXPIRED' WHERE state='ACTIVE' AND expires<=?").run(now);
+    // Command output is kept for a day after the job ends; queued input only while the job can still read it.
+    db.prepare("DELETE FROM long_job_output WHERE job_id IN (SELECT id FROM long_jobs WHERE kind='exec.run' AND finished IS NOT NULL AND finished<=? AND state NOT IN ('RUNNING','CANCEL_REQUESTED'))").run(now-EXEC_OUTPUT_RETENTION);
+    db.prepare("DELETE FROM long_job_input WHERE job_id IN (SELECT id FROM long_jobs WHERE kind='exec.run' AND state NOT IN ('QUEUED','RUNNING','CANCEL_REQUESTED'))").run();
     // A selected mail body is kept (encrypted) only long enough for the owner to read it.
     db.prepare("UPDATE long_jobs SET result_cipher=NULL,result_iv=NULL,result_tag=NULL WHERE kind='mail.read' AND result_cipher IS NOT NULL AND finished<=?").run(now-this.#limits.mailBodyRetentionSeconds);
     return changed.length;
@@ -263,18 +283,22 @@ export class LongJobQueue {
       const open=db.prepare(`SELECT COUNT(*) AS n FROM long_jobs WHERE tenant=? AND device=? AND state IN (${placeholder(ACTIVE.length)})`).get(actor.tenantId,deviceId,...ACTIVE).n;
       if(open>=this.#limits.maxOpenPerDevice)throw Error('QUEUE_FULL');
       const id=randomUUID();
-      // Always Ask pauses standing grants (they stay, and apply again in Auto). A grant made in the permission
-      // center is bound to the OAuth client whose request it approved.
+      // Always Ask pauses standing grants and remote execution sessions (they stay, and apply again in Auto). A
+      // grant made in the permission center is bound to the OAuth client whose request it approved.
       const grant=mode!=='ASK'&&(typeof spec.grantableFor==='function'?spec.grantableFor(safe)===true:spec.grantable)?db.prepare("SELECT * FROM long_job_grants WHERE tenant=? AND owner=? AND device=? AND kind=? AND spec_sha=? AND state='ACTIVE' AND expires>? AND runs_left>0 AND (client_ref IS NULL OR client_ref=?) ORDER BY expires LIMIT 1")
         .get(actor.tenantId,actor.id,deviceId,kind,specSha,now,clientRef):null;
+      // Remote execution runs without another approval only inside an approved, unexpired session scope.
+      const session=!grant&&mode!=='ASK'&&spec.execCapability?this.#matchExecGrant(actor,deviceId,kind,safe,now,clientRef):null;
+      const via=grant||session;
       const row={id,tenant:actor.tenantId};
       const enc=this.#store.encrypt(Buffer.from(JSON.stringify(safe),'utf8'),this.#aad('params',row));
-      const state=grant?'QUEUED':'AWAITING_APPROVAL';
-      let queueDeadline=grant?now+this.#limits.queueTtlSeconds:null;
+      const state=via?'QUEUED':'AWAITING_APPROVAL';
+      let queueDeadline=via?now+(spec.queueTtlSeconds??this.#limits.queueTtlSeconds):null;
       if(grant && kind==='storage.inventory')queueDeadline=Math.min(queueDeadline,grant.expires);
+      if(session)queueDeadline=Math.min(queueDeadline,session.expires);
       db.prepare('INSERT INTO long_jobs(id,tenant,owner,client_ref,request_key,spec_sha,device,kind,lock_group,params_cipher,params_iv,params_tag,state,grant_id,created,approval_expires,queue_deadline,approved_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
-        .run(id,actor.tenantId,actor.id,clientRef,requestKey||null,specSha,deviceId,kind,lockGroup,enc.cipher,enc.iv,enc.tag,state,grant?grant.id:null,now,
-          grant?null:now+this.#limits.approvalTtlSeconds,queueDeadline,grant?now:null);
+        .run(id,actor.tenantId,actor.id,clientRef,requestKey||null,specSha,deviceId,kind,lockGroup,enc.cipher,enc.iv,enc.tag,state,via?via.id:null,now,
+          via?null:now+this.#limits.approvalTtlSeconds,queueDeadline,via?now:null);
       if(fl)db.prepare('INSERT INTO fleet_jobs(job_id,priority,needs_gpu,cpu,ram_mib,vram_mib,data_class,work_units) VALUES(?,?,?,?,?,?,?,?)')
         .run(id,fl.priority,fl.needsGpu?1:0,fl.cpu,fl.ramMiB,fl.vramMiB,fl.dataClass,fl.workUnits);
       if(grant){
@@ -282,8 +306,13 @@ export class LongJobQueue {
         db.prepare("UPDATE long_job_grants SET runs_left=?,state=? WHERE id=?").run(left,left>0?'ACTIVE':'EXHAUSTED',grant.id);
         this.#store.audit(actor.tenantId,actor.id,grant.id,'LONG_JOB_GRANT_USED',now);
       }
-      this.#store.audit(actor.tenantId,actor.id,id,grant?'LONG_JOB_QUEUED_BY_GRANT':'LONG_JOB_AWAITING_APPROVAL',now);
-      return {...this.#summary(this.#row(id),{withResult:false}),deduplicated:false,approval_required:!grant};
+      if(session){
+        const left=session.runs_left-1;
+        db.prepare("UPDATE exec_grants SET runs_left=?,state=? WHERE id=?").run(left,left>0?'ACTIVE':'EXHAUSTED',session.id);
+        this.#store.audit(actor.tenantId,actor.id,session.id,'EXEC_SESSION_USED',now);
+      }
+      this.#store.audit(actor.tenantId,actor.id,id,grant?'LONG_JOB_QUEUED_BY_GRANT':session?'LONG_JOB_QUEUED_BY_EXEC_SESSION':'LONG_JOB_AWAITING_APPROVAL',now);
+      return {...this.#summary(this.#row(id),{withResult:false}),deduplicated:false,approval_required:!via,...(spec.execCapability?{via_exec_session:!!session}:{})};
     });
   }
   /** Unauthenticated approval page preview: the job id is an unguessable UUID shown only to its owner. */
@@ -296,7 +325,7 @@ export class LongJobQueue {
     const kind=this.#kinds.get(j.kind),params=this.#params(j);
     return {jobId:j.id,tenantId:j.tenant,ownerId:j.owner,device:j.device,kind:j.kind,label:this.#label(kind,params),lines:kind.describe(params),params,
       state:j.state,approvalExpiresAt:j.approval_expires,maxRuntimeSeconds:this.#runtime(kind,params),grantable:this.#grantAllowed(j,kind,params),
-      passkeyOnly:this.#passkeyOnly(kind,params),lockGroup:this.#lockGroup(kind,params),mode:this.approvalMode(j.tenant,j.device),clientRef:j.client_ref};
+      passkeyOnly:this.#passkeyOnly(kind,params),centerOnly:kind.centerOnly===true,lockGroup:this.#lockGroup(kind,params),mode:this.approvalMode(j.tenant,j.device),clientRef:j.client_ref};
   }
   /**
    * The approval HTTP handler calls this only after verifying the tenant owner's
@@ -319,7 +348,28 @@ export class LongJobQueue {
       const mode=this.approvalMode(j.tenant,j.device);
       if(mode==='DENY')throw Error('OWNER_POLICY_DENY');
       if(this.#passkeyOnly(kind,this.#params(j))&&method!=='passkey')throw Error('PASSKEY_APPROVAL_REQUIRED');
+      // Remote execution is never approved on the password page: a button in the center, or a passkey there.
+      if(kind.centerOnly===true&&method!=='passkey'&&method!=='owner_click')throw Error('CENTER_APPROVAL_REQUIRED');
       if(this.#expired(kind,this.#params(j)))throw Error('DEV_TEST_PERMISSION_EXPIRED');
+      if(kind.noDispatch){
+        // An approved session request becomes a time-limited scope. Nothing is sent to the PC. Like any standing
+        // grant it is not created while the device is in Always Ask.
+        if(grant!==null)throw Error('GRANT_NOT_ALLOWED_FOR_KIND');
+        if(mode==='ASK')throw Error('GRANT_NEEDS_AUTO_MODE');
+        const p=this.#params(j),gid=randomUUID(),expires=now+p.minutes*60;
+        const scope={roots:p.roots,capabilities:p.capabilities,command_policy:p.command_policy};
+        const enc=this.#store.encrypt(Buffer.from(JSON.stringify(scope),'utf8'),'exec-grant|'+j.tenant+'|'+gid);
+        db.prepare("INSERT INTO exec_grants(id,tenant,owner,device,scope_cipher,scope_iv,scope_tag,created,expires,runs_left,max_runs,state,source_job) VALUES(?,?,?,?,?,?,?,?,?,?,?,'ACTIVE',?)")
+          .run(gid,j.tenant,j.owner,j.device,enc.cipher,enc.iv,enc.tag,now,expires,p.max_runs,p.max_runs,j.id);
+        const result={ok:true,session_id:gid,device:j.device,expires_at:expires,max_runs:p.max_runs,...scope};
+        const r=this.#store.encrypt(Buffer.from(JSON.stringify(result),'utf8'),this.#aad('result',j));
+        const changed=db.prepare("UPDATE long_jobs SET state='SUCCEEDED',outcome='SUCCEEDED',exit_code=0,approved_at=?,finished=?,approval_expires=NULL,result_sha=?,result_cipher=?,result_iv=?,result_tag=?,progress_pct=100 WHERE id=? AND state='AWAITING_APPROVAL'")
+          .run(now,now,sha(JSON.stringify(result)),r.cipher,r.iv,r.tag,j.id);
+        if(changed.changes!==1)throw Error('APPROVAL_NOT_PENDING');
+        this.#audit(j,approver.ownerId,'LONG_JOB_APPROVED');
+        this.#store.audit(j.tenant,approver.ownerId,gid,'EXEC_SESSION_CREATED',now);
+        return {jobId:j.id,state:'SUCCEEDED',grantId:null,sessionId:gid};
+      }
       let grantId=null;
       if(grant!==null){
         if(!this.#grantAllowed(j,kind))throw Error('GRANT_NOT_ALLOWED_FOR_KIND');
@@ -336,7 +386,7 @@ export class LongJobQueue {
           .run(grantId,j.tenant,j.owner,j.device,j.kind,j.spec_sha,now,now+minutes*60,maxRuns,clientBound?j.client_ref:null);
         this.#store.audit(j.tenant,approver.ownerId,grantId,'LONG_JOB_GRANT_CREATED',now);
       }
-      const changed=db.prepare("UPDATE long_jobs SET state='QUEUED',approved_at=?,queue_deadline=?,approval_expires=NULL WHERE id=? AND state='AWAITING_APPROVAL'").run(now,now+this.#limits.queueTtlSeconds,j.id);
+      const changed=db.prepare("UPDATE long_jobs SET state='QUEUED',approved_at=?,queue_deadline=?,approval_expires=NULL WHERE id=? AND state='AWAITING_APPROVAL'").run(now,now+(kind.queueTtlSeconds??this.#limits.queueTtlSeconds),j.id);
       if(changed.changes!==1)throw Error('APPROVAL_NOT_PENDING');
       this.#audit(j,approver.ownerId,'LONG_JOB_APPROVED');
       return {jobId:j.id,state:'QUEUED',grantId};
@@ -368,7 +418,12 @@ export class LongJobQueue {
     this.#store.audit(actor.tenantId,actor.id,deviceId,'APPROVAL_MODE_'+mode,now);
     return {device:deviceId,mode};
   }
-  revokeAllGrants({actor}){return this.listGrants(actor).map(g=>this.revokeGrant({actor,grantId:g.grant_id}));}
+  /** Revoke everything that lets work run without a click: standing grants and remote execution sessions. */
+  revokeAllGrants({actor}){
+    const grants=this.listGrants(actor).map(g=>this.revokeGrant({actor,grantId:g.grant_id}));
+    const sessions=this.#kinds.names().includes('exec.session')?this.listExecSessions(actor).map(x=>this.revokeExecSession({actor,sessionId:x.session_id})):[];
+    return [...grants,...sessions];
+  }
   cancel({actor,jobId}){
     const j=this.#ownedRow(actor,jobId),now=this.#now();
     if(TERMINAL.has(j.state))return this.#summary(j,{withResult:false});
@@ -458,6 +513,18 @@ export class LongJobQueue {
           return {job:null};
         }
       }
+      let exec=null;
+      if(kind.execCapability){
+        // The PC learns how this job was approved: 'owner' (one owner approval) or 'grant' (session scope,
+        // which it checks again with real paths). A revoked session never dispatches.
+        const g=this.#execGrant(j.grant_id);
+        if(g&&g.state==='REVOKED'){
+          db.prepare("UPDATE long_jobs SET state='CANCELLED',finished=? WHERE id=? AND state='QUEUED'").run(now,j.id);
+          this.#audit(j,'system','LONG_JOB_CANCELLED_BY_SESSION_REVOCATION');
+          return {job:null};
+        }
+        exec=g?{approval:'grant',scope:this.#execScope(g)}:{approval:'owner',scope:null};
+      }
       const params=this.#params(j);
       if(this.#expired(kind,params)){
         // Approved inside the permission window but not started before its end: closed, never dispatched.
@@ -471,11 +538,15 @@ export class LongJobQueue {
         .run(now,now+runtime,sha(token),now+kind.leaseSeconds,now,j.id);
       if(changed.changes!==1)throw Error('JOB_CLAIM_CONFLICT');
       this.#audit(j,actor.id,'LONG_JOB_DISPATCHED');
-      return {job:{jobId:j.id,kind:j.kind,params,leaseToken:token,leaseSeconds:kind.leaseSeconds,maxRuntimeSeconds:runtime,runDeadline:now+runtime}};
+      return {job:{jobId:j.id,kind:j.kind,params,leaseToken:token,leaseSeconds:kind.leaseSeconds,maxRuntimeSeconds:runtime,runDeadline:now+runtime,...(exec||{})}};
     });
   }
-  heartbeat({actor,jobId,leaseToken,progress={}}){
+  heartbeat({actor,jobId,leaseToken,progress={},output=null,inputAck=null}){
     const now=this.#now();
+    if(output!==null&&(!output||typeof output!=='object'||Array.isArray(output)||Object.keys(output).some(k=>!['seq','chunks'].includes(k))||
+      !Number.isInteger(output.seq)||output.seq<1||output.seq>1e9||!Array.isArray(output.chunks)||!output.chunks.length||output.chunks.length>64||
+      !output.chunks.every(c=>c&&typeof c==='object'&&!Array.isArray(c)&&Object.keys(c).length===2&&STREAMS.includes(c.stream)&&typeof c.text==='string')))throw Error('INVALID_OUTPUT');
+    if(inputAck!==null&&(!Number.isInteger(inputAck)||inputAck<0))throw Error('INVALID_INPUT_ACK');
     if(!progress||typeof progress!=='object'||Array.isArray(progress)||Object.keys(progress).some(k=>!['percent','stage','done','total'].includes(k)))throw Error('INVALID_PROGRESS');
     const {percent=null,stage=null,done=null,total=null}=progress;
     if(percent!==null&&(!Number.isInteger(percent)||percent<0||percent>100))throw Error('INVALID_PROGRESS');
@@ -492,7 +563,96 @@ export class LongJobQueue {
         .run(now,Math.min(now+kind.leaseSeconds,j.run_deadline+kind.leaseSeconds),percent,stage,done,total,j.id);
       this.#db().prepare('INSERT INTO agent_seen(tenant,device,seen) VALUES(?,?,?) ON CONFLICT(tenant,device) DO UPDATE SET seen=excluded.seen').run(j.tenant,j.device,now);
       const cancel=j.state==='CANCEL_REQUESTED'||overtime;
-      return {state:j.state,cancel,reason:j.state==='CANCEL_REQUESTED'?'OWNER_CANCELLED':overtime?'MAX_RUNTIME':null};
+      return {state:j.state,cancel,reason:j.state==='CANCEL_REQUESTED'?'OWNER_CANCELLED':overtime?'MAX_RUNTIME':null,
+        ...(kind.streams?this.#exchangeStreams(j,output,inputAck,now):{})};
+    });
+  }
+  /** Stores a command's output (a resent seq is ignored) and hands out queued input after inputAck. */
+  #exchangeStreams(j,output,inputAck,now){
+    const db=this.#db();
+    let last=db.prepare('SELECT MAX(seq) AS s FROM long_job_output WHERE job_id=?').get(j.id).s||0;
+    if(output&&output.seq>last){
+      const data=JSON.stringify(output.chunks),bytes=Buffer.byteLength(data,'utf8');
+      const enc=this.#store.encrypt(Buffer.from(data,'utf8'),'long-job-output|'+j.tenant+'|'+j.id+'|'+output.seq);
+      db.prepare('INSERT INTO long_job_output(job_id,seq,at,bytes,cipher,iv,tag) VALUES(?,?,?,?,?,?,?)').run(j.id,output.seq,now,bytes,enc.cipher,enc.iv,enc.tag);
+      last=output.seq;
+      let total=db.prepare('SELECT COALESCE(SUM(bytes),0) AS n FROM long_job_output WHERE job_id=?').get(j.id).n;
+      while(total>EXEC_OUTPUT_KEEP){
+        const old=db.prepare('SELECT seq,bytes FROM long_job_output WHERE job_id=? ORDER BY seq LIMIT 1').get(j.id);
+        if(!old||old.seq===last)break;
+        db.prepare('DELETE FROM long_job_output WHERE job_id=? AND seq=?').run(j.id,old.seq);
+        total-=old.bytes;
+      }
+    }
+    const input=inputAck===null?[]:db.prepare('SELECT seq,eof,cipher,iv,tag FROM long_job_input WHERE job_id=? AND seq>? ORDER BY seq LIMIT 32').all(j.id,inputAck)
+      .map(r=>({seq:r.seq,eof:!!r.eof,text:this.#store.decrypt({cipher:r.cipher,iv:r.iv,tag:r.tag},'long-job-input|'+j.tenant+'|'+j.id+'|'+r.seq).toString('utf8')}));
+    return {outputSeq:last,input};
+  }
+  /** Owner view of a command's output after `afterSeq` (oldest first), with the final result once it ended. */
+  execOutput({actor,jobId,afterSeq=0,maxBytes=60000}){
+    if(!Number.isInteger(afterSeq)||afterSeq<0||!Number.isInteger(maxBytes)||maxBytes<1000||maxBytes>200000)throw Error('INVALID_ARGUMENTS');
+    this.reap();
+    const j=this.#ownedRow(actor,jobId);
+    if(j.kind!=='exec.run')throw Error('NOT_A_COMMAND_JOB');
+    const db=this.#db();
+    const first=db.prepare('SELECT MIN(seq) AS s FROM long_job_output WHERE job_id=?').get(j.id).s;
+    const rows=db.prepare('SELECT seq,cipher,iv,tag FROM long_job_output WHERE job_id=? AND seq>? ORDER BY seq LIMIT 200').all(j.id,afterSeq);
+    const output=[];let used=0,next=afterSeq;
+    for(const r of rows){
+      const chunks=JSON.parse(this.#store.decrypt({cipher:r.cipher,iv:r.iv,tag:r.tag},'long-job-output|'+j.tenant+'|'+j.id+'|'+r.seq).toString('utf8'));
+      const size=chunks.reduce((n,c)=>n+c.text.length,0);
+      if(output.length&&used+size>maxBytes)break;
+      for(const c of chunks){const prev=output[output.length-1];if(prev&&prev.stream===c.stream)prev.text+=c.text;else output.push({stream:c.stream,text:c.text});}
+      used+=size;next=r.seq;
+    }
+    const s=this.#summary(j);
+    return {job_id:j.id,device:j.device,state:j.state,terminal:s.terminal,output,next_seq:next,
+      more:rows.length>0&&next<rows[rows.length-1].seq||rows.length===200,
+      // Older output was dropped (2 MB per job is kept) or already purged.
+      gap:first!==null&&first!==undefined&&afterSeq<first-1,
+      outcome:j.outcome,exit_code:j.exit_code,result:s.terminal?s.result:null,guidance:s.guidance};
+  }
+  /** Queue input for a running command that was approved with stdin. Same risk rules as a command. */
+  execInput({actor,jobId,text,eof=false}){
+    if(typeof text!=='string'||text.length>EXEC_INPUT_MAX||typeof eof!=='boolean'||(!text.length&&!eof))throw Error('INVALID_ARGUMENTS');
+    const risk=classify(text);
+    if(risk.level==='blocked')throw Error('INPUT_BLOCKED');
+    if(risk.level==='dangerous')throw Error('INPUT_NEEDS_SEPARATE_APPROVAL');
+    const now=this.#now();
+    return this.#store.transaction(()=>{
+      const j=this.#ownedRow(actor,jobId);
+      if(j.kind!=='exec.run'||this.#params(j).stdin!==true)throw Error('INPUT_NOT_ENABLED_FOR_JOB');
+      if(!['QUEUED','RUNNING'].includes(j.state))throw Error('JOB_NOT_RUNNING');
+      const db=this.#db(),n=db.prepare('SELECT COUNT(*) AS n,MAX(seq) AS s,MAX(eof) AS e FROM long_job_input WHERE job_id=?').get(j.id);
+      if(n.e)throw Error('INPUT_ALREADY_CLOSED');
+      if(n.n>=EXEC_INPUT_ITEMS)throw Error('INPUT_QUEUE_FULL');
+      const seq=(n.s||0)+1,enc=this.#store.encrypt(Buffer.from(text,'utf8'),'long-job-input|'+j.tenant+'|'+j.id+'|'+seq);
+      db.prepare('INSERT INTO long_job_input(job_id,seq,at,eof,cipher,iv,tag) VALUES(?,?,?,?,?,?,?)').run(j.id,seq,now,eof?1:0,enc.cipher,enc.iv,enc.tag);
+      this.#audit(j,actor.id,'EXEC_INPUT_QUEUED');
+      return {job_id:j.id,seq,eof,state:j.state,bytes:Buffer.byteLength(text,'utf8')};
+    });
+  }
+  listExecSessions(actor){
+    this.#directory.assertOwner(actor);
+    this.reap();
+    return this.#db().prepare("SELECT * FROM exec_grants WHERE tenant=? AND owner=? AND state='ACTIVE' ORDER BY expires").all(actor.tenantId,actor.id)
+      .map(g=>({session_id:g.id,device:g.device,created_at:g.created,expires_at:g.expires,runs_left:g.runs_left,max_runs:g.max_runs,state:g.state,...this.#execScope(g)}));
+  }
+  /** Immediate: no new run, queued runs cancelled, running commands asked to stop (process tree). */
+  revokeExecSession({actor,sessionId}){
+    this.#directory.assertOwner(actor);
+    if(typeof sessionId!=='string'||!UUID.test(sessionId))throw Error('GRANT_NOT_FOUND');
+    return this.#store.transaction(()=>{
+      const db=this.#db(),now=this.#now();
+      const g=db.prepare('SELECT * FROM exec_grants WHERE id=? AND tenant=? AND owner=?').get(sessionId,actor.tenantId,actor.id);
+      if(!g)throw Error('GRANT_NOT_FOUND');
+      db.prepare("UPDATE exec_grants SET state='REVOKED',runs_left=0 WHERE id=?").run(g.id);
+      const queued=db.prepare("UPDATE long_jobs SET state='CANCELLED',finished=? WHERE tenant=? AND grant_id=? AND state='QUEUED' RETURNING id").all(now,g.tenant,g.id);
+      const running=db.prepare("UPDATE long_jobs SET state='CANCEL_REQUESTED' WHERE tenant=? AND grant_id=? AND state='RUNNING' RETURNING id").all(g.tenant,g.id);
+      for(const x of queued)this.#store.audit(g.tenant,actor.id,x.id,'LONG_JOB_CANCELLED_BY_SESSION_REVOCATION',now);
+      for(const x of running)this.#store.audit(g.tenant,actor.id,x.id,'LONG_JOB_STOP_REQUESTED_BY_SESSION_REVOCATION',now);
+      this.#store.audit(g.tenant,actor.id,g.id,'EXEC_SESSION_REVOKED',now);
+      return {session_id:g.id,state:'REVOKED',cancelled:queued.length,stopping:running.length};
     });
   }
   /**

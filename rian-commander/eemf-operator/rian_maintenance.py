@@ -26,13 +26,55 @@ import time
 import urllib.request
 from pathlib import Path
 
-AGENT_FILES = ("rian-v2-agent.py", "rian_maintenance.py", "rian_mail_index.py", "tenant-artifact-agent.py",
+AGENT_FILES = ("rian-v2-agent.py", "rian_maintenance.py", "rian_exec.py", "rian_mail_index.py", "tenant-artifact-agent.py",
                "storage_inventory.py", "rian_fleet_tasks.py", "rian_ai_worker.py", "youngmin_qlora_measure.py")
 MAINT_KINDS = frozenset({"agent.status", "agent.health", "agent.update.check", "agent.update.plan",
                          "agent.update.apply", "agent.update.status", "agent.update.rollback"})
 RELEASE_KINDS = frozenset({"agent.update.check", "agent.update.plan", "agent.update.apply"})
 UPDATE_ID_KINDS = frozenset({"agent.update.status", "agent.update.rollback"})
 RELEASE_KEYS = frozenset({"id", "device", "platform", "repo", "commit", "base_path", "files", "add_kinds"})
+# Optional: the PC's local remote-execution policy (agent.json "exec"), required with exec.*/file.* kinds.
+POLICY_KEYS = frozenset({"roots", "shells", "max_timeout_seconds", "allow_stdin", "max_parallel"})
+PLATFORM_SHELLS = {"darwin": ("zsh", "bash", "sh"), "win32": ("powershell", "cmd"), "linux": ("bash", "sh", "zsh")}
+BROAD_EXACT = {"posix": ("/", "/users", "/volumes", "/opt", "/home"), "win32": ("c:\\users",)}
+SYSTEM_UNDER = {"posix": ("/system", "/library", "/applications", "/usr", "/bin", "/sbin", "/etc", "/private", "/var", "/dev", "/cores",
+                          "/proc", "/sys", "/boot", "/root"),
+                "win32": ("c:\\windows", "c:\\program files", "c:\\program files (x86)", "c:\\programdata")}
+# One level below these is a whole home folder (keys, keychains, browser profiles) or a whole volume.
+ONE_BELOW = {"posix": ("/users", "/home", "/volumes"), "win32": ("c:\\users",)}
+
+
+def root_too_broad(root, platform):
+    """Same rule as the server and rian_exec (exec-policy-cases.json "roots"): no disk, system folder,
+    all-users folder, whole home folder or whole volume as a root."""
+    family = "win32" if platform == "win32" else "posix"
+    sep = "\\" if family == "win32" else "/"
+    r = re.sub(r"[\\/]+" if family == "win32" else r"/+", lambda m: sep, root).rstrip(sep).lower()
+    if not r or (family == "win32" and re.fullmatch(r"[a-z]:", r)):
+        return True
+    return (r in BROAD_EXACT[family] or any(r == s or r.startswith(s + sep) for s in SYSTEM_UNDER[family])
+            or any(r.startswith(s + sep) and sep not in r[len(s) + 1:] for s in ONE_BELOW[family]))
+
+
+def validate_exec_policy(policy, platform):
+    if not isinstance(policy, dict) or set(policy) != POLICY_KEYS or platform not in PLATFORM_SHELLS:
+        raise MaintenanceError("INVALID_EXEC_POLICY")
+    roots, shells = policy["roots"], policy["shells"]
+    absolute = re.compile(r"[A-Za-z]:[\\/]" if platform == "win32" else r"/")
+    if (not isinstance(roots, list) or not 1 <= len(roots) <= 16 or len(set(roots)) != len(roots) or
+            any(not isinstance(r, str) or len(r) > 1024 or not absolute.match(r) or any(c in r for c in "\0\r\n")
+                or re.search(r"(^|[\\/])\.\.?([\\/]|$)", r) for r in roots)):
+        raise MaintenanceError("INVALID_EXEC_POLICY")
+    if any(root_too_broad(r, platform) for r in roots):
+        raise MaintenanceError("EXEC_POLICY_ROOT_TOO_BROAD")
+    for key, lo, hi in (("max_timeout_seconds", 1, 43200), ("max_parallel", 1, 16)):
+        v = policy[key]
+        if not isinstance(v, int) or isinstance(v, bool) or not lo <= v <= hi:
+            raise MaintenanceError("INVALID_EXEC_POLICY")
+    if (not isinstance(shells, list) or not shells or len(set(shells)) != len(shells)
+            or any(s not in PLATFORM_SHELLS[platform] for s in shells) or not isinstance(policy["allow_stdin"], bool)):
+        raise MaintenanceError("INVALID_EXEC_POLICY")
+    return policy
 DEFAULT_REPO = "youthofdnation/AI-Lab"
 DEFAULT_BASE = "rian-commander/eemf-operator"
 LABEL = "company.rian.commander.v2.agent"
@@ -167,7 +209,7 @@ def fetch_url(url):
 
 # ------------------------------------------------------------------ validation
 def validate_release(release, cfg):
-    if not isinstance(release, dict) or set(release) != RELEASE_KEYS:
+    if not isinstance(release, dict) or set(release) - {"exec_policy"} != RELEASE_KEYS:
         raise MaintenanceError("INVALID_RELEASE")
     if not isinstance(release["id"], str) or not re.fullmatch(r"[a-z0-9][a-z0-9.-]{2,63}", release["id"]):
         raise MaintenanceError("INVALID_RELEASE")
@@ -188,6 +230,10 @@ def validate_release(release, cfg):
     if (not isinstance(kinds, list) or len(kinds) > 32 or len(set(kinds)) != len(kinds) or
             any(not isinstance(k, str) or not re.fullmatch(r"[a-z][a-z0-9_.]{2,63}", k) for k in kinds)):
         raise MaintenanceError("INVALID_RELEASE")
+    if any(k.startswith(("exec.", "file.")) for k in kinds) and "exec_policy" not in release:
+        raise MaintenanceError("EXEC_POLICY_REQUIRED_FOR_EXEC_KINDS")
+    if "exec_policy" in release:
+        validate_exec_policy(release["exec_policy"], release["platform"])
     return release
 
 
@@ -251,15 +297,22 @@ def compare(agent_dir, release, cfg):
             "changed": sorted(n for n, h in files.items() if n in installed and installed[n] != h),
             "missing": sorted(n for n in files if n not in installed),
             "kinds_to_add": [k for k in release["add_kinds"] if k not in cfg["allowed_kinds"]],
+            "policy_change": "exec_policy" in release and release["exec_policy"] != cfg.get("exec"),
             "installed": installed}
+
+
+def _pending(c):
+    return bool(c["changed"] or c["missing"] or c["kinds_to_add"] or c["policy_change"])
 
 
 def update_check(cfg, agent_file, release):
     c = compare(Path(agent_file).parent, release, cfg)
     return {"ok": True, "release": release["id"], "commit": release["commit"],
-            "up_to_date": not (c["changed"] or c["missing"] or c["kinds_to_add"]),
+            "up_to_date": not _pending(c),
             "files": {k: c[k] for k in ("same", "changed", "missing")}, "kinds_to_add": c["kinds_to_add"],
-            "installed": c["installed"], "target": release["files"]}
+            "installed": c["installed"], "target": release["files"],
+            **({"exec_policy": {"current": cfg.get("exec"), "target": release["exec_policy"], "changes": c["policy_change"]}}
+               if "exec_policy" in release else {})}
 
 
 def update_plan(cfg, agent_file, release, own_job_id=None):
@@ -268,7 +321,8 @@ def update_plan(cfg, agent_file, release, own_job_id=None):
                 "other_jobs_running": len(other_jobs(cfg, own_job_id)),
                 "steps": ["verify device and account", "record current hashes", "require no other running job",
                           "back up agent files and agent.json", "download release files from the pinned commit",
-                          "verify every SHA-256", "keep agent.json, add only the listed kinds",
+                          "verify every SHA-256",
+                          "keep agent.json, add only the listed kinds and set the local exec policy if the release carries one",
                           "validate the staged agent with its own status", "swap files", "restart only this agent",
                           "wait for the new agent to start and reach the server", "health check",
                           "restore the backup and restart on any failure"],
@@ -399,7 +453,13 @@ def update_apply(cfg, config_path, agent_file, release, job_id, progress=lambda 
         journal.step("current", files=c["installed"])
         if other_jobs(cfg, job_id):
             raise MaintenanceError("OTHER_JOBS_RUNNING")
-        if not (c["changed"] or c["missing"] or c["kinds_to_add"]):
+        if "exec_policy" in release:
+            roots = release["exec_policy"]["roots"]
+            if not all(os.path.isdir(r) for r in roots):
+                raise MaintenanceError("EXEC_POLICY_ROOT_NOT_FOUND")  # a mistyped root must not become the scope
+            if any(root_too_broad(os.path.realpath(r), release["platform"]) for r in roots):
+                raise MaintenanceError("EXEC_POLICY_ROOT_TOO_BROAD")  # a link (/Volumes/Macintosh HD -> /) must not widen a root
+        if not _pending(c):
             journal.finish("UP_TO_DATE")
             return {"ok": True, "update_id": job_id, "release": release["id"], "up_to_date": True}
         progress(stage="download", percent=20)
@@ -414,6 +474,9 @@ def update_apply(cfg, config_path, agent_file, release, job_id, progress=lambda 
         journal.step("downloaded", files=sorted(files))
         cfg_now = json.loads(Path(config_path).read_text("utf-8"))
         new_cfg = {**cfg_now, "allowed_kinds": list(dict.fromkeys([*cfg_now["allowed_kinds"], *release["add_kinds"]]))}
+        if "exec_policy" in release:
+            # The owner approved this exact policy with the release; the staged agent checks it below.
+            new_cfg["exec"] = release["exec_policy"]
         config_bytes = json.dumps(new_cfg, ensure_ascii=False, sort_keys=True).encode("utf-8")
         progress(stage="validate", percent=40)
         staging = maint_dir(cfg) / "staging" / job_id
@@ -437,6 +500,7 @@ def update_apply(cfg, config_path, agent_file, release, job_id, progress=lambda 
                                               expected, journal, service, clock, sleep)
         result = {"ok": True, "update_id": job_id, "release": release["id"], "commit": release["commit"],
                   "changed": c["changed"], "added": c["missing"], "kinds_added": c["kinds_to_add"],
+                  "exec_policy_set": bool(c["policy_change"]),
                   "from_agent_sha256": before.get("rian-v2-agent.py"), "to_agent_sha256": expected,
                   "backup": job_id, "restart": restart_target(), "reconnected": joined, "health": health}
         journal.finish("SUCCEEDED", to=installed_files(agent_dir))

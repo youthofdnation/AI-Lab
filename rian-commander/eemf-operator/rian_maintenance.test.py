@@ -6,6 +6,7 @@ agent-started with its own SHA-256 and agent-online after its first server conta
 import hashlib
 import importlib.util
 import json
+import os
 import shutil
 import socket
 import sys
@@ -24,6 +25,25 @@ agent = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(agent)
 
 SHIPPED = ("rian-v2-agent.py", "rian_maintenance.py", "rian_mail_index.py", "tenant-artifact-agent.py")
+# The exec policy refuses allowed roots inside system folders, and macOS keeps temporary files in one
+# (/var/folders -> /private/var). There the exec tests' work folder goes under the home folder instead.
+TMP_BASE = str(Path.home()) if maint.root_too_broad(os.path.realpath(tempfile.gettempdir()), sys.platform) else None
+
+
+def link_dir(target, link):
+    """A directory link; on Windows without symlink rights, a junction. False if neither can be made."""
+    try:
+        os.symlink(target, link, target_is_directory=True)
+        return True
+    except (OSError, NotImplementedError):
+        if sys.platform != "win32":
+            return False
+    try:
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+        return True
+    except (ImportError, AttributeError, OSError):
+        return False
 sha = lambda data: hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()  # noqa: E731
 
 
@@ -189,6 +209,84 @@ class Apply(Install):
         text = json.dumps(out)
         for private in ("relay.example.test", "device-token", "x" * 40):
             self.assertNotIn(private, text)
+
+
+class ExecPolicy(Install):
+    """A release that turns on remote execution carries the PC's local policy and is undone by a rollback."""
+
+    def setUp(self):
+        super().setUp()
+        self.work = Path(tempfile.mkdtemp(prefix="rian-exec-work-", dir=TMP_BASE))
+        self.addCleanup(shutil.rmtree, self.work, True)
+        self.exec_src = (HERE / "rian_exec.py").read_bytes().replace(b"\r\n", b"\n")
+        shells = list(maint.PLATFORM_SHELLS.get(sys.platform, ("sh",)))
+        self.policy = {"roots": [str(self.work)], "shells": shells[:1], "max_timeout_seconds": 600, "allow_stdin": True, "max_parallel": 2}
+        self.release = {**self.release, "id": "exec-enable", "files": {"rian_exec.py": sha(self.exec_src)},
+                        "add_kinds": ["exec.run", "file.read"], "exec_policy": self.policy}
+
+    def fetch(self, url):
+        self.fetched.append(url)
+        return {"rian_exec.py": self.exec_src}[url.rsplit("/", 1)[1]]
+
+    def assert_untouched(self):
+        self.assertEqual(self.config.read_bytes(), self.old_config)
+        self.assertFalse((self.agent_dir / "rian_exec.py").exists())
+        self.assertEqual(self.restarts, [])
+
+    def test_the_release_sets_the_policy_with_its_kinds_and_a_rollback_removes_both(self):
+        check = maint.update_check(self.cfg, self.agent_file, self.release)
+        self.assertEqual((check["up_to_date"], check["exec_policy"]["current"], check["exec_policy"]["target"]), (False, None, self.policy))
+        update = self.apply()
+        self.assertTrue(update["exec_policy_set"])
+        cfg = json.loads(self.config.read_text("utf-8"))
+        self.assertEqual(cfg["exec"], self.policy)
+        self.assertTrue({"exec.run", "file.read"} <= set(cfg["allowed_kinds"]))
+        self.assertEqual(maint.sha_file(self.agent_dir / "rian_exec.py"), sha(self.exec_src))
+        self.cfg = cfg
+        self.assertTrue(maint.update_check(self.cfg, self.agent_file, self.release)["up_to_date"])
+        self.assertTrue(self.apply().get("up_to_date"), "the same release again changes nothing")
+        rollback = maint.update_rollback(self.cfg, self.config, self.agent_file, update["update_id"], str(uuid.uuid4()),
+                                         service={"restart": self.restart}, clock=self.clock.now, sleep=self.clock.sleep)
+        self.assertEqual(rollback["removed"], ["rian_exec.py"])
+        self.assertEqual(self.config.read_bytes(), self.old_config, "no exec policy and no exec kinds after the rollback")
+
+    def test_a_policy_change_alone_is_an_update(self):
+        self.apply()
+        self.cfg = json.loads(self.config.read_text("utf-8"))
+        narrower = {**self.policy, "allow_stdin": False}
+        update = self.apply({**self.release, "exec_policy": narrower})
+        self.assertTrue(update["exec_policy_set"])
+        self.assertEqual(json.loads(self.config.read_text("utf-8"))["exec"], narrower)
+
+    def test_refused_before_anything_changes(self):
+        broad = "C:\\" if sys.platform == "win32" else "/"
+        foreign = ["zsh"] if sys.platform == "win32" else ["cmd"]
+        cases = [({"exec_policy": None}, "EXEC_POLICY_REQUIRED_FOR_EXEC_KINDS"),
+                 ({"exec_policy": {**self.policy, "roots": [broad]}}, "EXEC_POLICY_ROOT_TOO_BROAD"),
+                 ({"exec_policy": {**self.policy, "roots": [str(Path.home())]}}, "EXEC_POLICY_ROOT_TOO_BROAD"),
+                 ({"exec_policy": {**self.policy, "roots": [str(self.work / "missing")]}}, "EXEC_POLICY_ROOT_NOT_FOUND"),
+                 ({"exec_policy": {**self.policy, "shells": foreign}}, "INVALID_EXEC_POLICY"),
+                 ({"exec_policy": {**self.policy, "roots": [str(self.work) + "/../x"]}}, "INVALID_EXEC_POLICY"),
+                 ({"exec_policy": {**self.policy, "network": True}}, "INVALID_EXEC_POLICY")]
+        # A root that is a link to a system folder passes the text check and is refused where it leads.
+        link = self.work / "to-system"
+        if link_dir("C:\\Windows" if sys.platform == "win32" else "/usr", link):
+            self.addCleanup(os.rmdir if sys.platform == "win32" else os.unlink, link)  # the link, never its target
+            cases.append(({"exec_policy": {**self.policy, "roots": [str(link)]}}, "EXEC_POLICY_ROOT_TOO_BROAD"))
+        for over, code in cases:
+            release = {**self.release, **over}
+            if over.get("exec_policy", 0) is None:
+                release.pop("exec_policy")
+            with self.assertRaisesRegex(maint.MaintenanceError, code):
+                self.apply(release)
+            self.assert_untouched()
+
+
+class RootRule(unittest.TestCase):
+    def test_shared_root_cases(self):
+        cases = json.loads((HERE / "exec-policy-cases.json").read_text("utf-8"))["roots"]
+        for root, family, refused in cases:
+            self.assertEqual(maint.root_too_broad(root, {"posix": "darwin", "win32": "win32"}[family]), refused, root)
 
 
 class AgentWiring(Install):
