@@ -53,8 +53,14 @@ class H(http.server.BaseHTTPRequestHandler):
         self.wfile.write((json.dumps({"done": True, "eval_count": n, "eval_duration": 500000000, "load_duration": 1000,
                                       "prompt_eval_count": 7, "total_duration": 900000000}) + "\n").encode())
     def log_message(self, *a): pass
-http.server.ThreadingHTTPServer((host, int(port)), H).serve_forever()
+class S(http.server.ThreadingHTTPServer):
+    def server_bind(self):  # skips HTTPServer's socket.getfqdn(), a reverse DNS lookup that can stall on macOS runners
+        import socketserver
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = host, int(port)
+S((host, int(port)), H).serve_forever()
 ''' % (MODEL, MODEL, MODEL)
+TIMINGS = []  # per R11 run and per test, shown as a CI notice
 
 
 class FakeGpu:
@@ -98,12 +104,18 @@ class Research(unittest.TestCase):
         (self.tmp / "fake_ollama.py").write_text(FAKE_OLLAMA)
         self.serve = [sys.executable, str(self.tmp / "fake_ollama.py")]
         self.params = {"campaign": "R11", "model": MODEL, "model_sha256": self.digest}
+        t0, name = time.time(), self.id().rsplit(".", 1)[-1]
+        self.addCleanup(lambda: TIMINGS.append({"test": name[5:40], "s": round(time.time() - t0, 1)}))
 
     def r11(self, owner_cancel_after=None, gpu=None, **kw):
         t0 = time.time()
         owner = (lambda: owner_cancel_after is not None and time.time() - t0 > owner_cancel_after)
-        return R.r11_run(self.cfg, self.params, "job-%d" % int(t0 * 1000), lambda **k: None, lambda: False, owner,
-                         serve_argv=self.serve, gpu=gpu or FakeGpu(), **kw)
+        out = R.r11_run(self.cfg, self.params, "job-%d" % int(t0 * 1000), lambda **k: None, lambda: False, owner,
+                        serve_argv=self.serve, gpu=gpu or FakeGpu(), **kw)
+        if "timing" in out:
+            TIMINGS.append({"run": out["mode"], "first_chunk_s": (out.get("generation") or {}).get("first_chunk_after_s"),
+                            "stop_at_s": out["timing"]["stop_requested_after_s"], "total_s": out["timing"]["total_s"]})
+        return out
 
     def test_settings_and_store(self):
         self.assertEqual(R.settings(self.cfg)["model"], MODEL)
@@ -252,6 +264,7 @@ class AgentWiring(unittest.TestCase):
 if __name__ == "__main__":
     outcome = unittest.main(exit=False, verbosity=2).result
     if os.environ.get("GITHUB_ACTIONS") == "true":
+        print("::notice title=research timings %s::%s" % (sys.platform, json.dumps(TIMINGS, separators=(",", ":"))), flush=True)
         for case, trace in (outcome.failures + outcome.errors)[:10]:
             lines = [x.replace("%", "%25").replace("\r", "") for x in trace.strip().splitlines()[-14:]]
             print("::error title=%s::%s" % (case.id(), "%0A".join(lines)), flush=True)
