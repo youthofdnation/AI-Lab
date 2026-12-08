@@ -618,6 +618,16 @@ async function relay(name,args,ownerApproved=false){
 const v2Url=env.RIAN_V2_MCP_URL||"",v2Key=env.RIAN_V2_OWNER_TOKEN||"";
 export const v2Ready=v2Key.length>=40&&(/^https:\/\/[a-z0-9.-]+\/v2\/mcp$/.test(v2Url)||env.RIAN_V2_ALLOW_LOOPBACK==="1"&&/^http:\/\/127\.0\.0\.1:\d+\/v2\/mcp$/.test(v2Url));
 let v2Cache=null;
+const directGateway=env.RIAN_V2_DIRECT_GATEWAY==="1";
+if(directGateway&&bridgeReady)throw Error("SEPARATE_TRANSFER_GATEWAY_REQUIRED");
+const directToolNames=new Set(["rian_v2_direct_routes","rian_v2_request_direct_transfer","rian_v2_request_direct_project","rian_v2_transfer_status","rian_v2_cancel_transfer","rian_v2_direct_assets"]);
+export async function directCatalog(clientId,rpc=v2Rpc){
+ const listed=(await rpc("tools/list",{},clientId)).tools;
+ if(!Array.isArray(listed))throw Error("DIRECT_CATALOG_UNAVAILABLE");
+ if(listed.length!==directToolNames.size||listed.some(t=>!directToolNames.has(t?.name))||
+    new Set(listed.map(t=>t.name)).size!==directToolNames.size)throw Error("DIRECT_CATALOG_INCOMPLETE");
+ return listed;
+}
 export async function v2Rpc(method,params,clientId){
  const r=await fetch(v2Url,{method:"POST",redirect:"error",headers:{authorization:"Bearer "+v2Key,"content-type":"application/json","x-rian-client-ref":createHash("sha256").update("rian-v2-client|"+clientId).digest("hex").slice(0,32)},body:JSON.stringify({jsonrpc:"2.0",id:1,method,params}),signal:AbortSignal.timeout(35000)});
  if(!r.ok)throw Error("RIAN_V2_HTTP_"+r.status);
@@ -972,6 +982,7 @@ function denied(){return res({error:"unauthorized",message:"OAuth sign-in requir
 const meta={issuer:origin,authorization_endpoint:origin+"/oauth/authorize",token_endpoint:origin+"/oauth/token",registration_endpoint:origin+"/oauth/register",response_types_supported:["code"],grant_types_supported:["authorization_code","refresh_token"],code_challenge_methods_supported:["S256"],token_endpoint_auth_methods_supported:["none"],scopes_supported:["eemf:operate","offline_access"],authorization_response_iss_parameter_supported:true,client_id_metadata_document_supported:false};
 if(env.RIAN_TEST_MODE!=="1")Bun.serve({hostname:"0.0.0.0",port:Number(env.PORT||3000),async fetch(req){
  let u=new URL(req.url),p=u.pathname,m=req.method;
+ if(p==="/health"&&m==="GET"&&directGateway)return res({alive:true,profile:"direct-transfer",oauth_configured:authReady,upstream_configured:v2Ready,ready:authReady&&v2Ready,manual_approval_required:true});
  if(p==="/health"&&m==="GET")return res({alive:true,version:"0.5.0",oauth_configured:authReady,backend_configured:bridgeReady,v2_jobs:v2Ready,ready:authReady&&bridgeReady,read_only:false,manual_approval_required:true,device_only:"DESKTOP-EEMFO3L"});
  if(p==="/"&&m==="GET")return html("<h1>RIAN Commander</h1><p>ChatGPT 원격 MCP 연결. PC 조회를 위해 로그인 승인이 필요합니다.</p>");
  if(p==="/operator"||p.startsWith("/operator/"))return portalHandle(req,p,m);
@@ -1119,6 +1130,7 @@ if(p==="/oauth/register"&&m==="POST"){
   return res({error:"unsupported_grant_type"},400)
  }
  if(p==="/mcp"&&(m==="GET"||m==="POST")){
+  if(directGateway&&(!v2Ready||!authReady))return res({error:"Invalid transfer gateway configuration"},503);
   if(!bridgeReady&&!v2Ready)return res({error:"Backend unavailable"},503);
   let authorization=req.headers.get("authorization")||"",token=decodeJWT(authorization.startsWith("Bearer ")?authorization.slice(7):"");
   if(!token||token.typ!=="access"||token.aud!==resource||token.sub!=="rian-owner"||token.scope!=="eemf:operate"||!client(token.client_id))return denied();
@@ -1126,7 +1138,11 @@ if(p==="/oauth/register"&&m==="POST"){
   let x;try{let raw=await req.text();if(raw.length>64000)throw Error();x=JSON.parse(raw)}catch{return res({error:"Invalid JSON"},400)}
   if(x.method==="notifications/initialized")return new Response(null,{status:202});
   let result,id=x.id??null;
-  if(x.method==="initialize")result={protocolVersion:"2025-03-26",capabilities:{tools:{}},serverInfo:{name:"rian-eemf-owner",version:"1.0.0"}};
+  if(x.method==="initialize")result={protocolVersion:"2025-03-26",capabilities:{tools:{}},serverInfo:{name:directGateway?"rian-direct-transfer":"rian-eemf-owner",version:"1.0.0"}};
+  else if(directGateway&&x.method==="tools/list"){
+   try{result={tools:await directCatalog(token.client_id)}}catch{return res({jsonrpc:"2.0",id,error:{code:-32603,message:"Transfer catalog unavailable. Retry discovery."}},503)}
+  }
+  else if(directGateway&&x.method==="tools/call"&&!directToolNames.has(x.params?.name))return res({jsonrpc:"2.0",id,error:{code:-32602,message:"Unknown transfer tool"}});
   else if(x.method==="tools/list")result={tools:[...(bridgeReady?tools:[]),...(v2Ready?await v2Tools(token.client_id).catch(()=>[]):[])]};
   else if(x.method==="ping")result={};
   else if(x.method==="tools/call"){try{let name=x.params?.name;if(v2Ready&&v2ToolAllowed(name))result=await v2Rpc("tools/call",{name,arguments:x.params?.arguments||{}},token.client_id);else{if(!bridgeReady)throw Error("Backend unavailable");let args=safeArgs(name,x.params?.arguments||{});result=await sendBackend(name,args,token.client_id)}}catch(err){result={isError:true,content:[{type:"text",text:String(err.message).slice(0,180)}]}}}
