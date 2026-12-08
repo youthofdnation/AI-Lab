@@ -24,6 +24,12 @@ The dedicated OAuth gateway accepts `RIAN_V2_DIRECT_GATEWAY=1` with the transfer
 
 ## Project releases
 
+### Mac device enrollment
+
+On the enrolled Mac user account, run the reviewed, commit-pinned `direct-mac-enroll.py install` with Python 3.10 or later. It installs the pinned Commander engine and a private Python environment under `~/Library/Application Support/RIAN-Commander-Direct`. Its separate per-user LaunchAgent creates a P-256 key and a transfer-only bearer on the Mac. The public CSR, CSR fingerprint, device token hash and requested roles appear in `~/RIAN-Direct-Enrollment/mac-request.json` for collection over the existing Fleet home connection. Re-running reuses the same identity; changing its address requires a fresh enrollment decision.
+
+The CA operator verifies the CSR fingerprint and tailnet ownership before issuing the device certificate. The worker waits for the approved profile, CA, CRL, signed certificate and receiver verification material in its private directory. Enrollment alone does not admit transfers. The existing V2 LaunchAgent, research configuration and agents keep their own installation directories and lifecycle.
+
 For batch transfer, provision the data owner's export decision locally under `source.releases[root_id][project][version]`. Each release contains `directory`, `files` (exact relative path to SHA-256) and optional `directories` (relative paths for empty directories). The agent verifies each released hash and includes its parent directories. Each manifest permits up to 256 entries including directories and 512 GiB total. The owner center shows the complete immutable manifest and destination prefix `project/version/` for a single passkey assertion. A new version uses a separate destination tree. Received files are finalized exclusively. A verified receipt for matching content from the same approved project can supply data from the destination volume when creating a version. Archive contents and export rights must be reviewed before a release is entered.
 
 `rian_v2_request_direct_project` creates the release request. `rian_v2_direct_assets` pages through inspected files by project and version, including optional model name, hash, size, source, transfer state and acknowledged destination. The catalog records transfer evidence during the control plane's retention period. Model installation and execution use separate approvals.
