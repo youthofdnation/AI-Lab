@@ -30,7 +30,7 @@ export class DirectTransferControl {
   #store;#directory;#routes;#secret;#clock;
   constructor({store,directory,routes,secret,registry=null,clock=()=>Date.now()}){
     if(!(store instanceof StagingSqlite)||!(directory instanceof TenantDirectory)||
-      !Array.isArray(routes)||!routes.length||!Buffer.isBuffer(secret)||secret.length<32)
+      !Array.isArray(routes)||!Buffer.isBuffer(secret)||secret.length<32)
       throw Error('INVALID_DIRECT_CONFIG');
     this.#store=store;this.#directory=directory;this.#clock=clock;this.#secret=secret;
     this.registry=registry;

@@ -2,6 +2,18 @@ import {test, expect} from "bun:test";
 import {readFileSync} from "node:fs";
 process.env.RIAN_TEST_MODE="1";
 const gw=await import("./gateway.ts");
+test("direct catalog revalidates six tools on every discovery, including after failure",async()=>{
+ const names=["rian_v2_direct_routes","rian_v2_request_direct_transfer","rian_v2_request_direct_project","rian_v2_transfer_status","rian_v2_cancel_transfer","rian_v2_direct_assets"];
+ let listed=names.slice(0,3);
+ const clients:string[]=[];
+ const lookup=async(_method:string,_params:object,clientId:string)=>{clients.push(clientId);return {tools:listed.map(name=>({name}))}};
+ await expect(gw.directCatalog("first",lookup)).rejects.toThrow("DIRECT_CATALOG_INCOMPLETE");
+ listed=names;
+ expect((await gw.directCatalog("second",lookup)).map(t=>t.name)).toEqual(names);
+ listed=[...names,"rian_v2_request_transfer"];
+ await expect(gw.directCatalog("third",lookup)).rejects.toThrow("DIRECT_CATALOG_INCOMPLETE");
+ expect(clients).toEqual(["first","second","third"]);
+});
 const read=(file:string)=>readFileSync(new URL(file,import.meta.url),"utf8");
 const gateway=read("./gateway.ts"),relay=read("./relay.ts"),policy=read("./tenant-job-policy.mjs");
 

@@ -10,6 +10,7 @@ import {DirectTransferControl,validateDirectRoute} from './direct-transfer-contr
 import {DurableTenantArtifactBroker} from './durable-tenant-artifacts.mjs';
 import {TransferIntents} from './transfer-intents.mjs';
 import {createTransferHandler} from './transfer-http.mjs';
+import {createStagingService,stagingConfigFromEnv} from './staging-server.mjs';
 
 const sha=x=>createHash('sha256').update(x).digest('hex');
 const route={sourceDeviceId:'SOURCE',targetDeviceId:'TARGET',sourceRootId:'research',targetRootId:'external-1',
@@ -34,6 +35,52 @@ function fixture(t){
   const control=open();
   return {control,actors,tokens,directory,store,secret,reopen:()=>{store.close();return open();},advance:n=>{now+=n*1000;}};
 }
+
+test('direct-only staging exposes six owner tools and never enables the byte broker',async t=>{
+  const f=fixture(t);
+  const devices=['SOURCE','TARGET'].map(id=>({id,tenantId:'A'}));
+  const principals=Object.entries(f.tokens).map(([id,token])=>({
+    id,tenantId:id==='other'?'B':'A',kind:id==='source'||id==='target'?'agent':'owner',
+    ...(id==='source'||id==='target'?{deviceId:id.toUpperCase()}:{}),tokenSha256:sha(token)
+  }));
+  const env={RIAN_STAGE_DIRECT_ONLY:'1',RIAN_STAGE_DIRECT_ENABLED:'1',RIAN_STAGE_JOBS_ENABLED:'1',
+    RIAN_STAGE_DIRECT_ROUTES_JSON:'[]',RIAN_STAGE_PUBLIC_URL:'https://stage.example.test',
+    RIAN_STAGE_FORM_SECRET:randomBytes(48).toString('hex'),RIAN_STAGE_DIRECT_SECRET_HEX:f.secret.toString('hex'),
+    RIAN_STAGE_PRINCIPALS_JSON:JSON.stringify(principals),RIAN_STAGE_DEVICES_JSON:JSON.stringify(devices),
+    RIAN_STAGE_APPROVERS_JSON:JSON.stringify([{ownerId:'owner',tenantId:'A',salt:randomBytes(16).toString('hex'),hash:randomBytes(32).toString('hex')}])};
+  assert.throws(()=>stagingConfigFromEnv({...env,RIAN_STAGE_API_ENABLED:'1'}),/DIRECT_ONLY/);
+  assert.throws(()=>stagingConfigFromEnv({...env,RIAN_STAGE_TRANSFER_ENABLED:'1'}),/DIRECT_ONLY/);
+  assert.throws(()=>stagingConfigFromEnv({...env,RIAN_STAGE_DIRECT_ROUTES_JSON:JSON.stringify([{...route,targetDeviceId:'OTHER'}])}),/INVALID_DIRECT_ROUTE_CONFIG/);
+  for(const enrolled of [[],[route]]){
+    const config=stagingConfigFromEnv({...env,RIAN_STAGE_DIRECT_ROUTES_JSON:JSON.stringify(enrolled)});
+    const {server}=createStagingService({store:f.store,config});
+    await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+    try{
+      const origin='http://127.0.0.1:'+server.address().port;
+      const rpc=async(method,params,role='owner')=>(await fetch(origin+'/v2/mcp',{method:'POST',
+        headers:{authorization:'Bearer '+f.tokens[role],'content-type':'application/json','x-rian-client-ref':'a'.repeat(32)},
+        body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})})).json();
+      const call=async(name,args={})=>(await rpc('tools/call',{name,arguments:args})).result;
+      const names=(await rpc('tools/list',{})).result.tools.map(tool=>tool.name).sort();
+      assert.deepEqual(names,['rian_v2_cancel_transfer','rian_v2_direct_assets','rian_v2_direct_routes',
+        'rian_v2_request_direct_project','rian_v2_request_direct_transfer','rian_v2_transfer_status']);
+      assert.equal((await rpc('tools/list',{},'source')).result,undefined);
+      assert.equal(JSON.parse((await call('rian_v2_direct_routes')).content[0].text).routes.length,enrolled.length);
+      assert.equal((await call('rian_v2_request_transfer')).isError,true);
+      assert.equal((await fetch(origin+'/v2/transfers',{method:'POST',body:'blocked'})).status,404);
+      assert.equal((await fetch(origin+'/v2/transfer-requests/next/source',{headers:{authorization:'Bearer '+f.tokens.source}})).status,404);
+      const result=await call('rian_v2_request_direct_transfer',{source_device:'SOURCE',target_device:'TARGET',
+        source_root_id:'research',target_root_id:'external-1',source_path:'sample.bin',request_key:'request-key-0001'});
+      if(!enrolled.length){assert.equal(result.isError,true);assert.equal(f.store.db.prepare('SELECT COUNT(*) AS n FROM direct_transfer_intents').get().n,0);}
+      else{
+        const request=JSON.parse(result.content[0].text);
+        assert.equal(request.state,'INSPECTING');
+        assert.equal(JSON.parse((await call('rian_v2_transfer_status',{request_id:request.request_id})).content[0].text).state,'INSPECTING');
+        assert.equal(JSON.parse((await call('rian_v2_cancel_transfer',{request_id:request.request_id})).content[0].text).state,'CANCELLED');
+      }
+    }finally{await new Promise(resolve=>server.close(resolve));}
+  }
+});
 
 test('only the source may reconcile a receipt and a delivered grant stays inactive',t=>{
   const f=fixture(t),c=f.control,a=f.actors,ref='c'.repeat(32);
