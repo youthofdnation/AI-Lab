@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import secrets
 import signal
 import socket
@@ -31,6 +32,7 @@ BASE = Path.home() / "Library/Application Support/RIAN-Commander-Direct"
 EXCHANGE = Path.home() / "RIAN-Direct-Enrollment"
 TAILNET = ipaddress.ip_network("100.64.0.0/10")
 OPENSSL = "/usr/bin/openssl"
+PREVIOUS_RUNNER_SHA256 = "e3958a2eaaf5df0def0dc9ad855a644ccd559a70c2b94de609934e7b362da4c6"
 
 
 def private_directory(path):
@@ -61,16 +63,64 @@ def command(args, timeout=25):
     return subprocess.run(args, check=True, capture_output=True, timeout=timeout).stdout
 
 
-def tailscale_identity():
+def checked_binding(node_id, dns_name, address):
+    dns_name = dns_name.lower().removesuffix(".")
+    if (not re.fullmatch(r"[a-zA-Z0-9]{1,128}", node_id)
+            or not re.fullmatch(r"[a-z0-9-]+\.[a-z0-9-]+\.ts\.net", dns_name)
+            or ipaddress.ip_address(address) not in TAILNET):
+        raise ValueError("INVALID_OWNER_NODE_BINDING")
+    return {"device": DEVICE, "node_id": node_id, "dns_name": dns_name, "address": address}
+
+
+def read_binding():
+    try:
+        fd = os.open(BASE / "approved-tailnet.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_size > 2048):
+            raise ValueError("PRIVATE_BINDING_REQUIRED")
+        value = json.loads(stream.read(2049))
+    if not isinstance(value, dict) or set(value) != {"device", "node_id", "dns_name", "address"}:
+        raise ValueError("INVALID_OWNER_NODE_BINDING")
+    if value != checked_binding(value["node_id"], value["dns_name"], value["address"]):
+        raise ValueError("INVALID_OWNER_NODE_BINDING")
+    return value
+
+
+def peer_address(details, binding):
+    peer = details.get("Self") or {}
+    if details.get("BackendState") != "Running":
+        return None
+    host = peer.get("HostName", "").lower().removesuffix(".local")
+    addresses = peer.get("TailscaleIPs") or []
+    if binding is not None:
+        dns = binding["dns_name"]
+        if (peer.get("ID") == binding["node_id"] and peer.get("DNSName", "").lower().removesuffix(".") == dns
+                and host == dns.split(".", 1)[0] and binding["address"] in addresses):
+            return binding["address"]
+        return None
+    if host == DEVICE.lower().removesuffix(".local"):
+        return next((ip for ip in addresses if ipaddress.ip_address(ip) in TAILNET), None)
+    return None
+
+
+def tailscale_identity(binding=None):
+    if binding is None:
+        binding = read_binding()
+    if binding is not None:
+        local_name = command(["/usr/sbin/scutil", "--get", "LocalHostName"]).decode().strip().lower()
+        if local_name != DEVICE.lower().removesuffix(".local"):
+            raise ValueError("WRONG_DEVICE")
     for name in ("/Applications/Tailscale.app/Contents/MacOS/Tailscale",
                  "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"):
         if Path(name).is_file():
             details = json.loads(command([name, "status", "--json"]))
-            peer = details.get("Self") or {}
-            if details.get("BackendState") == "Running" and peer.get("HostName","").lower().removesuffix(".local") == DEVICE.lower().removesuffix(".local"):
-                for value in peer.get("TailscaleIPs", []):
-                    if ipaddress.ip_address(value) in TAILNET:
-                        return name, value
+            address = peer_address(details, binding)
+            if address:
+                return name, address
     raise ValueError("REGISTERED_TAILSCALE_IDENTITY_REQUIRED")
 
 
@@ -224,17 +274,43 @@ def worker_python():
     return str(interpreter)
 
 
-def install():
+def install_runner(runner, data, binding):
+    if binding is None or not runner.exists() or runner.is_symlink():
+        return install_once(runner, data)
+    info = runner.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("EXISTING_RUNNER_CONFLICT")
+    previous = runner.read_bytes()
+    if data == previous:
+        return
+    if (hashlib.sha256(previous).hexdigest() != PREVIOUS_RUNNER_SHA256
+            or any((BASE / entry).exists() for entry in ("identity", "profile.json"))):
+        raise ValueError("EXISTING_RUNNER_CONFLICT")
+    with tempfile.TemporaryDirectory(dir=BASE) as directory:
+        staged = Path(directory) / runner.name
+        install_once(staged, data)
+        os.replace(staged, runner)
+
+
+def install(binding=None):
     if os.getuid()==0:
         raise ValueError("RUN_AS_ENROLLED_USER")
     if DEVICE.lower().removesuffix(".local") not in {v.lower().removesuffix(".local") for v in
             (socket.gethostname(),socket.getfqdn(),command(["/usr/sbin/scutil","--get","LocalHostName"]).decode().strip())}:
         raise ValueError("WRONG_DEVICE")
     private_directory(BASE)
+    if binding is not None:
+        # Verify the independently approved tuple against this Mac before publishing it.
+        tailscale_identity(binding)
+        existing = read_binding()
+        if existing is not None and existing != binding:
+            raise ValueError("EXISTING_BINDING_CONFLICT")
+        if existing is None and any((BASE / entry).exists() for entry in ("identity", "profile.json")):
+            raise ValueError("IDENTITY_CHANGED_REENROLLMENT_REQUIRED")
     ensure_engine(BASE)
     interpreter=worker_python()
     runner=BASE/"direct-mac-enroll.py"
-    install_once(runner,Path(__file__).read_bytes())
+    install_runner(runner, Path(__file__).read_bytes(), binding)
     agents=Path.home()/"Library/LaunchAgents"
     if agents != agents.resolve():
         raise ValueError("SYMLINK_DENIED")
@@ -242,6 +318,8 @@ def install():
     plist=agents/(LABEL+".plist")
     install_once(plist,plistlib.dumps({"Label":LABEL,"ProgramArguments":[interpreter,"-I","-B",str(runner),"run"],
         "RunAtLoad":True,"StartInterval":120,"ProcessType":"Background","Umask":0o077}))
+    if binding is not None:
+        install_once(BASE / "approved-tailnet.json", (json.dumps(binding) + "\n").encode("ascii"))
     domain="gui/"+str(os.getuid())
     if subprocess.run(["/bin/launchctl","print",domain+"/"+LABEL],capture_output=True).returncode:
         command(["/bin/launchctl","bootstrap",domain,str(plist)])
@@ -270,8 +348,13 @@ if __name__=="__main__":
     os.umask(0o077)
     parser=argparse.ArgumentParser()
     parser.add_argument("action",choices=["install","run"],default="install",nargs="?")
-    if parser.parse_args().action=="install":
-        install()
+    parser.add_argument("--bind-node", nargs=3, metavar=("NODE_ID", "TAILNET_DNS", "IPV4"),
+                        help="install with the independently verified, owner-approved node identity")
+    args = parser.parse_args()
+    if args.action=="install":
+        install(checked_binding(*args.bind_node) if args.bind_node else None)
     else:
+        if args.bind_node:
+            parser.error("--bind-node is only valid during installation")
         worker()
 
