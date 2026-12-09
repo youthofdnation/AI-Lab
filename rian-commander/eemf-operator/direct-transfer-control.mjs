@@ -1,5 +1,5 @@
 /** Durable, byte-free direct transfer control plane for Commander V2 staging. */
-import {createHash,createHmac,randomUUID} from 'node:crypto';
+import {createHash,createPrivateKey,createPublicKey,generateKeyPairSync,randomUUID,sign} from 'node:crypto';
 import {TenantDirectory} from './tenant-artifact-core.mjs';
 import {StagingSqlite} from './staging-sqlite.mjs';
 import {safeTransferPath} from './transfer-intents.mjs';
@@ -26,13 +26,35 @@ export function validateDirectRoute(route){
   return Object.freeze({...route,targetEndpoint:url.origin});
 }
 
+function signingKey(store){
+  const name='direct-grant-ed25519-v1';
+  return store.transaction(()=>{
+    const saved=store.db.prepare('SELECT cipher,iv,tag FROM meta WHERE key=?').get(name);
+    if(saved){
+      const der=store.decrypt(saved,name);
+      try{
+        const key=createPrivateKey({key:der,type:'pkcs8',format:'der'});
+        if(key.asymmetricKeyType!=='ed25519')throw Error('INVALID_DIRECT_SIGNER');
+        return key;
+      }finally{der.fill(0);}
+    }
+    const {privateKey}=generateKeyPairSync('ed25519');
+    const der=privateKey.export({type:'pkcs8',format:'der'});
+    try{
+      const {cipher,iv,tag}=store.encrypt(der,name);
+      store.db.prepare('INSERT INTO meta(key,cipher,iv,tag) VALUES(?,?,?,?)').run(name,cipher,iv,tag);
+    }finally{der.fill(0);}
+    return privateKey;
+  });
+}
+
 export class DirectTransferControl {
-  #store;#directory;#routes;#secret;#clock;
-  constructor({store,directory,routes,secret,registry=null,clock=()=>Date.now()}){
+  #store;#directory;#routes;#signer;#clock;
+  constructor({store,directory,routes,registry=null,clock=()=>Date.now()}){
     if(!(store instanceof StagingSqlite)||!(directory instanceof TenantDirectory)||
-      !Array.isArray(routes)||!Buffer.isBuffer(secret)||secret.length<32)
+      !Array.isArray(routes))
       throw Error('INVALID_DIRECT_CONFIG');
-    this.#store=store;this.#directory=directory;this.#clock=clock;this.#secret=secret;
+    this.#store=store;this.#directory=directory;this.#clock=clock;this.#signer=signingKey(store);
     this.registry=registry;
     if(registry)registry.direct=this;
     this.#routes=new Map();
@@ -42,6 +64,7 @@ export class DirectTransferControl {
       this.#routes.set(key,r);
     }
   }
+  publicKey(){return createPublicKey(this.#signer).export({type:'spki',format:'pem'});}
   #now(){return Math.floor(this.#clock()/1000);}
   #path(row){return this.#store.decrypt({cipher:row.path_cipher,iv:row.path_iv,tag:row.path_tag},
     'direct-path|'+row.tenant+'|'+row.id).toString('utf8');}
@@ -204,9 +227,9 @@ export class DirectTransferControl {
   }
   #grant(row){
     const route=this.#route(row);
-    const claims={id:row.id,source_device:row.src,target_device:row.dst,root_id:row.target_root,
+    const claims={id:row.id,source_root_id:row.source_root,source_device:row.src,target_device:row.dst,root_id:row.target_root,
       relative_path:this.#path(row),size:row.size,sha256:row.sha256,expires:row.expires,
-      source_cert_sha256:route.sourceCertSha256};
+      source_cert_sha256:route.sourceCertSha256,target_endpoint:route.targetEndpoint};
     const member=this.#store.db.prepare('SELECT entry_type FROM direct_members WHERE id=?').get(row.id);
     if(member){
       const group=this.#store.db.prepare("SELECT p.project,p.version FROM direct_projects p JOIN direct_members m ON p.id=m.project_id WHERE m.id=?").get(row.id);
@@ -227,7 +250,7 @@ export class DirectTransferControl {
       }
     }
     const raw=Buffer.from(JSON.stringify(claims));
-    return encode(raw)+'.'+createHmac('sha256',this.#secret).update(raw).digest('base64url');
+    return encode(raw)+'.'+sign(null,raw,this.#signer).toString('base64url');
   }
   approve(actor,id){
     this.#directory.assertOwner(actor);const row=this.#row(actor,id);

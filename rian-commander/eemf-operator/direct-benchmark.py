@@ -21,7 +21,7 @@ def serve_synthetic_peer():
     ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH,cafile=str(base/"ca.pem"))
     ctx.load_cert_chain(base/"server.pem",base/"server.key")
     ctx.verify_mode = ssl.CERT_REQUIRED
-    with d.DirectReceiver(("127.0.0.1",cfg["port"]),tls_context=ctx,secret=bytes.fromhex(cfg["secret"]),
+    with d.DirectReceiver(("127.0.0.1",cfg["port"]),tls_context=ctx,public_key=d.Ed25519PublicKey.from_public_bytes(bytes.fromhex(cfg["public_key"])),
                           target_device="eem",root_id="external-1",destination_root=base/"dest",
                           mount_anchor=base.anchor,allow_loopback=True) as server:
         print("READY",flush=True)
@@ -39,7 +39,7 @@ def spawn_peer(case):
     case.addCleanup(close)
     try:
         peer.stdin.write(json.dumps(dict(base=case.tmp.name,port=case.server.server_address[1],
-                                         secret=case.secret.hex()))+"\n")
+                                         public_key=case.public_key.public_bytes_raw().hex()))+"\n")
     finally:
         peer.stdin.close()
     if peer.stdout.readline().strip() != "READY":
@@ -86,19 +86,19 @@ def bench(gb, *, gib=False, interrupt_mib=None):
                 peer.wait(timeout=10)
                 disconnected = True
         def renew(old):
-            return d.issue_grant(case.secret,dict(old,expires=int(time.time())+895))
+            return harness.issue_grant(case.signer,dict(old,expires=int(time.time())+895))
         args = dict(address=case.url,tls_context=case.client_tls,grant=token,
                     source_root=case.source,relative_path=path.name,progress=observe,renew=renew)
         resumed = False
         try:
-            result = d.send_file(**args)
+            result = d.send_file(public_key=case.public_key, **args)
         except (OSError,d.http.client.HTTPException):
             if not disconnected:
                 raise
             peer = spawn_peer(case)
             receiver_pids.append(peer.pid)
             resumed = True
-            result = d.send_file(**args)
+            result = d.send_file(public_key=case.public_key, **args)
             if first_after_restart != ((cut+d.CHUNK-1)//d.CHUNK)*d.CHUNK:
                 raise RuntimeError("RESUME_POSITION_MISMATCH")
         if cut and not resumed:

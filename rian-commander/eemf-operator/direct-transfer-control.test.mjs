@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createHash,randomBytes,createHmac} from 'node:crypto';
+import {createHash,randomBytes,verify} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -26,14 +26,14 @@ function fixture(t){
       {id:'other',tenantId:'B',kind:'owner',tokenSha256:sha(tokens.other)}]});
   const actors=Object.fromEntries(Object.keys(tokens).map(x=>[x,directory.authenticate('Bearer '+tokens[x])]));
   let now=1796025600000,store;
-  const secret=randomBytes(32),encryptionKeyHex=randomBytes(32).toString('hex');
+  const encryptionKeyHex=randomBytes(32).toString('hex');
   const open=()=>{
     store=new StagingSqlite({filename:join(dir,'state.db'),encryptionKeyHex});
-    return new DirectTransferControl({store,directory,routes:[route],secret,clock:()=>now});
+    return new DirectTransferControl({store,directory,routes:[route],clock:()=>now});
   };
   t.after(()=>{store?.close();rmSync(dir,{recursive:true,force:true});});
   const control=open();
-  return {control,actors,tokens,directory,store,secret,reopen:()=>{store.close();return open();},advance:n=>{now+=n*1000;}};
+  return {control,actors,tokens,directory,store,reopen:()=>{store.close();return open();},advance:n=>{now+=n*1000;}};
 }
 
 test('direct-only staging exposes six owner tools and never enables the byte broker',async t=>{
@@ -45,7 +45,7 @@ test('direct-only staging exposes six owner tools and never enables the byte bro
   }));
   const env={RIAN_STAGE_DIRECT_ONLY:'1',RIAN_STAGE_DIRECT_ENABLED:'1',RIAN_STAGE_JOBS_ENABLED:'1',
     RIAN_STAGE_DIRECT_ROUTES_JSON:'[]',RIAN_STAGE_PUBLIC_URL:'https://stage.example.test',
-    RIAN_STAGE_FORM_SECRET:randomBytes(48).toString('hex'),RIAN_STAGE_DIRECT_SECRET_HEX:f.secret.toString('hex'),
+    RIAN_STAGE_FORM_SECRET:randomBytes(48).toString('hex'),
     RIAN_STAGE_PRINCIPALS_JSON:JSON.stringify(principals),RIAN_STAGE_DEVICES_JSON:JSON.stringify(devices),
     RIAN_STAGE_APPROVERS_JSON:JSON.stringify([{ownerId:'owner',tenantId:'A',salt:randomBytes(16).toString('hex'),hash:randomBytes(32).toString('hex')}])};
   assert.throws(()=>stagingConfigFromEnv({...env,RIAN_STAGE_API_ENABLED:'1'}),/DIRECT_ONLY/);
@@ -57,6 +57,9 @@ test('direct-only staging exposes six owner tools and never enables the byte bro
     await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
     try{
       const origin='http://127.0.0.1:'+server.address().port;
+      const pem=await (await fetch(origin+'/v2/direct-grant-public-key')).text();
+      assert.equal(pem,f.control.publicKey());
+      assert.match(pem,/^-----BEGIN PUBLIC KEY-----/);
       const rpc=async(method,params,role='owner')=>(await fetch(origin+'/v2/mcp',{method:'POST',
         headers:{authorization:'Bearer '+f.tokens[role],'content-type':'application/json','x-rian-client-ref':'a'.repeat(32)},
         body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})})).json();
@@ -118,11 +121,11 @@ test('direct grant binds source certificate, path and root; cancel denies active
   const task=c.next(a.source);
   assert.equal(task.kind,'direct_send');
   assert.equal(task.target_endpoint,route.targetEndpoint);
-  const [raw64,mac64]=task.grant.split('.'),raw=Buffer.from(raw64,'base64url');
-  assert.equal(createHmac('sha256',f.secret).update(raw).digest('base64url'),mac64);
-  assert.deepEqual(JSON.parse(raw),{id:request.request_id,source_device:'SOURCE',target_device:'TARGET',
+  const [raw64,sig64]=task.grant.split('.'),raw=Buffer.from(raw64,'base64url');
+  assert.ok(verify(null,raw,c.publicKey(),Buffer.from(sig64,'base64url')));
+  assert.deepEqual(JSON.parse(raw),{id:request.request_id,source_root_id:'research',source_device:'SOURCE',target_device:'TARGET',
     root_id:'external-1',relative_path:'models/run.bin',size:9,sha256:digest,expires:Math.floor(1796025600000/1000)+900,
-    source_cert_sha256:'a'.repeat(64)});
+    source_cert_sha256:'a'.repeat(64),target_endpoint:route.targetEndpoint});
   const active=c.active({actor:a.target,id:request.request_id});
   assert.equal(active.active,true);
   assert.equal(active.grant_sha256,sha(task.grant));

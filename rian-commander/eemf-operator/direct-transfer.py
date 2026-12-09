@@ -10,7 +10,8 @@ authenticated TLS socket bound to an approved tailnet address.
 import base64
 from contextlib import nullcontext
 import hashlib
-import hmac
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 import http.client
 import ipaddress
 import json
@@ -84,13 +85,13 @@ class ControlClient:
         return result.get("state") == "DELIVERED"
 
 
-def run_source_once(control, source_roots, tls_context, *, tailscale_binary=None, peers=None, bytes_per_second=0, releases=None, peer_active=None, source_verified=None, cancel_event=None):
+def run_source_once(control, source_roots, tls_context, *, public_key, source_device, tailscale_binary=None, peers=None, bytes_per_second=0, releases=None, peer_active=None, source_verified=None, cancel_event=None):
     """Process one exact V2 direct task under separately configured local roots."""
     task = control.request("GET", "/v2/direct-requests/next")
     if task.get("kind") == "idle":
         return {"state": "IDLE"}
     try:
-        return _source_task(control,task,source_roots,tls_context,tailscale_binary,peers,bytes_per_second,releases,peer_active,source_verified,cancel_event)
+        return _source_task(control,task,source_roots,tls_context,tailscale_binary,peers,bytes_per_second,releases,peer_active,source_verified,cancel_event,public_key,source_device)
     except (OSError,http.client.HTTPException,DirectError) as exc:
         code = str(exc) if isinstance(exc,DirectError) else "NETWORK_UNAVAILABLE"
         if code == "RECONNECT_LIMIT_REACHED":
@@ -105,7 +106,7 @@ def run_source_once(control, source_roots, tls_context, *, tailscale_binary=None
         raise
 
 
-def _source_task(control,task,source_roots,tls_context,tailscale_binary,peers,bytes_per_second,releases,peer_active,source_verified,cancel_event):
+def _source_task(control,task,source_roots,tls_context,tailscale_binary,peers,bytes_per_second,releases,peer_active,source_verified,cancel_event,public_key,source_device):
     root_id = task.get("source_root_id")
     if not isinstance(source_roots, dict) or root_id not in source_roots:
         raise DirectError("SOURCE_ROOT_NOT_APPROVED")
@@ -140,12 +141,15 @@ def _source_task(control,task,source_roots,tls_context,tailscale_binary,peers,by
                                {"size_bytes": size, "sha256": file_sha(path)})
     if task.get("kind") != "direct_send":
         raise DirectError("UNEXPECTED_DIRECT_TASK")
+    claims = signed_claims(public_key, task["grant"])
+    if (claims.get("id"), claims.get("source_device"), claims.get("source_root_id"), claims.get("relative_path"), claims.get("target_endpoint")) != (
+            request_id, source_device, root_id, relative, task["target_endpoint"]):
+        raise DirectError("SOURCE_SCOPE_MISMATCH")
     if "release" in task:
         tag = task["release"]
         release = local_release(tag)
         if not isinstance(release, dict):
             raise DirectError("RELEASE_NOT_APPROVED")
-        claims = json.loads(_unb64(task["grant"].split(".", 1)[0]))
         approved = safe_relative(release["directory"])
         rel = safe_relative(relative)
         if rel != approved and approved not in rel.parents:
@@ -176,7 +180,7 @@ def _source_task(control,task,source_roots,tls_context,tailscale_binary,peers,by
             control.request("POST", "/v2/direct-requests/" + request_id + "/progress", {"bytes": total})
             last_report = now
 
-    return send_file(address=task["target_endpoint"], tls_context=tls_context, grant=task["grant"],
+    return send_file(public_key=public_key, address=task["target_endpoint"], tls_context=tls_context, grant=task["grant"],
                      source_root=source_roots[root_id], relative_path=relative, progress=progress,
                      tailscale_binary=tailscale_binary, peer_certificate=peer, renew=renew, bytes_per_second=bytes_per_second, peer_active=peer_active, cancel_event=cancel_event, source_verified=verify_source,
                      delivery_receipt=lambda: control.request("GET", "/v2/direct-requests/" + request_id + "/receipt"))
@@ -329,20 +333,27 @@ def inspect_release(root, folder, files, directories):
     return sorted(result, key=lambda e:e["path"])
 
 
-def issue_grant(secret, claims):
-    """Control-plane helper; production callers must authorize before signing."""
-    raw = json.dumps(claims, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return _b64(raw) + "." + _b64(hmac.digest(secret, raw, "sha256"))
-
-
-def verify_grant(secret, token, target_device, root_id, peer_cert_sha, revoked):
+def signed_claims(public_key, token):
     try:
-        raw64, mac64 = token.split(".")
-        raw, mac = _unb64(raw64), _unb64(mac64)
-        if not hmac.compare_digest(mac, hmac.digest(secret, raw, "sha256")):
+        if not isinstance(public_key, Ed25519PublicKey) or not isinstance(token, str) or len(token) > 16384:
             raise ValueError
-        g = json.loads(raw)
-        if set(g) - {"entry_type", "destination_path", "reuse_id", "reuse_path", "storage_role", "volume_id"} != {"id", "source_device", "target_device", "root_id", "relative_path", "size", "sha256", "expires", "source_cert_sha256"}:
+        payload, signature = token.split(".")
+        raw, sig = _unb64(payload), _unb64(signature)
+        if _b64(raw) != payload or _b64(sig) != signature or len(sig) != 64:
+            raise ValueError
+        public_key.verify(sig, raw)
+        claims = json.loads(raw)
+        if not isinstance(claims, dict):
+            raise ValueError
+        return claims
+    except (ValueError, UnicodeError, InvalidSignature):
+        raise DirectError("GRANT_DENIED") from None
+
+
+def verify_grant(public_key, token, target_device, root_id, peer_cert_sha, revoked):
+    try:
+        g = signed_claims(public_key, token)
+        if set(g) - {"entry_type", "destination_path", "reuse_id", "reuse_path", "storage_role", "volume_id"} != {"id", "target_endpoint", "source_root_id", "source_device", "target_device", "root_id", "relative_path", "size", "sha256", "expires", "source_cert_sha256"}:
             raise ValueError
         entry = g.get("entry_type")
         if "entry_type" in g and entry not in ("file", "directory"):
@@ -363,7 +374,8 @@ def verify_grant(secret, token, target_device, root_id, peer_cert_sha, revoked):
             safe_relative(g["reuse_path"])
         if "reuse_id" in g and (entry != "file" or str(UUID(g["reuse_id"])) != g["reuse_id"]):
             raise ValueError
-        UUID(g["id"])
+        if str(UUID(g["id"])) != g["id"] or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", g["source_root_id"]):
+            raise ValueError
         safe_relative(g["relative_path"])
         if g["target_device"] != target_device or g["root_id"] != root_id or g["source_cert_sha256"] != peer_cert_sha:
             raise ValueError
@@ -381,7 +393,7 @@ def verify_grant(secret, token, target_device, root_id, peer_cert_sha, revoked):
 
 
 class DirectReceiver(ThreadingHTTPServer):
-    def __init__(self, address, *, tls_context, secret, target_device, root_id, destination_root,
+    def __init__(self, address, *, tls_context, public_key, target_device, root_id, destination_root,
                  mount_anchor, grant_active=None, mount_verified=None, on_delivered=None,
                  allow_loopback=False,peer_active=None, storage_role="CENTRAL", volume_id=None):
         ip = ipaddress.ip_address(address[0])
@@ -389,8 +401,8 @@ class DirectReceiver(ThreadingHTTPServer):
             raise DirectError("TAILNET_BIND_REQUIRED")
         if tls_context.verify_mode != ssl.CERT_REQUIRED:
             raise DirectError("MUTUAL_TLS_REQUIRED")
-        if not isinstance(secret, bytes) or len(secret) < 32:
-            raise DirectError("INVALID_SIGNING_SECRET")
+        if not isinstance(public_key, Ed25519PublicKey):
+            raise DirectError("ED25519_PUBLIC_KEY_REQUIRED")
         if not allow_loopback and not callable(grant_active):
             raise DirectError("CONTROL_PLANE_CHECK_REQUIRED")
         if not allow_loopback and not callable(mount_verified):
@@ -406,7 +418,7 @@ class DirectReceiver(ThreadingHTTPServer):
         self.storage_role, self.volume_id = storage_role, volume_id
         if not allow_loopback and storage_role=="CENTRAL" and anchor == Path(Path.home().anchor).resolve():
             raise DirectError("SYSTEM_VOLUME_DENIED")
-        self.secret, self.target_device, self.root_id = secret, target_device, root_id
+        self.public_key, self.target_device, self.root_id = public_key, target_device, root_id
         self.root, self.anchor = root, anchor
         self.grant_active = grant_active
         self.mount_verified = mount_verified
@@ -656,7 +668,7 @@ class _Handler(BaseHTTPRequestHandler):
             if not peer:
                 raise DirectError("CLIENT_CERT_REQUIRED")
             token = self.headers.get("X-RIAN-Grant", "")
-            g = verify_grant(self.server.secret, token, self.server.target_device, self.server.root_id,
+            g = verify_grant(self.server.public_key, token, self.server.target_device, self.server.root_id,
                              hashlib.sha256(peer).hexdigest(), self.server.revoked)
             if "storage_role" in g or self.server.storage_role=="COMPUTE":
                 if g.get("storage_role")!=self.server.storage_role or g.get("volume_id")!=self.server.volume_id:
@@ -789,7 +801,7 @@ class _Handler(BaseHTTPRequestHandler):
     do_GET = do_PUT = do_POST = _serve
 
 
-def send_file(*, address, tls_context, grant, source_root, relative_path, timeout=60,
+def send_file(*, public_key, address, tls_context, grant, source_root, relative_path, timeout=60,
               stop_after_chunks=None, progress=None, tailscale_binary=None,
               rate_limit_bps=None, telemetry=None, cancel_event=None,
               max_reconnects=3, retry_delay=1.0, delivery_receipt=None,
@@ -819,10 +831,10 @@ def send_file(*, address, tls_context, grant, source_root, relative_path, timeou
         raise DirectError("TAILNET_PEER_REQUIRED")
     if not ip.is_loopback and not peer_certificate:
         raise DirectError("PEER_CERTIFICATE_PIN_REQUIRED")
-    path_kind = tailnet_preflight(address, tailscale_binary=tailscale_binary)
-    raw = json.loads(_unb64(grant.split(".", 1)[0]))
-    if raw["relative_path"] != relative_path:
+    raw = signed_claims(public_key, grant)
+    if raw.get("target_endpoint") != address or raw.get("relative_path") != relative_path:
         raise DirectError("SOURCE_SCOPE_MISMATCH")
+    path_kind = tailnet_preflight(address, tailscale_binary=tailscale_binary)
     started_at = time.monotonic()
     sent_bytes = committed_bytes = resumed_bytes = reconnects = 0
     last_path_check = started_at
@@ -834,7 +846,7 @@ def send_file(*, address, tls_context, grant, source_root, relative_path, timeou
             raise DirectError("TRANSFER_CANCELLED")
         if renew and time.time() + 60 >= raw["expires"] and time.monotonic() - last_renew_check >= 5:
             refreshed = renew(raw)
-            new = json.loads(_unb64(refreshed.split(".", 1)[0]))
+            new = signed_claims(public_key, refreshed)
             if ({k:v for k,v in new.items() if k != "expires"} != {k:v for k,v in raw.items() if k != "expires"} or
                     type(new.get("expires")) is not int or not time.time() < new["expires"] <= time.time() + 900):
                 raise DirectError("RENEWAL_SCOPE_MISMATCH")
@@ -1004,7 +1016,7 @@ def send_file(*, address, tls_context, grant, source_root, relative_path, timeou
             conn.close()
 
 
-def send_batch(*, address, tls_context, source_root, files, progress=None, tailscale_binary=None,
+def send_batch(*, public_key, address, tls_context, source_root, files, progress=None, tailscale_binary=None,
                rate_limit_bps=None, telemetry=None, cancel_event=None):
     """Send individually approved files; each grant binds its preserved path."""
     if not isinstance(files, list) or not files or len(files) > 10000:
@@ -1016,13 +1028,13 @@ def send_batch(*, address, tls_context, source_root, files, progress=None, tails
     overall = hashlib.sha256()
     for item in files:
         path = str(safe_relative(item["relative_path"]))
-        result = send_file(address=address, tls_context=tls_context, grant=item["grant"],
+        result = send_file(public_key=public_key, address=address, tls_context=tls_context, grant=item["grant"],
                            source_root=source_root, relative_path=path, progress=progress,
                            tailscale_binary=tailscale_binary, rate_limit_bps=rate_limit_bps,
                            telemetry=telemetry, cancel_event=cancel_event)
         if result["state"] not in ("DELIVERED", "ALREADY_PRESENT"):
             return {"state": "PARTIAL", "files": results, "pending": path}
-        digest = json.loads(_unb64(item["grant"].split(".", 1)[0]))["sha256"]
+        digest = signed_claims(public_key, item["grant"])["sha256"]
         overall.update(path.encode("utf-8") + b"\0" + digest.encode("ascii") + b"\n")
         results.append({"relative_path": path, "state": result["state"], "sha256": digest})
     return {"state": "DELIVERED", "files": results, "manifest_sha256": overall.hexdigest()}

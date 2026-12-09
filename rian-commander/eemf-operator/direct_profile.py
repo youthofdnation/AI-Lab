@@ -11,6 +11,7 @@ import threading
 
 from storage_inventory import volume_verifier
 from direct_credentials import private_path
+from cryptography.hazmat.primitives.serialization import load_pem_public_key
 
 spec = importlib.util.spec_from_file_location("rian_direct",Path(__file__).with_name("direct-transfer.py"))
 d = importlib.util.module_from_spec(spec)
@@ -71,6 +72,9 @@ def control_client(config, bearer):
 def start(config, bearer):
     profile = config["direct_transfer"]
     ctrl = control_client(config, bearer)
+    public_key = load_pem_public_key(private_path(profile["grant_public_key_file"]).read_bytes())
+    if not isinstance(public_key, d.Ed25519PublicKey):
+        raise ValueError("ED25519_PUBLIC_KEY_REQUIRED")
     stop = threading.Event()
     receiver = None
     src = profile.get("source")
@@ -103,7 +107,7 @@ def start(config, bearer):
             delay = 2
             while not stop.is_set():
                 try:
-                    d.run_source_once(ctrl,src["roots"],tls,tailscale_binary=src["tailscale_binary"],
+                    d.run_source_once(ctrl,src["roots"],tls,public_key=public_key,source_device=config["device_id"],tailscale_binary=src["tailscale_binary"],
                                       peers=src["peers"],bytes_per_second=limit,releases=src.get("releases"),peer_active=check_peer,cancel_event=stop,
                                       source_verified=source_verified)
                     delay = 2
@@ -120,7 +124,7 @@ def start(config, bearer):
         if not verify(mount):
             raise ValueError("EXTERNAL_MOUNT_NOT_VERIFIED")
         receiver = d.DirectReceiver((dst["address"],dst["port"]),tls_context=tls_server,
-            secret=bytes.fromhex(private_path(dst["verification_key_file"]).read_text().strip()),
+            public_key=public_key,
             target_device=config["device_id"],root_id=dst["root_id"],destination_root=dst["root"],
             mount_anchor=mount,mount_verified=verify,storage_role=role,volume_id=dst["volume_id"],grant_active=ctrl.active,on_delivered=ctrl.delivered,peer_active=revocation_check(dst))
         threading.Thread(target=receiver.serve_forever,daemon=True).start()

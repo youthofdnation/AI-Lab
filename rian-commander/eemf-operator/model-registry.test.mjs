@@ -49,7 +49,7 @@ test('SALPION API and Commander transfer two checkpoint versions and an executio
   const other={...project,client_ref:'b'.repeat(32),project:'other',token_sha256:sha(tokens.second),releases:[]};
   const env={RIAN_STAGE_API_ENABLED:'1',RIAN_STAGE_JOBS_ENABLED:'1',RIAN_STAGE_TRANSFER_ENABLED:'1',RIAN_STAGE_DIRECT_ENABLED:'1',
     RIAN_STAGE_PRINCIPALS_JSON:JSON.stringify(principals),RIAN_STAGE_DEVICES_JSON:JSON.stringify(devices),
-    RIAN_STAGE_TRANSFER_PAIRS_JSON:JSON.stringify(pairs),RIAN_STAGE_DIRECT_SECRET_HEX:seed.secret,
+    RIAN_STAGE_TRANSFER_PAIRS_JSON:JSON.stringify(pairs),
     RIAN_STAGE_DIRECT_ROUTES_JSON:JSON.stringify(pairs.map(p=>({...p,sourceRootId:p.sourceDeviceId,targetRootId:p.targetDeviceId,
       sourceCertSha256:seed.cert,targetEndpoint:'https://100.64.0.1:18443'}))),RIAN_STAGE_PUBLIC_URL:'https://stage.example.test',
     RIAN_STAGE_FORM_SECRET:token(),RIAN_STAGE_APPROVAL_SECRET:token(),RIAN_STAGE_APPROVERS_JSON:JSON.stringify(['owner','other'].map((ownerId,i)=>({
@@ -64,7 +64,7 @@ test('SALPION API and Commander transfer two checkpoint versions and an executio
   const url='http://127.0.0.1:'+service.server.address().port,endpoint=url+'/v2/registry/mcp';
   const client=(key,scope='demo')=>new CommanderModelClient({endpoint,token:tokens[key],project:scope,allowLoopbackTest:true});
   const salpion=client('client'),second=client('second','other'),owner=service.transferDirectory.authenticate('Bearer '+tokens.owner);
-  write({url,compute:tokens.compute,central:tokens.central,native:tokens.native});
+  write({url,publicKey:direct.publicKey(),compute:tokens.compute,central:tokens.central,native:tokens.native});
   const peer=async(op,source,version)=>{write({op,source,version});return read();};
   const rpc=(path,key,body)=>fetch(url+path,{method:'POST',headers:{authorization:'Bearer '+tokens[key],'content-type':'application/json'},
     body:JSON.stringify(body)});
@@ -124,7 +124,7 @@ test('SALPION API and Commander transfer two checkpoint versions and an executio
   const agent=id=>service.transferDirectory.authenticate('Bearer '+tokens[id]);
   const sending=direct.next(agent('central'));
   assert.equal(direct.active({actor:agent('compute'),id:sending.request_id}).active,true);
-  const reopen=projects=>new DirectTransferControl({store,directory:service.transferDirectory,secret:Buffer.from(seed.secret,'hex'),
+  const reopen=projects=>new DirectTransferControl({store,directory:service.transferDirectory,
     routes:JSON.parse(env.RIAN_STAGE_DIRECT_ROUTES_JSON),registry:projects?new ModelRegistry({store,directory:service.transferDirectory,projects}):null});
   for(const reopened of [reopen(null),reopen([{...project,releases:project.releases.map(r=>({...r,rights_ref:null}))}]),
                         reopen([{...project,releases:project.releases.map(r=>({...r,rights_ref:'different-authorization'}))}]),

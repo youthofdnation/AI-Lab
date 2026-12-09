@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
 from cryptography.x509.oid import NameOID
 
 spec = importlib.util.spec_from_file_location("direct_transfer", Path(__file__).with_name("direct-transfer.py"))
@@ -35,6 +35,76 @@ def cert(name, key, issuer, issuer_key, *, server=False):
     if server:
         builder = builder.add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
     return builder.sign(issuer_key, hashes.SHA256())
+
+
+def issue_grant(key, claims):
+    raw = json.dumps(claims, separators=(",", ":")).encode("utf-8")
+    return direct._b64(raw) + "." + direct._b64(key.sign(raw))
+
+
+class GrantSignatureTest(unittest.TestCase):
+    def setUp(self):
+        self.key = ed25519.Ed25519PrivateKey.generate()
+        self.public = self.key.public_key()
+        self.claims = dict(id=str(uuid4()), source_device="source", target_device="target",
+                           source_root_id="research", root_id="inbox", target_endpoint="https://100.64.0.2:38443",
+                           relative_path="probe.bin", size=4352, sha256="b"*64,
+                           source_cert_sha256="a"*64, expires=int(time.time()) + 300)
+        self.token = issue_grant(self.key, self.claims)
+
+    def verify(self, token, **scope):
+        args = dict(target_device="target", root_id="inbox", peer_cert_sha="a"*64, revoked=set())
+        args.update(scope)
+        return direct.verify_grant(self.public, token, **args)
+
+    def test_authentic_scope_and_canonical_encoding(self):
+        self.assertEqual(self.verify(self.token), self.claims)
+        for token in (self.token + "=", self.token + ".", self.token[:-5],
+                      issue_grant(ed25519.Ed25519PrivateKey.generate(), self.claims)):
+            with self.assertRaises(direct.DirectError):
+                self.verify(token)
+
+    def test_every_bound_field_is_signed(self):
+        for name, value in self.claims.items():
+            with self.subTest(field=name):
+                raw = json.dumps(dict(self.claims, **{name: value+1 if type(value) is int else value+"x"})).encode()
+                with self.assertRaises(direct.DirectError):
+                    self.verify(direct._b64(raw) + "." + self.token.split(".")[1])
+
+    def test_expiry_revocation_recipient_and_peer(self):
+        for scope in (dict(target_device="other"), dict(root_id="other"), dict(peer_cert_sha="f"*64),
+                      dict(revoked={self.claims["id"]})):
+            with self.assertRaises(direct.DirectError):
+                self.verify(self.token, **scope)
+        for change in (dict(expires=int(time.time())-1), dict(relative_path="../private"),
+                       dict(source_root_id="../root"), dict(expires=int(time.time())+3600)):
+            with self.assertRaises(direct.DirectError):
+                self.verify(issue_grant(self.key, dict(self.claims, **change)))
+
+    def test_source_rejects_task_outside_signed_scope(self):
+        task = dict(kind="direct_send", request_id=self.claims["id"], source_root_id="research",
+                    source_path="probe.bin", target_endpoint=self.claims["target_endpoint"], grant=self.token)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("probe.bin", "other.bin"):
+                (root / name).touch()
+            roots = {"research": root, "other": root}
+            for change, device in (({}, "other"), (dict(request_id=str(uuid4())), "source"),
+                                   (dict(source_root_id="other"), "source"), (dict(source_path="other.bin"), "source"),
+                                   (dict(target_endpoint="https://100.64.0.3:38443"), "source")):
+                with self.subTest(change=change, device=device), self.assertRaisesRegex(direct.DirectError, "SOURCE_SCOPE_MISMATCH"):
+                    direct._source_task(None, dict(task, **change), roots, None, None, None, 0,
+                                        None, None, None, None, self.public, device)
+
+    def test_node_signature_verifies_in_python(self):
+        import subprocess
+        script = 'const c=require("node:crypto"),k=c.generateKeyPairSync("ed25519");' + (
+            'const b=Buffer.from(process.argv[1]);console.log(JSON.stringify(['
+            'k.publicKey.export({format:"pem",type:"spki"}),b.toString("base64url")+"."+'
+            'c.sign(null,b,k.privateKey).toString("base64url")]))')
+        pem, token = json.loads(subprocess.check_output(["node","-e",script,json.dumps(self.claims)]))
+        self.public = serialization.load_pem_public_key(pem.encode())
+        self.assertEqual(self.verify(token), self.claims)
 
 
 class DirectTransferTest(unittest.TestCase):
@@ -62,15 +132,17 @@ class DirectTransferTest(unittest.TestCase):
             (base / (name + ".key")).write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                                                        serialization.NoEncryption()))
             certs[name] = issued
+        self.server_sha = hashlib.sha256(certs["server"].public_bytes(serialization.Encoding.DER)).hexdigest()
         self.client_sha = hashlib.sha256(certs["client"].public_bytes(serialization.Encoding.DER)).hexdigest()
         server_tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=str(base / "ca.pem"))
         server_tls.load_cert_chain(base / "server.pem", base / "server.key")
         server_tls.verify_mode = ssl.CERT_REQUIRED
         self.client_tls = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=str(base / "ca.pem"))
         self.client_tls.load_cert_chain(base / "client.pem", base / "client.key")
-        self.secret = os.urandom(32)
+        self.signer = ed25519.Ed25519PrivateKey.generate()
+        self.public_key = self.signer.public_key()
         anchor = Path(self.tmp.name).anchor
-        self.server = direct.DirectReceiver(("127.0.0.1", 0), tls_context=server_tls, secret=self.secret,
+        self.server = direct.DirectReceiver(("127.0.0.1", 0), tls_context=server_tls, public_key=self.public_key,
                                             target_device="eem", root_id="external-1", destination_root=self.dest,
                                             mount_anchor=anchor, allow_loopback=True)
         self.server_tls = server_tls
@@ -82,10 +154,10 @@ class DirectTransferTest(unittest.TestCase):
 
     def grant(self, relative, *, expires=None):
         path = self.source / relative
-        claims = {"id": str(uuid4()), "source_device": "mac", "target_device": "eem", "root_id": "external-1",
+        claims = {"target_endpoint": self.url, "source_root_id": "research", "id": str(uuid4()), "source_device": "mac", "target_device": "eem", "root_id": "external-1",
                   "relative_path": relative, "size": path.stat().st_size, "sha256": direct.file_sha(path),
                   "expires": expires or int(time.time()) + 600, "source_cert_sha256": self.client_sha}
-        return direct.issue_grant(self.secret, claims), claims
+        return issue_grant(self.signer, claims), claims
 
     def test_resume_scope_revocation_and_no_overwrite(self):
         relative = "Project/model.bin"
@@ -95,18 +167,18 @@ class DirectTransferTest(unittest.TestCase):
             stream.write(os.urandom(direct.CHUNK * 2 + 37))
         grant, claims = self.grant(relative)
         args = dict(address=self.url, tls_context=self.client_tls, grant=grant, source_root=self.source, relative_path=relative)
-        interrupted = direct.send_file(**args, stop_after_chunks=1)
+        interrupted = direct.send_file(public_key=self.public_key, **args, stop_after_chunks=1)
         self.assertEqual(interrupted, {"state": "INTERRUPTED", "next": 1})
         part = self.dest / ".rian-direct-incomplete" / (claims["id"] + ".part")
         with open(part, "ab") as stream:
             stream.write(b"uncommitted-tail")
-        self.assertEqual(direct.send_file(**args)["state"], "DELIVERED")
+        self.assertEqual(direct.send_file(public_key=self.public_key, **args)["state"], "DELIVERED")
         self.assertEqual(direct.file_sha(path), direct.file_sha(self.dest / relative))
-        self.assertEqual(direct.send_file(**args)["state"], "ALREADY_PRESENT")
+        self.assertEqual(direct.send_file(public_key=self.public_key, **args)["state"], "ALREADY_PRESENT")
         self.assertEqual(direct.file_sha(path), claims["sha256"])
         self.server.revoked.add(claims["id"])
         with self.assertRaises(direct.DirectError):
-            direct.send_file(**args)
+            direct.send_file(public_key=self.public_key, **args)
         self.assertEqual(direct.file_sha(self.dest / relative), claims["sha256"])
 
     def test_device_enrollment_and_hot_revocation(self):
@@ -145,7 +217,7 @@ class DirectTransferTest(unittest.TestCase):
         _, claims = self.grant(src.name)
         old = dict(claims,entry_type="file",destination_path="project/v1/weights.bin")
         def send(g,progress=None):
-            return direct.send_file(address=self.url,tls_context=self.client_tls,grant=direct.issue_grant(self.secret,g),
+            return direct.send_file(public_key=self.public_key, address=self.url,tls_context=self.client_tls,grant=issue_grant(self.signer,g),
                                     source_root=self.source,relative_path=src.name,progress=progress)
         self.assertEqual(send(old)["state"],"DELIVERED")
         new = dict(old,id=str(uuid4()),destination_path="project/v2/weights.bin",reuse_id=old["id"])
@@ -162,10 +234,10 @@ class DirectTransferTest(unittest.TestCase):
         entries = direct.inspect_release(self.source, "project", approved, ["project/empty"])
         self.assertEqual([e["path"] for e in entries], ["project", "project/empty", "project/zero.bin"])
         for entry in entries:
-            claims = {"id":str(uuid4()), "source_device":"mac","target_device":"eem","root_id":"external-1",
+            claims = {"target_endpoint":self.url,"source_root_id":"research", "id":str(uuid4()), "source_device":"mac","target_device":"eem","root_id":"external-1",
                       "relative_path":entry["path"],"entry_type":entry["type"],"size":entry["size"],
                       "sha256":entry["sha256"],"expires":int(time.time())+600,"source_cert_sha256":self.client_sha}
-            direct.send_file(address=self.url,tls_context=self.client_tls,grant=direct.issue_grant(self.secret,claims),
+            direct.send_file(public_key=self.public_key, address=self.url,tls_context=self.client_tls,grant=issue_grant(self.signer,claims),
                              source_root=self.source,relative_path=entry["path"])
         self.assertTrue((self.dest / "project/empty").is_dir())
         self.assertEqual((self.dest / "project/zero.bin").read_bytes(),b"")
@@ -181,13 +253,13 @@ class DirectTransferTest(unittest.TestCase):
         args=dict(address=self.url,tls_context=self.client_tls,grant=token,source_root=self.source,relative_path=path.name)
         with patch.object(direct.shutil,"disk_usage",return_value=SimpleNamespace(free=1)):
             with self.assertRaisesRegex(direct.DirectError,"INSUFFICIENT_SPACE"):
-                direct.send_file(**args)
-        direct.send_file(**args,stop_after_chunks=1)
+                direct.send_file(public_key=self.public_key, **args)
+        direct.send_file(public_key=self.public_key, **args,stop_after_chunks=1)
         partial=self.dest / ".rian-direct-incomplete" / (g["id"]+".part")
         with partial.open("r+b") as f:
             b=f.read(1); f.seek(0); f.write(bytes([b[0]^1]))
         self.assertFalse((self.dest/path.name).exists())
-        self.assertEqual(direct.send_file(**args)["state"],"DELIVERED")
+        self.assertEqual(direct.send_file(public_key=self.public_key, **args)["state"],"DELIVERED")
         self.assertEqual(direct.file_sha(self.dest / path.name),g["sha256"])
 
     def test_existing_different_file_is_preserved(self):
@@ -195,7 +267,7 @@ class DirectTransferTest(unittest.TestCase):
         (self.dest / "conflict.bin").write_bytes(b"preexisting-other")
         grant, _ = self.grant("conflict.bin")
         with self.assertRaises(direct.DirectError):
-            direct.send_file(address=self.url, tls_context=self.client_tls, grant=grant,
+            direct.send_file(public_key=self.public_key, address=self.url, tls_context=self.client_tls, grant=grant,
                              source_root=self.source, relative_path="conflict.bin")
         self.assertEqual((self.dest / "conflict.bin").read_bytes(), b"preexisting-other")
 
@@ -206,7 +278,7 @@ class DirectTransferTest(unittest.TestCase):
         (self.source / "tiny.bin").write_bytes(b"test")
         grant, _ = self.grant("tiny.bin", expires=int(time.time()) - 1)
         with self.assertRaises(direct.DirectError):
-            direct.send_file(address=self.url, tls_context=self.client_tls, grant=grant,
+            direct.send_file(public_key=self.public_key, address=self.url, tls_context=self.client_tls, grant=grant,
                              source_root=self.source, relative_path="tiny.bin")
         self.assertFalse((self.dest / "tiny.bin").exists())
 
@@ -220,7 +292,7 @@ class DirectTransferTest(unittest.TestCase):
                          ["Research/sub/a.bin", "Research/sub/b.bin"])
         items = [{"relative_path": m["relative_path"], "grant": self.grant(m["relative_path"])[0]}
                  for m in manifest]
-        result = direct.send_batch(address=self.url, tls_context=self.client_tls, source_root=self.source, files=items)
+        result = direct.send_batch(public_key=self.public_key, address=self.url, tls_context=self.client_tls, source_root=self.source, files=items)
         self.assertEqual(result["state"], "DELIVERED")
         self.assertEqual((self.dest / "Research" / "sub" / "a.bin").read_bytes(), b"first")
         self.assertEqual((self.dest / "Research" / "sub" / "b.bin").read_bytes(), b"second")
@@ -231,13 +303,13 @@ class DirectTransferTest(unittest.TestCase):
         grant, claims = self.grant("paused.bin")
         args = dict(address=self.url, tls_context=self.client_tls, grant=grant,
                     source_root=self.source, relative_path="paused.bin")
-        self.assertEqual(direct.send_file(**args, stop_after_chunks=1)["state"], "INTERRUPTED")
+        self.assertEqual(direct.send_file(public_key=self.public_key, **args, stop_after_chunks=1)["state"], "INTERRUPTED")
         self.server.grant_active = lambda _id, _grant_sha: False
         with self.assertRaises(direct.DirectError):
-            direct.send_file(**args)
+            direct.send_file(public_key=self.public_key, **args)
         self.assertFalse((self.dest / "paused.bin").exists())
         self.server.grant_active = lambda _id, _grant_sha: True
-        self.assertEqual(direct.send_file(**args)["state"], "DELIVERED")
+        self.assertEqual(direct.send_file(public_key=self.public_key, **args)["state"], "DELIVERED")
         self.assertEqual(direct.file_sha(self.dest / "paused.bin"), claims["sha256"])
 
     def test_control_task_runner_sends_only_manifest_and_progress(self):
@@ -263,10 +335,10 @@ class DirectTransferTest(unittest.TestCase):
 
         self_url = self.url
         control = Control()
-        self.assertEqual(direct.run_source_once(control, {"research": self.source}, self.client_tls)["state"],
+        self.assertEqual(direct.run_source_once(control, {"research": self.source}, self.client_tls, public_key=self.public_key, source_device="mac")["state"],
                          "AWAITING_APPROVAL")
         self.assertEqual(control.posted[0][1], {"size_bytes": 1024, "sha256": claims["sha256"]})
-        self.assertEqual(direct.run_source_once(control, {"research": self.source}, self.client_tls)["state"],
+        self.assertEqual(direct.run_source_once(control, {"research": self.source}, self.client_tls, public_key=self.public_key, source_device="mac")["state"],
                          "DELIVERED")
         self.assertTrue(any(route.endswith("/progress") for route, _ in control.posted))
         self.assertEqual(direct.file_sha(self.dest / relative), claims["sha256"])
@@ -307,7 +379,7 @@ class DirectTransferTest(unittest.TestCase):
             return original(handler, code, obj)
 
         with patch.object(direct._Handler, "_reply", lose_reply):
-            result = direct.send_file(**args, telemetry=events.append)
+            result = direct.send_file(public_key=self.public_key, **args, telemetry=events.append)
         self.assertEqual(result["state"], "DELIVERED")
         self.assertEqual(direct.file_sha(self.dest / "fault.bin"), claims["sha256"])
         self.assertEqual(events[-1]["reconnects"], 1)
@@ -319,9 +391,9 @@ class DirectTransferTest(unittest.TestCase):
         def source_guard():
             checked.append(True)
         with patch.object(direct, "LOCAL_VERIFY_WINDOW", direct.CHUNK):
-            partial = direct.send_file(**args, stop_after_chunks=3)
+            partial = direct.send_file(public_key=self.public_key, **args, stop_after_chunks=3)
             self.assertEqual(partial["next"], 3)
-            result = direct.send_file(**args, source_verified=source_guard)
+            result = direct.send_file(public_key=self.public_key, **args, source_verified=source_guard)
         self.assertEqual(result["state"], "DELIVERED")
         # Three resume windows, the last chunk, and four commit windows.
         self.assertGreaterEqual(len(checked), 8)
@@ -331,7 +403,7 @@ class DirectTransferTest(unittest.TestCase):
         args, _ = self.file_args(37)
         with patch.object(direct.http.client.HTTPSConnection, "request", side_effect=ConnectionResetError) as calls:
             with self.assertRaisesRegex(direct.DirectError, "RECONNECT_LIMIT_REACHED"):
-                direct.send_file(**args, max_reconnects=2)
+                direct.send_file(public_key=self.public_key, **args, max_reconnects=2)
         self.assertEqual(calls.call_count, 3)
         self.assertFalse((self.dest / "fault.bin").exists())
 
@@ -353,7 +425,7 @@ class DirectTransferTest(unittest.TestCase):
         receipt = lambda: {"request_id": claims["id"], "state": "DELIVERED" if delivered else "TRANSFERRING",
                            "sha256": claims["sha256"], "size_bytes": claims["size"], "target_device": "eem"}
         with patch.object(direct._Handler, "_reply", lose_final):
-            result = direct.send_file(**args, delivery_receipt=receipt)
+            result = direct.send_file(public_key=self.public_key, **args, delivery_receipt=receipt)
         self.assertEqual(result["confirmed_by"], "CONTROL_PLANE_RECEIPT")
         self.assertFalse(self.server.grant_active())
         self.assertEqual(len(delivered), 1)
@@ -369,11 +441,11 @@ class DirectTransferTest(unittest.TestCase):
 
         with patch.object(direct.shutil, "disk_usage", side_effect=space):
             with self.assertRaisesRegex(direct.DirectError, "INSUFFICIENT_SPACE"):
-                direct.send_file(**args)
+                direct.send_file(public_key=self.public_key, **args)
         self.assertFalse((self.dest / "fault.bin").exists())
         journal = self.dest / ".rian-direct-incomplete" / (claims["id"] + ".json")
         self.assertEqual(json.loads(journal.read_text())["next"], 1)
-        self.assertEqual(direct.send_file(**args)["state"], "DELIVERED")
+        self.assertEqual(direct.send_file(public_key=self.public_key, **args)["state"], "DELIVERED")
 
     def test_corruption_after_resume_scan_is_never_published(self):
         args, claims = self.file_args()
@@ -383,25 +455,25 @@ class DirectTransferTest(unittest.TestCase):
                 with part.open("r+b") as stream:
                     stream.write(b"damaged")
         with self.assertRaisesRegex(direct.DirectError, "FULL_FILE_HASH_MISMATCH"):
-            direct.send_file(**args, progress=damage)
+            direct.send_file(public_key=self.public_key, **args, progress=damage)
         self.assertFalse((self.dest / "fault.bin").exists())
         self.assertEqual(direct.file_sha(self.source / "fault.bin"), claims["sha256"])
 
     def test_renewal_preserves_exact_scope_and_pin_is_enforced(self):
         args, claims = self.file_args(37)
         claims["expires"] = int(time.time()) + 30
-        args["grant"] = direct.issue_grant(self.secret, claims)
+        args["grant"] = issue_grant(self.signer, claims)
         renewed = []
         def renew(old):
             renewed.append(True)
-            return direct.issue_grant(self.secret, dict(old, expires=int(time.time()) + 600))
-        self.assertEqual(direct.send_file(**args, renew=renew)["state"], "DELIVERED")
+            return issue_grant(self.signer, dict(old, expires=int(time.time()) + 600))
+        self.assertEqual(direct.send_file(public_key=self.public_key, **args, renew=renew)["state"], "DELIVERED")
         self.assertEqual(len(renewed), 1)
         with self.assertRaisesRegex(direct.DirectError, "RENEWAL_SCOPE_MISMATCH"):
-            direct.send_file(**args, renew=lambda old: direct.issue_grant(self.secret,
+            direct.send_file(public_key=self.public_key, **args, renew=lambda old: issue_grant(self.signer,
                 dict(old, relative_path="different.bin", expires=int(time.time()) + 600)))
         with self.assertRaisesRegex(direct.DirectError, "PEER_CERTIFICATE_MISMATCH"):
-            direct.send_file(**args, renew=renew, peer_certificate="0" * 64)
+            direct.send_file(public_key=self.public_key, **args, renew=renew, peer_certificate="0" * 64)
 
     def test_revocation_during_final_hash_prevents_atomic_commit(self):
         args, _ = self.file_args(37)
@@ -415,7 +487,7 @@ class DirectTransferTest(unittest.TestCase):
 
         with patch.object(direct._Handler, "_verify_window", revoke_at_hash):
             with self.assertRaisesRegex(direct.DirectError, "GRANT_REVOKED"):
-                direct.send_file(**args)
+                direct.send_file(public_key=self.public_key, **args)
         self.assertFalse((self.dest / "fault.bin").exists())
 
     def test_expiry_during_final_hash_prevents_atomic_commit(self):
@@ -432,14 +504,14 @@ class DirectTransferTest(unittest.TestCase):
         with patch.object(direct._Handler, "_verify_window", expire_at_hash), patch.object(
                 direct.time, "time", side_effect=lambda: claims["expires"] + 1 if expired[0] else real_time()):
             with self.assertRaisesRegex(direct.DirectError, "GRANT_DENIED"):
-                direct.send_file(**args)
+                direct.send_file(public_key=self.public_key, **args)
         self.assertFalse((self.dest / "fault.bin").exists())
 
     def test_rate_limit_telemetry_and_cancel(self):
         args, claims = self.file_args(1024 * 1024)
         events = []
         start = time.monotonic()
-        direct.send_file(**args, rate_limit_bps=2 * 1024**2, telemetry=events.append)
+        direct.send_file(public_key=self.public_key, **args, rate_limit_bps=2 * 1024**2, telemetry=events.append)
         self.assertGreaterEqual(time.monotonic() - start, 0.48)
         self.assertEqual(events[-1]["committed_bytes"], claims["size"])
         self.assertEqual(events[-1]["eta_seconds"], 0)
@@ -447,23 +519,23 @@ class DirectTransferTest(unittest.TestCase):
         cancel = threading.Event()
         cancel.set()
         with self.assertRaisesRegex(direct.DirectError, "TRANSFER_CANCELLED"):
-            direct.send_file(**args, cancel_event=cancel)
+            direct.send_file(public_key=self.public_key, **args, cancel_event=cancel)
 
     def test_receiver_restart_resumes_durable_checkpoint(self):
         args, claims = self.file_args()
-        direct.send_file(**args, stop_after_chunks=1)
+        direct.send_file(public_key=self.public_key, **args, stop_after_chunks=1)
         old = self.server
         tls_context = old.socket.context
         old.shutdown()
         old.server_close()
         self.server = direct.DirectReceiver(("127.0.0.1", 0), tls_context=tls_context,
-            secret=self.secret, target_device="eem", root_id="external-1", destination_root=self.dest,
+            public_key=self.public_key, target_device="eem", root_id="external-1", destination_root=self.dest,
             mount_anchor=self.dest.anchor, allow_loopback=True)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         args["address"] = "https://127.0.0.1:" + str(self.server.server_address[1])
-        self.assertEqual(direct.send_file(**args)["state"], "DELIVERED")
+        self.assertEqual(direct.send_file(public_key=self.public_key, **args)["state"], "DELIVERED")
         self.assertEqual(direct.file_sha(self.dest / "fault.bin"), claims["sha256"])
 
     @unittest.skipUnless(os.environ.get("RIAN_DIRECT_BENCHMARK_MIB"), "opt-in synthetic benchmark")
@@ -478,7 +550,7 @@ class DirectTransferTest(unittest.TestCase):
         grant, claims = self.grant("synthetic.bin")
         wall, cpu = time.perf_counter(), time.process_time()
         rates = []
-        result = direct.send_file(address=self.url, tls_context=self.client_tls, grant=grant,
+        result = direct.send_file(public_key=self.public_key, address=self.url, tls_context=self.client_tls, grant=grant,
                                   source_root=self.source, relative_path="synthetic.bin",
                                   progress=lambda _i, n, seconds: rates.append(n / seconds / 1024**2))
         seconds, cpu_seconds = time.perf_counter() - wall, time.process_time() - cpu

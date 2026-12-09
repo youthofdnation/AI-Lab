@@ -33,8 +33,9 @@ def run():
             mount=fixture.source.anchor
             volume=next(v for v in inventory()["volumes"] if any(Path(m)==Path(mount) for m in v["mounts"]))
             native={"device":socket.gethostname(),"volume_id":volume["id"],"root":"native","role":"COMPUTE"}
-        reply({"cert":fixture.client_sha,"secret":fixture.secret.hex(),"native":native})
+        reply({"cert":fixture.client_sha,"native":native})
         config=json.loads(input())
+        fixture.server.public_key = suite.serialization.load_pem_public_key(config["publicKey"].encode())
         endpoints={n:d.ControlClient(config["url"],config[n],allow_test_loopback=True) for n in ("compute","central")}
         shared=b"synthetic repeated shard"
         for version in ("v1","v2"):
@@ -71,10 +72,7 @@ def run():
             server.on_delivered=endpoints[dst].delivered
             source=endpoints[src]
             def call(method,path,data=None):
-                response=source.request(method,path,data)
-                if response.get("kind")=="direct_send":
-                    response["target_endpoint"]=fixture.url  # substitute loopback only inside the fixture
-                return response
+                return source.request(method,path,data)
             if task["op"]=="observe":
                 with patch.object(registry_agent,"gpu_sample",return_value=("Synthetic GPU",0)):
                     report=registry_agent.observe({"root_path":str(source_root),"mount":str(source_root.parent),
@@ -91,10 +89,17 @@ def run():
                 if method=="PUT" and path.startswith("/direct/v1/"):
                     writes.append(len(body))
                 return original(conn,method,path,body,headers or {},**kwargs)
-            with patch.object(d.http.client.HTTPSConnection,"request",monitor):
+            def test_connection(_host, _port=None, **kwargs):
+                if _host != "100.64.0.1":
+                    return original_connection(_host, _port, **kwargs)
+                return original_connection("127.0.0.1", fixture.server.server_port, **kwargs)
+            original_connection=d.http.client.HTTPSConnection
+            with patch.object(d.http.client.HTTPSConnection,"request",monitor), patch.object(
+                    d.http.client,"HTTPSConnection",side_effect=test_connection), patch.object(
+                    d,"tailnet_preflight",return_value="DIRECT"):
                 for _ in range(8):
                     received=d.run_source_once(type("Local",(),{"request":staticmethod(call)})(),{src:str(source_root)},fixture.client_tls,
-                        releases=local,source_verified=lambda root,role,volume:root==src and volume==src+"-vol" and role==("COMPUTE" if src=="compute" else "CENTRAL"))
+                        public_key=server.public_key,source_device=src,peers={"https://100.64.0.1:18443":fixture.server_sha},releases=local,source_verified=lambda root,role,volume:root==src and volume==src+"-vol" and role==("COMPUTE" if src=="compute" else "CENTRAL"))
                     if received.get("state")=="IDLE":
                         break
             dest=server.root/"demo"/"model"/version/version

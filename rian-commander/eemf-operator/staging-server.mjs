@@ -66,8 +66,6 @@ export function stagingConfigFromEnv(env){
   }
   if(directEnabled){
     cfg.directOnly=directOnly;
-    if(!/^[a-f0-9]{64}$/.test(env.RIAN_STAGE_DIRECT_SECRET_HEX||''))throw Error('INVALID_DIRECT_SECRET');
-    cfg.directSecret=Buffer.from(env.RIAN_STAGE_DIRECT_SECRET_HEX,'hex');
     cfg.directRoutes=parseJson(env.RIAN_STAGE_DIRECT_ROUTES_JSON,'DIRECT_ROUTES');
     if(!Array.isArray(cfg.directRoutes)||(!directOnly&&!cfg.directRoutes.length)||cfg.directRoutes.length>20)
       throw Error('INVALID_DIRECT_ROUTE_CONFIG');
@@ -115,7 +113,7 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     artifactHandler=createStagingArtifactHandler({directory,broker,intentOnly:config.transferEnabled});
   }
   if(config.directEnabled)direct=new DirectTransferControl({store,directory,routes:config.directRoutes,
-    secret:config.directSecret,clock,registry:config.modelProjects?new ModelRegistry({store,directory,projects:config.modelProjects,clock}):null});
+    clock,registry:config.modelProjects?new ModelRegistry({store,directory,projects:config.modelProjects,clock}):null});
   if(intents||direct)transferHandler=createTransferHandler({directory,intents,direct,publicOrigin:config.publicOrigin});
   let recovery=null;
   if(config.jobsEnabled){
@@ -136,6 +134,11 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     if(req.method==='GET'&&req.url==='/health'){
       res.writeHead(200,{'content-type':'application/json'});
       res.end(JSON.stringify({ok:true,app:'rian-commander-staging',durable:true,apiEnabled:!!artifactHandler,jobsEnabled:!!jobHandler}));
+      return;
+    }
+    if(direct&&req.method==='GET'&&req.url==='/v2/direct-grant-public-key'){
+      res.writeHead(200,{'content-type':'application/x-pem-file'});
+      res.end(direct.publicKey());
       return;
     }
     const url=req.url||'';
