@@ -90,7 +90,11 @@ def start(config, bearer):
                 raise ValueError("APPROVED_PROJECT_ROOT_REQUIRED")
         attestations = {}
         def source_verified(root_id,role,volume_id):
-            spec = src.get("volume_roots",{}).get(root_id,{})
+            spec = src.get("volume_roots",{}).get(root_id)
+            if spec is None:
+                return role is None and volume_id is None
+            if role is None and volume_id is None:
+                role, volume_id = spec.get("role"), spec.get("volume_id")
             if role not in ("CENTRAL","COMPUTE") or spec.get("role")!=role or spec.get("volume_id")!=volume_id:
                 return False
             try:

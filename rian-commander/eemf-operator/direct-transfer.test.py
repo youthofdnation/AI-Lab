@@ -96,6 +96,13 @@ class GrantSignatureTest(unittest.TestCase):
                     direct._source_task(None, dict(task, **change), roots, None, None, None, 0,
                                         None, None, None, None, self.public, device)
 
+    def test_local_volume_guard_runs_before_inspecting_an_ordinary_file(self):
+        task = dict(kind="direct_inspect", request_id=self.claims["id"], source_root_id="research",
+                    source_path="probe.bin")
+        with self.assertRaisesRegex(direct.DirectError, "EXTERNAL_MOUNT_ATTESTATION_FAILED"):
+            direct._source_task(None, task, {"research": "."}, None, None, None, 0, None,
+                                None, lambda *_: False, None, self.public, "source")
+
     def test_node_signature_verifies_in_python(self):
         import subprocess
         script = 'const c=require("node:crypto"),k=c.generateKeyPairSync("ed25519");' + (

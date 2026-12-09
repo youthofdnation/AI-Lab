@@ -111,9 +111,12 @@ def _source_task(control,task,source_roots,tls_context,tailscale_binary,peers,by
     if not isinstance(source_roots, dict) or root_id not in source_roots:
         raise DirectError("SOURCE_ROOT_NOT_APPROVED")
     def verify_source():
-        if "source_role" in task or "source_volume_id" in task:
-            if not source_verified or not source_verified(root_id,task.get("source_role"),task.get("source_volume_id")):
+        role, volume = task.get("source_role"), task.get("source_volume_id")
+        if source_verified is not None:
+            if not source_verified(root_id, role, volume):
                 raise DirectError("EXTERNAL_MOUNT_ATTESTATION_FAILED")
+        elif role is not None or volume is not None:
+            raise DirectError("EXTERNAL_MOUNT_ATTESTATION_FAILED")
     def local_release(tag):
         record = (releases or {}).get(root_id, {}).get(tag["project"], {}).get(tag["version"])
         if isinstance(record,dict) and "models" in record:
