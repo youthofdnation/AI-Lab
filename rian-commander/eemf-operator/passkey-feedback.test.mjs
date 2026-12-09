@@ -1,0 +1,84 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {runInNewContext} from 'node:vm';
+import {setImmediate as settle} from 'node:timers/promises';
+
+const client=readFileSync(new URL('./owner-center-client.js',import.meta.url),'utf8');
+const key=id=>({id,id_suffix:id.slice(-8),created_at:1796778000});
+
+async function openPage({keys=[],register,verify}={}){
+  const state={passkeys:keys,requests:[],pending_jobs:[],grants:[],jobs:[],audit:[],auth_method:'password'};
+  const notice={textContent:'',setAttribute(){}};
+  const receipt={textContent:''};
+  const listeners={};
+  const button={dataset:{action:'register'},isConnected:true,closest(){return this;}};
+  const center={innerHTML:'',querySelector:selector=>selector.startsWith('button')?button:null,
+    addEventListener:(name,fn)=>{listeners[name]=fn;}};
+  const document={hidden:false,getElementById:id=>({center,notice,'passkey-receipt':receipt})[id],
+    addEventListener:(name,fn)=>{listeners[name]=fn;}};
+  const webauthn={browserSupportsWebAuthn:()=>true,startRegistration:register};
+  const fetch=async url=>{
+    let result;
+    if(url.endsWith('/api/state'))result=structuredClone(state);
+    else if(url.endsWith('/register/options'))result={challenge_id:'example',optionsJSON:{}};
+    else if(url.endsWith('/register/verify'))result=await verify(state);
+    else throw Error('Unexpected request '+url);
+    return {status:200,ok:true,json:async()=>result};
+  };
+  runInNewContext(client,{document,window:{SimpleWebAuthnBrowser:webauthn},fetch,
+    setInterval:fn=>{listeners.poll=fn;},location:{replace(){throw Error('Unexpected navigation');}}});
+  await settle();
+  return {state,notice,receipt,button,center,listeners,click:()=>listeners.click({target:button})};
+}
+
+test('an existing server registration has a receipt on first load and following a mobile resume',async()=>{
+  const page=await openPage({keys:[key('first')]});
+  assert.match(page.receipt.textContent,/최근 패스키 등록 완료.*1개/);
+  page.state.passkeys.push(key('second'));
+  page.listeners.visibilitychange();
+  await settle();
+  assert.match(page.receipt.textContent,/2개/);
+  page.state.passkeys=[];
+  await page.listeners.poll();
+  assert.equal(page.receipt.textContent,'');
+});
+
+test('registration shows waiting and verification, prevents duplicate prompts, then confirms',async()=>{
+  let finishDevice,finishVerify;
+  let prompts=0;
+  const page=await openPage({register:()=>{prompts++;return new Promise(r=>{finishDevice=r;});},
+    verify:async state=>{await new Promise(r=>{finishVerify=r;});state.passkeys.push(key('current'));return {registered:true};}});
+  const click=page.click();
+  await settle();
+  await page.click();
+  assert.equal(prompts,1);
+  assert.match(page.notice.textContent,/기기 인증 대기/);
+  finishDevice({id:'current'});
+  await settle();
+  assert.match(page.notice.textContent,/서버에서.*확인/);
+  assert.equal(page.receipt.textContent,'');
+  finishVerify();
+  await click;
+  assert.match(page.notice.textContent,/등록이 완료/);
+  assert.match(page.receipt.textContent,/1개/);
+  assert.equal(page.button.disabled,false);
+});
+
+test('a lost verification response is reconciled only against the same active credential',async()=>{
+  const page=await openPage({keys:[key('unrelated')],register:async()=>({id:'current'}),
+    verify:async()=>{throw TypeError('network error');}});
+  await page.click();
+  assert.match(page.notice.textContent,/이번 패스키의 등록 기록이 아직 없습니다/);
+  page.state.passkeys.push(key('current'));
+  await page.listeners.poll();
+  assert.match(page.notice.textContent,/등록이 완료/);
+  assert.match(page.receipt.textContent,/2개/);
+});
+
+test('a cancelled phone prompt does not display a new success or submit verification',async()=>{
+  const page=await openPage({register:async()=>{throw Object.assign(Error('cancelled'),{name:'NotAllowedError'});}});
+  await page.click();
+  assert.match(page.notice.textContent,/기기 인증이 완료되지 않았습니다/);
+  assert.equal(page.receipt.textContent,'');
+});

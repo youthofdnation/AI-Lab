@@ -1,5 +1,6 @@
 import test from 'node:test';
 import './transfer-owner-center.test.mjs';
+import './passkey-feedback.test.mjs';
 import assert from 'node:assert/strict';
 import {createHash,randomBytes,generateKeyPairSync,sign} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';

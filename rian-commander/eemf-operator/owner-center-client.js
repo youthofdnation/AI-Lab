@@ -2,15 +2,32 @@
 const base='/v2/permissions';
 const notice=document.getElementById('notice');
 const center=document.getElementById('center');
+const receipt=document.getElementById('passkey-receipt');
 const webauthn=window.SimpleWebAuthnBrowser;
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const when=value=>value===null?'직접 철회 시까지':value?new Date(value*1000).toLocaleString('ko-KR'):'—';
 const notify=(message,error=false)=>{if(notice){notice.textContent=message;notice.setAttribute('role',error?'alert':'status');}};
+const registrationComplete='패스키 등록이 완료되었습니다. 휴대폰에 연결 창이 남아 있으면 닫아도 됩니다.';
+let registering=false;
+let unconfirmed=null;
+function showRegistrationState(keys){
+  const latest=keys.at(-1); // The server returns active credentials in creation order.
+  const message=latest?'최근 패스키 등록 완료 · '+when(latest.created_at)+' · 사용 가능한 패스키 '+keys.length+'개':'';
+  if(receipt && receipt.textContent!==message)receipt.textContent=message;
+  if(!unconfirmed)return;
+  if(keys.some(key=>key.id===unconfirmed.id)){
+    unconfirmed=null;
+    notify(registrationComplete);
+  }else if(!unconfirmed.checked){
+    unconfirmed.checked=true;
+    notify('서버에 이번 패스키의 등록 기록이 아직 없습니다. 잠시 후에도 표시되지 않으면 다시 시도해 주세요.',true);
+  }
+}
 async function post(path,data){
   const response=await fetch(base+'/api/'+path,{method:'POST',credentials:'same-origin',
     headers:{'content-type':'application/json'},body:JSON.stringify(data)});
   const result=await response.json();
-  if(!response.ok)throw Error(result.error||'REQUEST_FAILED');
+  if(!response.ok)throw Object.assign(Error(result.error||'REQUEST_FAILED'),{status:response.status});
   return result;
 }
 function available(){
@@ -54,7 +71,7 @@ function render(state){
   const accountFor=id=>state.requests.find(p=>p.request_id===id)?.account||'이 계정';
   center.innerHTML='<section><h2>소유자 보안</h2><p>'+esc(state.tenant)+' / '+esc(state.owner)+
     ' · 로그인 방식: '+esc(state.auth_method)+' · 세션 만료: '+esc(when(state.session_expires_at))+'</p><p>등록된 패스키: '+
-    state.passkeys.length+'개</p>'+(state.auth_method==='password'||state.auth_method==='google'?'<button data-action="register">Windows Hello·Touch ID·모바일 패스키 등록</button>'+
+    state.passkeys.length+'개</p>'+(state.auth_method==='password'||state.auth_method==='google'?'<button data-action="register"'+(registering?' disabled':'')+'>Windows Hello·Touch ID·모바일 패스키 등록</button>'+
       state.passkeys.map(k=>'<p>패스키 …'+esc(k.id_suffix)+' · '+esc(when(k.created_at))+
         ' <button data-action="revoke-passkey" data-id="'+esc(k.id)+'">패스키 철회</button></p>').join(''):'')+
     '<button data-action="logout">로그아웃</button></section>'+
@@ -102,27 +119,55 @@ function render(state){
       '<li>'+esc(a.action)+' · '+esc(when(a.ts))+' · '+esc(a.object_id.slice(0,8))+'</li>').join('')+'</ul></article></div></section>';
 }
 let last='';
+let stateRequest=0;
+let appliedStateRequest=0;
 async function refresh(force=false){
   if(!center)return;
+  const request=++stateRequest;
   try{
     const response=await fetch(base+'/api/state',{credentials:'same-origin',cache:'no-store'});
-    if(response.status===401){location.replace(base);return;}
+    if(request<appliedStateRequest)return;
+    if(response.status===401){appliedStateRequest=request;location.replace(base);return;}
     if(!response.ok)throw Error('상태 조회 실패');
     const data=await response.json(),serialized=JSON.stringify(data);
+    if(request<appliedStateRequest)return;
+    appliedStateRequest=request;
+    showRegistrationState(data.passkeys);
     if(force||serialized!==last){
       if(!force&&(document.activeElement?.closest('#center article')||center.querySelector('input[name=transfer_selected]:checked')))return;
       last=serialized;render(data);
     }
-  }catch(error){notify(error.message,true);}
+  }catch(error){if(request===stateRequest && !notice?.textContent)notify(error.message,true);}
 }
 async function enroll(){
-  if(!available())return;
-  notify('패스키 등록을 시작합니다. Windows Hello 또는 기기의 인증을 확인하세요.');
-  const options=await post('register/options',{});
-  const response=await webauthn.startRegistration({optionsJSON:options.optionsJSON});
-  await post('register/verify',{challenge_id:options.challenge_id,response});
-  notify('패스키 등록 완료. 다음 로그인과 승인에서 암호를 다시 입력하지 않아도 됩니다.');
-  await refresh(true);
+  if(registering || !available())return;
+  registering=true;
+  unconfirmed=null;
+  notify('기기 인증 대기 중입니다. 휴대폰 또는 Windows Hello에서 확인해 주세요.');
+  let credentialId;
+  try{
+    const options=await post('register/options',{});
+    const response=await webauthn.startRegistration({optionsJSON:options.optionsJSON});
+    credentialId=response.id;
+    notify('기기 인증을 받았습니다. 서버에서 패스키 등록을 확인하고 있습니다.');
+    const result=await post('register/verify',{challenge_id:options.challenge_id,response});
+    if(result.registered!==true)throw Error('등록 확인 응답을 받지 못했습니다.');
+    notify(registrationComplete);
+  }catch(error){
+    if(credentialId && !(error.status>=400 && error.status<500)){
+      unconfirmed={id:credentialId,checked:false};
+      notify('서버의 등록 결과를 확인 중입니다. 이 페이지에서 결과를 확인해 주세요.');
+    }else if(error.name==='NotAllowedError' || error.name==='AbortError'){
+      notify('기기 인증이 완료되지 않았습니다. 이 페이지로 돌아와 등록을 다시 시작할 수 있습니다.',true);
+    }else{
+      notify('패스키 등록을 완료하지 못했습니다. '+error.message,true);
+    }
+  }finally{
+    registering=false;
+    const button=center.querySelector('button[data-action="register"]');
+    if(button)button.disabled=false;
+    await refresh(true);
+  }
 }
 async function approvePolicy(form){
   if(!available())return;
@@ -206,4 +251,8 @@ center?.addEventListener('click',async event=>{
   }catch(error){notify('요청 실패: '+error.message,true);}
   finally{if(button.isConnected)button.disabled=false;}
 });
-if(center){refresh(true);setInterval(()=>refresh(),5000);}
+if(center){
+  refresh(true);
+  setInterval(()=>refresh(),5000);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});
+}
