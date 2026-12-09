@@ -18,13 +18,14 @@ import threading
 
 DEVICE = "Oui-MacStudio.local"
 LABEL = "company.rian.commander.direct-transfer"
-ENGINE = "639244127f453b25d851834150abeccf943d0c60"
+ENGINE = "1dc2d536a9974389e2cdd1d0184ef399f0ea72f8"
+PREVIOUS_ENGINE = "639244127f453b25d851834150abeccf943d0c60"
 ORIGIN = "https://raw.githubusercontent.com/youthofdnation/AI-Lab"
 FILES = {
-    "direct_profile.py": "2a85a52502b37ad67e627de6cf724d1374f30653d8b47659996ed6ad268c6b9e",
+    "direct_profile.py": "078764923fcc37c219059c2478075879ba356a6d323afa79e14178df7285c635",
     "storage_inventory.py": "6071b0425094ec1101b29213e8357b78cacbb5cd208b3558e228bf2e6f14badd",
     "direct_credentials.py": "93bde088c399c1de6a992e3de12a8e9aa300331a929966d069be0f53b021cb57",
-    "direct-transfer.py": "59adf63f14a8ecc51fbb5209d46dc31360cfd53e731d5a0f8dd0fe86dc557d7f",
+    "direct-transfer.py": "8e09051de141492ae9b4f80f09d4f55bcc9aaccc87621eb77762d8f1d1e2c41a",
 }
 VOLUME = "C9BC39D0-1DBA-4837-A9C2-09DBE73BCE62"
 MOUNT = Path("/Volumes/Samsung MZVL22T0HBLB-00B00 Media")
@@ -33,6 +34,9 @@ EXCHANGE = Path.home() / "RIAN-Direct-Enrollment"
 TAILNET = ipaddress.ip_network("100.64.0.0/10")
 OPENSSL = "/usr/bin/openssl"
 PREVIOUS_RUNNER_SHA256 = "e3958a2eaaf5df0def0dc9ad855a644ccd559a70c2b94de609934e7b362da4c6"
+
+
+BOUND_RUNNER_SHA256 = "a9dc51b753c6fe9f07611d697c2a5ac59f9848cdf04d88f7eb5c2fe7d0f8627b"
 
 
 def private_directory(path):
@@ -179,7 +183,13 @@ def ensure_engine(base):
 def publish_request(address):
     private_directory(EXCHANGE)
     request = csr_request(BASE, address)
-    install_once(EXCHANGE/"mac-request.json", (json.dumps(request,indent=2)+"\n").encode())
+    published = EXCHANGE / "mac-request.json"
+    if published.is_file() and not published.is_symlink():
+        previous = json.loads(published.read_bytes())
+        if previous.get("engine_commit") == PREVIOUS_ENGINE:
+            # The pinned engine at CSR issuance is historical. Verify all identity fields.
+            request["engine_commit"] = PREVIOUS_ENGINE
+    install_once(published, (json.dumps(request,indent=2)+"\n").encode())
     return request["csr_sha256"]
 
 
@@ -187,7 +197,7 @@ def validate_profile(cfg, address, tailscale):
     if cfg.get("device_id") != DEVICE or set(cfg) != {"device_id","relay_url","direct_transfer"}:
         raise ValueError("INVALID_DEVICE_PROFILE")
     profile = cfg["direct_transfer"]
-    if not isinstance(profile,dict) or set(profile)-{"control_origin","token_file","source","receiver"}:
+    if not isinstance(profile,dict) or set(profile)-{"control_origin","token_file","grant_public_key_file","source","receiver"}:
         raise ValueError("INVALID_DIRECT_PROFILE")
     if not profile.get("control_origin") or profile["control_origin"] != cfg["relay_url"] or not profile["control_origin"].startswith("https://"):
         raise ValueError("ISOLATED_CONTROL_REQUIRED")
@@ -198,6 +208,7 @@ def validate_profile(cfg, address, tailscale):
     if Path(profile["token_file"])!=BASE/"identity/agent.token":
         raise ValueError("DEDICATED_DEVICE_TOKEN_REQUIRED")
     credential(profile["token_file"])
+    credential(profile["grant_public_key_file"])
     def project_root(path):
         p=Path(path)
         if p!=p.resolve(strict=True) or not p.is_dir() or (MOUNT/"RIAN-Storage") not in p.parents:
@@ -214,7 +225,6 @@ def validate_profile(cfg, address, tailscale):
         if role=="receiver":
             if spec["address"]!=address or spec["mount"]!=str(MOUNT) or spec["volume_id"]!=VOLUME or spec.get("storage_role","CENTRAL")!="CENTRAL":
                 raise ValueError("RECEIVER_IDENTITY_MISMATCH")
-            credential(spec["verification_key_file"])
             project_root(spec["root"])
         else:
             if spec["tailscale_binary"]!=tailscale:
@@ -283,8 +293,11 @@ def install_runner(runner, data, binding):
     previous = runner.read_bytes()
     if data == previous:
         return
-    if (hashlib.sha256(previous).hexdigest() != PREVIOUS_RUNNER_SHA256
-            or any((BASE / entry).exists() for entry in ("identity", "profile.json"))):
+    digest = hashlib.sha256(previous).hexdigest()
+    unbound = digest == PREVIOUS_RUNNER_SHA256 and not any(
+        (BASE / entry).exists() for entry in ("identity", "profile.json"))
+    enrolled = digest == BOUND_RUNNER_SHA256 and read_binding() == binding
+    if not (unbound or enrolled):
         raise ValueError("EXISTING_RUNNER_CONFLICT")
     with tempfile.TemporaryDirectory(dir=BASE) as directory:
         staged = Path(directory) / runner.name
@@ -352,7 +365,7 @@ if __name__=="__main__":
                         help="install with the independently verified, owner-approved node identity")
     args = parser.parse_args()
     if args.action=="install":
-        install(checked_binding(*args.bind_node) if args.bind_node else None)
+        install(checked_binding(*args.bind_node) if args.bind_node else read_binding())
     else:
         if args.bind_node:
             parser.error("--bind-node is only valid during installation")
