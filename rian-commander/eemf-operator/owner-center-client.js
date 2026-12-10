@@ -35,6 +35,9 @@ function available(){
   return true;
 }
 let loggingIn=false;
+const scannedPhoneCode=()=>/^#[2-9A-HJ-NP-Z]{5}-[2-9A-HJ-NP-Z]{5}$/.test(location.hash)?location.hash.slice(1):'';
+const recoveryCode=document.getElementById('recovery-pair-code');
+if(recoveryCode)recoveryCode.value=scannedPhoneCode();
 async function passkeyLogin(){
   if(loggingIn)return;
   if(!available())return;
@@ -45,10 +48,13 @@ async function passkeyLogin(){
     if(location.pathname===base+'/phone')options.optionsJSON.hints=['client-device'];
     const response=await webauthn.startAuthentication({optionsJSON:options.optionsJSON});
     await post('login/verify',{challenge_id:options.challenge_id,response});
-    location.replace(location.pathname===base+'/phone'?base+'/phone':base);
+    location.replace(location.pathname===base+'/phone'?base+'/phone'+(scannedPhoneCode()?location.hash:''):base);
   }catch(error){
     if(error.name==='NotAllowedError'||error.name==='AbortError'){
-      notify('이 기기에서 전송 권한센터 패스키 확인을 마치지 못했습니다. 패스키를 저장한 기기 또는 암호 관리자를 선택해 주세요.',true);
+      const recovery=document.getElementById('phone-recovery');
+      if(recovery)recovery.open=true;
+      notify(recovery?'패스키 서명을 받지 못했습니다. 아래에서 계정을 복구하면 같은 전송 연결을 계속할 수 있습니다.':
+        '이 기기에서 전송 권한센터 패스키 확인을 마치지 못했습니다. 패스키를 저장한 기기 또는 암호 관리자를 선택해 주세요.',true);
     }else if(error.message==='PASSKEY_NOT_REGISTERED'){
       notify('이 패스키는 전송 권한센터에 등록된 키와 일치하지 않습니다. 등록할 때 사용한 기기의 패스키를 선택해 주세요.',true);
     }else notify('패스키 로그인 실패: '+error.message,true);
@@ -93,12 +99,16 @@ if(phoneForm){
     try{
       const result=await phoneCall('review',{code});
       reviewed={code,id:result.id};
-      document.getElementById('phone-details').textContent='요청 앱의 응답 주소 '+result.redirect+
+      document.getElementById('phone-details').textContent='PC에 표시된 연결 코드와 대조하세요. '+code+' · 요청 앱의 응답 주소 '+result.redirect+
         (result.scope.includes('offline_access')?' · 앱이 오프라인일 때도 접근 허용':' · 현재 연결에만 적용');
       phoneForm.hidden=true;review.hidden=false;notify('내 PC의 연결 요청인지 확인해 주세요.');
     }catch(error){notify(error.status===401?'로그인 세션이 만료되었습니다. 이 페이지를 다시 열어 주세요.':
-      error.status===429?'시도가 많습니다. 1분 후 다시 확인해 주세요.':'현재 소유자와 일치하는 유효한 연결 코드를 찾을 수 없습니다.',true);}
+      error.status===429?'시도가 많습니다. 1분 후 다시 확인해 주세요.':'유효한 연결 코드를 찾을 수 없습니다. PC에서 새 QR을 열고 현재 휴대전화 브라우저로 스캔하세요.',true);}
   });
+  if(scannedPhoneCode()){
+    document.getElementById('pair-code').value=scannedPhoneCode();
+    phoneForm.requestSubmit();
+  }
   approve.addEventListener('click',async()=>{
     if(!reviewed)return;
     approve.disabled=true;

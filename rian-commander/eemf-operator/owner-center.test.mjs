@@ -130,6 +130,11 @@ test('phone-local passkey confirms only the displayed transfer client and both d
   assert.match(await (await get('/v2/permissions/phone',mobile)).text(),/phone-code-form/);
   assert.equal((await phone('start',{},mobile)).status,410);
   const {user_code:code}=await (await phone('start',{},pc)).json();
+  assert.match(await (await get('/v2/permissions',pc)).text(),new RegExp('/phone#'+code+'"'));
+  const recoveryWithCode=async pair_code=>center(new Request(origin+'/v2/permissions/login',{
+    method:'POST',headers:{origin},body:new URLSearchParams({password:f.pw,flow:'phone-connect',pair_code})}));
+  assert.equal((await recoveryWithCode(code)).headers.get('location'),'/v2/permissions/phone#'+code);
+  assert.equal((await recoveryWithCode('https://other.example.test/')).headers.get('location'),'/v2/permissions/phone');
   assert.equal((await (await phone('start',{},pc)).json()).user_code,code);
   assert.equal((await phone('review',{code},pc)).status,401);
   const wrongOwner=new OwnerCenterStore({store:f.store,clock:f.clock,rpID:new URL(origin).hostname})
@@ -165,6 +170,21 @@ test('phone-local passkey confirms only the displayed transfer client and both d
   assert.equal((await phone('status',{},otherPC)).status,410);
   millis+=601000;
   assert.equal((await phone('start',{},otherPC)).status,410);
+  millis+=1801000;
+  const hint=recovered.headers.getSetCookie().find(c=>c.startsWith('__Host-rian_passkey_hint=')).split(';')[0];
+  const anonymous=await get('/v2/permissions/phone',initial+'; '+hint);
+  assert.doesNotMatch(await anonymous.text(),/id="phone-code-form"/);
+  const tampered=hint.slice(0,-1)+(hint.endsWith('X')?'Y':'X');
+  const bogus=await (await post('api/login/options',{},tampered)).json();
+  assert.equal(bogus.optionsJSON.allowCredentials?.length||0,0);
+  const identified=await post('api/login/options',{},hint),params=await identified.json();
+  assert.deepEqual(params.optionsJSON.allowCredentials.map(c=>c.id),[key.id]);
+  const verifiedAgain=await post('api/login/verify',{challenge_id:params.challenge_id,response:key.assertion(params.optionsJSON.challenge,3)},
+    identified.headers.get('set-cookie').split(';')[0]);
+  assert.equal(verifiedAgain.status,200);
+  millis+=31*86400000;
+  const expiredHint=await (await post('api/login/options',{},hint)).json();
+  assert.equal(expiredHint.optionsJSON.allowCredentials?.length||0,0);
 });
 
 test('the fixed permission address is wired into the actual staging HTTP service',async t=>{

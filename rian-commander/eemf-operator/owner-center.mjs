@@ -74,8 +74,25 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
   const phoneEnroll=phonePage+'/enroll';
   const phoneCodeForm='<form id="phone-code-form"><label for="pair-code">내 PC에 표시된 연결 코드</label><input id="pair-code" required maxlength="11" autocapitalize="characters" spellcheck="false" autocomplete="off"><button>요청 확인</button></form>'+
     '<div id="phone-review" hidden><p id="phone-details"></p><p>이 앱은 전송 경로와 상태를 조회하고 전송을 요청하거나 취소할 수 있습니다. 직접 시작한 연결인지 확인하세요.</p><button id="phone-approve">이 PC의 전송 연결 승인</button></div>';
-  let phoneQR;
   const passkeys=s=>auth.credentials(s.tenant,s.owner);
+  // This selector only helps a returning phone find eligible credentials. It
+  // cannot open a session. WebAuthn verification is required on every login.
+  const hintName='__Host-rian_passkey_hint',hintAge=30*86400;
+  const hintMac=(tenant,owner,payload)=>createHmac('sha256',formSecret)
+    .update(JSON.stringify(['phone-key-selector',publicOrigin,tenant,owner,payload])).digest('base64url');
+  const remember=(response,tenant,owner)=>{
+    if(directOAuth){
+      const payload=(now()+hintAge)+'.'+randomBytes(16).toString('base64url');
+      response.headers.append('set-cookie',hintName+'='+payload+'.'+hintMac(tenant,owner,payload)+'; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age='+hintAge);
+    }
+    return response;
+  };
+  const remembered=request=>{
+    const match=/^(\d{10})\.([\w-]{22})\.([\w-]{43})$/.exec(cookie(request,hintName)||'');
+    if(!directOAuth||!match||Number(match[1])<=now()||Number(match[1])>now()+hintAge)return null;
+    const owner=approvers.find(a=>timingSafeEqual(Buffer.from(match[3]),Buffer.from(hintMac(a.tenantId,a.ownerId,match[1]+'.'+match[2]))));
+    return owner?{tenant:owner.tenantId,owner:owner.ownerId}:null;
+  };
   const summary=s=>{
     const a=actor(s),requests=queue.listReadPolicyRequests(a,50);
     const pendingJobs=store.db.prepare("SELECT id FROM long_jobs WHERE tenant=? AND owner=? AND state IN ('AWAITING_APPROVAL','APPROVAL_EXPIRED') ORDER BY created DESC LIMIT 50")
@@ -144,11 +161,14 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       exact(x,scoped?['current_owner']:[]);
       if(scoped&&!s)return fail('OWNER_LOGIN_REQUIRED',401);
       const flow=randomBytes(32).toString('base64url');
-      const options=scoped?await generateAuthenticationOptions({rpID,userVerification:'required',
-        allowCredentials:passkeys(s).map(k=>({id:k.id}))}):await authenticationOptions([]);
+      const selector=scoped?s:remembered(request);
+      const keys=selector?passkeys(selector):[];
+      const options=keys.length?await generateAuthenticationOptions({rpID,userVerification:'required',
+        allowCredentials:keys.map(k=>({id:k.id}))}):await authenticationOptions([]);
       if(scoped&&!options.allowCredentials?.length)return fail('PASSKEY_NOT_REGISTERED',404);
       const binding=scoped?{tenant:s.tenant,owner:s.owner,sessionSha:s.sha}:{};
-      const challenge=auth.createChallenge({kind:'login',challenge:options.challenge,flowSha:sha(flow),...binding});
+      const scopeJson=!scoped&&keys.length?JSON.stringify(selector):null;
+      const challenge=auth.createChallenge({kind:'login',challenge:options.challenge,flowSha:sha(flow),scopeJson,...binding});
       return json({challenge_id:challenge.id,optionsJSON:options},200,{'set-cookie':flowCookie(flow,300)});
     }
     if(path==='/v2/permissions/api/login/verify'){
@@ -159,10 +179,11 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       if(!flow)return fail('CHALLENGE_NOT_FOUND',403);
       const binding=scoped?{tenant:s.tenant,owner:s.owner,sessionSha:s.sha}:{};
       const c=auth.consumeChallenge({id:x.challenge_id,kind:'login',flowSha:sha(flow),...binding});
-      const credential=await verifyAssertion(x.response,c.challenge,c.tenant,c.owner);
+      const selected=c.scope_json?JSON.parse(c.scope_json):c;
+      const credential=await verifyAssertion(x.response,c.challenge,selected.tenant,selected.owner);
       if(scoped)return json({verified:true});
       const created=auth.createSession({tenant:credential.tenant,owner:credential.owner,method:'passkey'});
-      return json({ok:true},200,{'set-cookie':sessionCookie(created.token,1800)});
+      return remember(json({ok:true},200,{'set-cookie':sessionCookie(created.token,1800)}),credential.tenant,credential.owner);
     }
     if(!s)return fail('OWNER_LOGIN_REQUIRED',401);
     if(directOAuth&&path==='/v2/permissions/api/register/status'){
@@ -175,7 +196,10 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       return json(transferIntents.approveReviewed(actor(s),x.id,x.sha256));
     }
     if(path==='/v2/permissions/api/logout'){
-      exact(x,[]);auth.logout(s);return json({ok:true},200,{'set-cookie':sessionCookie('',0)});
+      exact(x,[]);auth.logout(s);
+      const response=json({ok:true},200,{'set-cookie':sessionCookie('',0)});
+      if(directOAuth)response.headers.append('set-cookie',hintName+'=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0');
+      return response;
     }
     if(path==='/v2/permissions/api/register/options'){
       exact(x,[]);
@@ -399,7 +423,7 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
           'referrer-policy':'no-referrer'}});
         response.headers.append('set-cookie',clear);
         response.headers.append('set-cookie',sessionCookie(created.token,1800));
-        return response;
+        return remember(response,googleOwner.tenantId,googleOwner.ownerId);
       }catch{
         return html('<main><h1>휴대폰 소유자 확인 실패</h1><p>계정 또는 인증 결과가 일치하지 않습니다. 권한은 변경되지 않았습니다.</p><a href="/v2/permissions">관리센터로 돌아가기</a></main>',401);
       }
@@ -424,7 +448,10 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
     if(directOAuth&&method==='GET'&&path===phonePage){
       return html('<main><h1>휴대전화로 전송 연결 확인</h1><section>'+
         (s?phoneCodeForm:
-          '<p>이 주소에서 만든 패스키가 휴대전화에 있으면 로그인하세요.</p><button id="passkey-login">이 휴대전화에서 패스키로 인증</button>')+
+          '<p>전송 권한센터의 소유자 확인이 필요합니다.</p><button id="passkey-login">이 휴대전화에서 패스키로 인증</button>'+
+          '<details id="phone-recovery"><summary>패스키를 사용할 수 없을 때 계정 복구</summary><form method="POST" action="/v2/permissions/login">'+
+          '<input type="hidden" name="flow" value="phone-connect"><input type="hidden" id="recovery-pair-code" name="pair_code">'+
+          '<label for="recovery">권한관리센터 복구 암호</label><input id="recovery" name="password" type="password" autocomplete="current-password" required><button>소유자 확인 후 요청 보기</button></form></details>')+
         '<p><a href="'+phoneEnroll+'">이 휴대전화에 패스키 처음 등록</a></p>'+
         '<p role="status" aria-live="polite" id="notice"></p><a id="phone-finish" hidden href="/v2/permissions">권한센터에서 파일 전송 확인</a></section></main>');
     }
@@ -437,13 +464,18 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
           '<p>장치 간 전송 경로와 상태 조회, 요청 등록 및 취소에 사용됩니다. 파일 전송은 해당 요청의 승인 범위를 따릅니다.</p>'+
           '<button id="consent-transfer" data-id="'+escapeHtml(pending.id)+'">이 앱의 전송 연결 승인</button><p role="status" id="notice"></p></main>');
       }
-      if(directOAuth&&!s)return html('<main><h1>RIAN 직접 전송 권한센터</h1><section>'+
-        (directOAuth.browserRequest(transferFlow(request))?'<div id="phone-pair"><h2>휴대전화로 연결</h2><p>휴대전화 카메라로 QR을 스캔해 권한센터를 열고, 이 화면의 연결 코드를 입력하세요.</p>'+
-          '<div style="max-width:200px">'+await (phoneQR??=QRCode.toString(publicOrigin+phonePage,{type:'svg',margin:4,errorCorrectionLevel:'M'}))+'</div>'+
-          '<p>연결 코드 <strong id="desktop-code"></strong></p><a href="'+phonePage+'" target="_blank" rel="noopener">휴대전화용 페이지</a></div>':'')+
+      if(directOAuth&&!s){
+        const pair=pending?directOAuth.startPhone(transferFlow(request),formSecret):null;
+        const pairingUrl=pair?publicOrigin+phonePage+'#'+pair.user_code:null;
+        return html('<main><h1>RIAN 직접 전송 권한센터</h1><section>'+
+        (pair?'<div id="phone-pair"><h2>휴대전화로 연결</h2><p>휴대전화에서 QR을 스캔하고 두 화면의 연결 코드가 같은지 확인하세요.</p>'+
+          '<div style="max-width:200px">'+await QRCode.toString(pairingUrl,{type:'svg',margin:4,errorCorrectionLevel:'M'})+'</div>'+
+          '<p>연결 코드 <strong id="desktop-code">'+pair.user_code+'</strong></p><a href="'+escapeHtml(pairingUrl)+'" target="_blank" rel="noopener">휴대전화용 페이지</a></div>':
+          directOAuth.browserRequest(transferFlow(request))?'<div id="phone-pair"><strong id="desktop-code"></strong></div>':'')+
         '<button id="passkey-login" type="button">이 기기에 저장된 패스키로 로그인</button>'+
         (googleOwner?'<p><a href="/v2/permissions/google/start">Google로 로그인</a></p>':'')+
         '<details><summary>암호를 사용한 계정 복구</summary><form method="POST" action="/v2/permissions/login"><label>소유자 복구 암호 <input type="password" name="password" autocomplete="current-password" required></label><button>복구 인증</button></form></details><p id="notice" role="status"></p></section></main>');
+      }
       return html(s?'<main><h1>RIAN Commander 권한 관리센터</h1><p class="muted">승인 대기 요청을 자동 확인합니다. 새 링크가 필요하지 않습니다.</p><div id="notice" role="status" aria-atomic="true"></div><p id="passkey-receipt" role="status" aria-atomic="true"></p><div id="center"></div></main>':
         '<main><h1>RIAN Commander 권한 관리센터</h1><section><p>최초 소유자 인증 후 패스키를 등록할 수 있습니다. 이후 Windows Hello, Touch ID 또는 호환 모바일 인증으로 로그인하고 승인합니다.</p>'+
         (googleOwner?'<p><a href="/v2/permissions/google/start">휴대폰 Google 계정으로 소유자 확인</a></p>':'')+
@@ -457,7 +489,9 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       if(!sameOrigin(request))return html('<main><h1>다른 출처의 로그인 요청 차단</h1></main>',403);
       if(request.headers.get('content-type')?.split(';')[0].trim().toLowerCase()!=='application/x-www-form-urlencoded')return fail('INVALID_BODY');
       const form=new URLSearchParams(await request.text()),password=form.get('password')||'',key=rateKey(request);
-      const returnPath=directOAuth&&form.get('flow')==='phone-enroll'?phoneEnroll:'/v2/permissions';
+      const phoneCode=form.get('pair_code')||'';
+      const returnPath=directOAuth&&form.get('flow')==='phone-connect'?phonePage+(/^[2-9A-HJ-NP-Z]{5}-[2-9A-HJ-NP-Z]{5}$/.test(phoneCode)?'#'+phoneCode:''):
+        directOAuth&&form.get('flow')==='phone-enroll'?phoneEnroll:'/v2/permissions';
       if(!auth.loginAllowed(key))return html('<main><h1>로그인 시도 횟수 초과</h1><p>잠시 뒤 같은 주소에서 다시 시도하세요.</p></main>',429);
       let matches=[];
       if(password.length>=16&&password.length<=256){
@@ -469,7 +503,8 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       if(matches.length!==1){auth.failedLogin(key);return html('<main><h1>소유자 인증 실패</h1><p role="alert">복구 암호가 일치하지 않습니다.</p><a href="'+returnPath+'">돌아가기</a></main>',401);}
       auth.clearLoginFailure(key);
       const created=auth.createSession({tenant:matches[0].tenantId,owner:matches[0].ownerId,method:'password'});
-      return new Response(null,{status:303,headers:{location:returnPath,'cache-control':'no-store','set-cookie':sessionCookie(created.token,1800)}});
+      return remember(new Response(null,{status:303,headers:{location:returnPath,'cache-control':'no-store','set-cookie':sessionCookie(created.token,1800)}}),
+        matches[0].tenantId,matches[0].ownerId);
     }
     if(method==='POST'&&path.startsWith('/v2/permissions/api/')){
       if(!sameOrigin(request))return fail('CROSS_ORIGIN_BLOCKED',403);

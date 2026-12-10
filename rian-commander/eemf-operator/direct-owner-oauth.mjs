@@ -74,8 +74,8 @@ export class DirectOwnerOAuth {
     return row&&!row.code?row:null;
   }
   data(row){return JSON.parse(this.store.decrypt(row,'direct-oauth|'+row.id).toString());}
-  // The phone only receives a public verification URL. Its user must enter the
-  // code displayed by the initiating browser and confirm the registered callback.
+  // The phone receives a user code, never the browser binding or the OAuth code.
+  // The signed-in owner compares it with the PC and confirms the registered callback.
   startPhone(cookie,secret){
     const row=this.browserRequest(cookie);
     if(!row)throw Error('AUTHORIZATION_EXPIRED');

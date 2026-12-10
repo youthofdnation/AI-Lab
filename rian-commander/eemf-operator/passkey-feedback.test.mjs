@@ -111,3 +111,21 @@ test('phone enrollment reports only server-confirmed writes and treats an existi
     assert.equal(notice.textContent,'PC 연결 대기');
   }
 });
+
+test('a scanned phone code survives recovery and previews only; consent remains a separate click',async()=>{
+  const code='2ABCD-3EFGH',calls=[],notice={setAttribute(){}},location={hash:'#'+code};
+  const load=elements=>runInNewContext(client,{document:{getElementById:id=>elements[id]},window:{},location,
+    fetch:async(url,options)=>{
+      calls.push([url,JSON.parse(options.body)]);
+      return {ok:true,json:async()=>({id:'request-id',redirect:'http://127.0.0.1:51000/callback',scope:'eemf:operate'})};
+    }});
+  const recovery={};load({'recovery-pair-code':recovery});
+  assert.equal(recovery.value,code);assert.deepEqual(calls,[]);
+  const form={addEventListener:(type,fn)=>{form[type]=fn;},requestSubmit(){this.submit({preventDefault(){}});}};
+  const details={},input={},approve={addEventListener(){}};
+  load({notice,'phone-code-form':form,'phone-review':{},'phone-approve':approve,'pair-code':input,'phone-details':details});
+  await settle();
+  assert.equal(input.value,code);assert.equal(form.hidden,true);
+  assert.deepEqual(calls,[['/v2/permissions/transfer-oauth/phone/review',{code}]]);
+  assert.ok(details.textContent.includes(code));
+});
