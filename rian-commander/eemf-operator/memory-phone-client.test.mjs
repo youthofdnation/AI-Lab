@@ -5,18 +5,26 @@ import vm from 'node:vm';
 import {setImmediate as tick} from 'node:timers/promises';
 const script=readFileSync(new URL('./owner-center-client.js',import.meta.url),'utf8');
 const base='/v2/permissions';
-function browser({active=false,blocked=false,phone=true,dropped=false,sign=async()=>({id:'test-only'})}={}){
+function browser({active=false,blocked=false,phone=true,fragment=phone?'#phone':'',
+  ua=phone?'Android':'Windows NT 10.0',platform=phone?'Android':'Windows',saved='',dropped=false,
+  sign=async()=>({id:'test-only'})}={}){
   const requests=[],navigations=[],calls=[];
   const button={dataset:{memory:'1'},addEventListener(_,cb){this.click=cb;}};
   const notice={setAttribute(){}};
+  const desktop={hidden:true},routeInfo={},address={},shared=[];
+  const picker={value:'auto',addEventListener(_,cb){this.change=cb;}};
+  const share={hidden:true,addEventListener(_,cb){this.click=cb;}};
   const ctx={
-    navigator:{userAgent:'browser',locks:{request:async(name,options,fn)=>fn(blocked?null:{name})}},
-    location:{hash:phone?'#phone':'',pathname:base,replace:href=>navigations.push(href)},
+    navigator:{userAgent:ua,userAgentData:{mobile:phone,platform},share:async data=>shared.push(data),
+      locks:{request:async(name,options,fn)=>fn(blocked?null:{name})}},
+    sessionStorage:{getItem:()=>saved,setItem:(_,v)=>{saved=v;}},
+    location:{origin:'https://example.test',hash:fragment,pathname:base,replace:href=>navigations.push(href)},
     window:{SimpleWebAuthnBrowser:{browserSupportsWebAuthn:()=>true,startAuthentication:async({optionsJSON})=>{
       calls.push(optionsJSON);
       return sign();
     }}},
-    document:{getElementById:id=>({'passkey-login':button,notice})[id]||null},
+    document:{getElementById:id=>({'passkey-login':button,notice,'memory-desktop':desktop,'memory-auth-device':picker,
+      'memory-auth-info':routeInfo,'memory-address':address,'memory-share':share})[id]||null},
     fetch:async(url,options)=>{
       const path=url.slice((base+'/api/').length);
       requests.push(path);
@@ -40,7 +48,7 @@ function browser({active=false,blocked=false,phone=true,dropped=false,sign=async
     }
   };
   vm.runInNewContext(script,ctx);
-  return {ctx,requests,navigations,calls,button,notice};
+  return {ctx,requests,navigations,calls,button,notice,desktop,routeInfo,picker,address,share,shared};
 }
 test('an active session navigates without a second WebAuthn exchange',async()=>{
   const b=browser({active:true,phone:false});await tick();
@@ -77,8 +85,53 @@ test('simultaneous approvals cannot interrupt the first assertion',async()=>{
 test('phone browser rejection is distinct from a server rejection and never posts a grant',async()=>{
   const b=browser({sign:async()=>{throw Object.assign(Error('redacted'),{name:'NotAllowedError'});}});
   await tick();await b.button.click();
-  assert.match(b.notice.textContent,/login\/signature · NOT_ALLOWED/);
+  assert.match(b.notice.textContent,/login\/phone\/signature · NOT_ALLOWED/);
   assert.equal(b.requests.at(-1),'passkey-event/login/phone/not_allowed');
   assert.equal(b.requests.includes('login/verify'),false);
   assert.equal(b.button.disabled,false);
+});
+test('Windows opening the phone link favors a paired device and never calls itself a phone',async()=>{
+  const b=browser({phone:false,fragment:'#phone'});await tick();
+  assert.equal(b.desktop.hidden,false);
+  assert.match(b.routeInfo.textContent,/현재 PC/);
+  assert.match(b.button.textContent,/PC 로그인/);
+  assert.equal(b.calls.length,0);
+  await b.button.click();
+  await b.ctx.memoryCeremony('approve',{memory_id:'first'});
+  for(const request of b.calls){
+    assert.deepEqual([...request.hints],['hybrid']);
+    assert.equal(request.userVerification,'required');
+    assert.equal(request.allowCredentials[0].id,'test-only');
+  }
+  assert.equal(b.calls.length,2);
+  assert.ok(b.requests.includes('passkey-event/approve/desktop-hybrid/signed'));
+  assert.equal(b.requests.some(x=>x.includes('/phone/')),false);
+});
+test('Windows failure is labeled desktop-hybrid and does not prompt again',async()=>{
+  const b=browser({phone:false,fragment:'#phone',sign:async()=>{throw Object.assign(Error(),{name:'NotAllowedError'});}});
+  await tick();await b.button.click();await tick();
+  assert.equal(b.calls.length,1);
+  assert.equal(b.requests.at(-1),'passkey-event/login/desktop-hybrid/not_allowed');
+  assert.match(b.notice.textContent,/desktop-hybrid\/signature/);
+  assert.equal(b.requests.includes('login/verify'),false);
+});
+test('desktop picker remains usable and the share action sends only the fixed public URL',async()=>{
+  const b=browser({phone:false,fragment:'#phone',saved:'auto'});await tick();
+  assert.equal(b.picker.value,'auto');
+  assert.equal(b.shared.length,0);
+  await b.share.click();
+  assert.equal(b.shared[0].url,'https://example.test/v2/permissions/mobile');
+  assert.equal(b.requests.length,1);
+  await b.button.click();assert.equal(b.calls[0].hints,undefined);
+  b.picker.value='hybrid';b.picker.change();
+  assert.equal(b.ctx.selectedRoute(),'desktop-hybrid');
+});
+test('a real handset uses its local picker even with no fragment or a stale PC preference',async()=>{
+  for(const ua of ['Android','iPhone']){
+    const b=browser({phone:true,fragment:'',ua,platform:ua,saved:'hybrid'});await tick();
+    assert.equal(b.desktop.hidden,true);
+    await b.button.click();
+    assert.deepEqual([...b.calls[0].hints],['client-device']);
+    assert.ok(b.requests.includes('passkey-event/login/phone/signed'));
+  }
 });

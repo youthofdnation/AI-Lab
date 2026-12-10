@@ -162,7 +162,7 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
     // These are untrusted UI observations, never proof of authentication.
     if(memory&&path.startsWith('/v2/permissions/api/passkey-event/')){
       exact(x,[]);
-      if(!/^\/v2\/permissions\/api\/passkey-event\/(login|approve)\/(phone|desktop)\/(options_failed|busy|not_allowed|interrupted|security|browser_error|signed|verify_failed|no_session|resumed)$/.test(path))
+      if(!/^\/v2\/permissions\/api\/passkey-event\/(login|approve)\/(phone|desktop|desktop-hybrid)\/(options_failed|busy|not_allowed|interrupted|security|browser_error|signed|verify_failed|no_session|resumed)$/.test(path))
         return fail('INVALID_EVENT');
       return new Response(null,{status:204,headers:{'cache-control':'no-store'}});
     }
@@ -537,13 +537,17 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
         (googleOwner?'<p><a href="/v2/permissions/google/start">Google로 로그인</a></p>':'')+
         '<details><summary>암호를 사용한 계정 복구</summary><form method="POST" action="/v2/permissions/login"><label>소유자 복구 암호 <input type="password" name="password" autocomplete="current-password" required></label><button>복구 인증</button></form></details><p id="notice" role="status"></p></section></main>');
       }
+      const devicePicker=memory?'<p id="memory-auth-info" aria-live="polite"></p><div id="memory-desktop" hidden>'+
+        '<label>PC 인증 방식 <select id="memory-auth-device"><option value="auto">브라우저에서 선택</option><option value="hybrid">연결된 휴대전화</option></select></label>'+
+        '<details><summary>휴대전화에서 직접 열기</summary><p>아래 주소에는 인증정보가 없습니다. 휴대전화에서 직접 로그인해도 PC에 로그인되지는 않습니다.</p>'+
+        '<code id="memory-address"></code><br><button id="memory-share" type="button" hidden>주소만 공유</button></details></div>':'';
       if(memory&&!s){
-        return html('<main><h1>공동 기억 로그인</h1><section><p>패스키를 저장한 휴대전화에서 이 페이지를 열면 PC 연결 없이 확인할 수 있습니다. 로그인 후 프로젝트 권한을 직접 선택해 주세요.</p>'+
+        return html('<main><h1>공동 기억 로그인</h1><section>'+devicePicker+
           '<button id="passkey-login" data-memory="1" type="button">패스키로 로그인</button><p id="notice" role="status" aria-live="polite"></p>'+
           (googleOwner?'<p><a href="/v2/permissions/google/start">Google 계정으로 소유자 확인</a></p>':'')+
           '<details id="lab-recovery"><summary>최초 인증 또는 계정 복구</summary><form method="POST" action="/v2/permissions/login"><label for="password">소유자 복구 암호</label><input id="password" name="password" type="password" minlength="16" autocomplete="current-password" required><button type="submit">소유자 확인</button></form></details></section></main>');
       }
-      return html(s?'<main><h1>RIAN Commander 권한 관리센터</h1><p class="muted">승인 대기 요청을 자동 확인합니다. 새 링크가 필요하지 않습니다.</p><div id="notice" role="status" aria-atomic="true"></div><p id="passkey-receipt" role="status" aria-atomic="true"></p><div id="center"'+(memory?' data-memory="1"':'')+'></div></main>':
+      return html(s?'<main><h1>RIAN Commander 권한 관리센터</h1>'+devicePicker+'<p class="muted">승인 대기 요청을 자동 확인합니다. 새 링크가 필요하지 않습니다.</p><div id="notice" role="status" aria-atomic="true"></div><p id="passkey-receipt" role="status" aria-atomic="true"></p><div id="center"'+(memory?' data-memory="1"':'')+'></div></main>':
         '<main><h1>RIAN Commander 권한 관리센터</h1><section><p>최초 소유자 인증 후 패스키를 등록할 수 있습니다. 이후 Windows Hello, Touch ID 또는 호환 모바일 인증으로 로그인하고 승인합니다.</p>'+
         (googleOwner?'<p><a href="/v2/permissions/google/start">휴대폰 Google 계정으로 소유자 확인</a></p>':'')+
         '<form method="POST" action="/v2/permissions/login"><label for="password">소유자 복구 암호</label><input id="password" name="password" type="password" minlength="16" autocomplete="current-password" required><button type="submit">암호로 최초 인증 또는 복구</button></form><p>등록된 패스키가 있다면 아래 버튼을 사용하세요.</p><button id="passkey-login" type="button">패스키로 로그인</button><p id="notice" role="status"></p></section></main>');

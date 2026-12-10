@@ -37,13 +37,60 @@ function available(){
 let loggingIn=false;
 const loginButton=document.getElementById('passkey-login');
 const memoryPage=(loginButton||center)?.dataset?.memory==='1';
-const phoneMode=memoryPage&&(location.hash==='#phone'||navigator.userAgentData?.mobile===true||
-  /Android|iPhone|iPad|iPod/i.test(navigator.userAgent));
+// A shared /mobile URL is an invitation, never evidence of the current device.
+// Hints affect only the picker. The server verifies every credential and scope.
+function onHandset(nav){
+  const platform=nav.userAgentData?.platform||'';
+  if(/Windows|Chrome OS/i.test(platform)||/Windows NT|CrOS/i.test(nav.userAgent))return false;
+  if(/Android|iOS/i.test(platform)||/Android|iPhone|iPad|iPod/i.test(nav.userAgent))return true;
+  return nav.userAgentData?.mobile===true||(/Macintosh/i.test(nav.userAgent)&&nav.maxTouchPoints>1);
+}
+const phoneMode=memoryPage&&onHandset(navigator);
+const picker=document.getElementById('memory-auth-device');
+const routeInfo=document.getElementById('memory-auth-info');
+const shareButton=document.getElementById('memory-share');
+const shareUrl=memoryPage?location.origin+base+'/mobile':'';
+function selectedRoute(){
+  if(phoneMode)return 'phone';
+  return picker?.value==='hybrid'?'desktop-hybrid':'desktop';
+}
+function describeRoute(){
+  if(!memoryPage)return;
+  const hybrid=selectedRoute()==='desktop-hybrid';
+  if(routeInfo)routeInfo.textContent=phoneMode?'휴대전화에서 직접 확인합니다. PC 연결은 필요 없습니다.':
+    hybrid?'현재 PC에서 열렸습니다. 연결된 휴대전화의 패스키를 사용합니다. 연결이 어렵다면 휴대전화 브라우저에서 아래 주소를 직접 열어 주세요.':
+    '현재 PC에서 열렸습니다. 브라우저의 패스키 선택 화면에서 인증 수단을 고르세요.';
+  if(loginButton)loginButton.textContent=phoneMode?'이 휴대전화에서 패스키로 로그인':
+    hybrid?'연결된 휴대전화로 PC 로그인':'PC에서 패스키 선택';
+}
+if(memoryPage){
+  const desktop=document.getElementById('memory-desktop');
+  if(desktop)desktop.hidden=phoneMode;
+  if(!phoneMode&&picker){
+    const address=document.getElementById('memory-address');
+    if(address)address.textContent=shareUrl;
+    let preference='';
+    try{preference=sessionStorage.getItem('rian-memory-picker')||'';}catch{}
+    picker.value=preference==='hybrid'||(!preference&&location.hash==='#phone')?'hybrid':'auto';
+    picker.addEventListener('change',()=>{
+      try{sessionStorage.setItem('rian-memory-picker',picker.value);}catch{}
+      describeRoute();
+    });
+    if(shareButton&&typeof navigator.share==='function'){
+      shareButton.hidden=false;
+      shareButton.addEventListener('click',async()=>{
+        try{await navigator.share({title:'RIAN 공동 기억',url:shareUrl});}
+        catch(error){if(error.name!=='AbortError')notify('아래 주소를 휴대전화 브라우저에서 열 수 있습니다.',true);}
+      });
+    }
+  }
+  describeRoute();
+}
 let ceremonyBusy=false;
 if(document.getElementById('memory-mobile-entry'))location.replace(base+'#phone');
 function stageEvent(action,stage){
   // Fixed route segments only. Railway sees the stage, never a credential or response.
-  const mode=phoneMode?'phone':'desktop';
+  const mode=selectedRoute();
   fetch(base+'/api/passkey-event/'+action+'/'+mode+'/'+stage,{
     method:'POST',credentials:'omit',referrerPolicy:'no-referrer',keepalive:true,
     headers:{'content-type':'application/json'},body:'{}'
@@ -55,7 +102,7 @@ async function hasOwnerSession(){
 }
 function continueMemory(){
   // A fragment-only navigation would keep the old login DOM.
-  if(phoneMode)location.replace(base+'/mobile');
+  if(phoneMode||selectedRoute()==='desktop-hybrid')location.replace(base+'/mobile');
   else location.replace(base+'/memory-entry');
 }
 async function exclusiveCeremony(action,work){
@@ -64,6 +111,7 @@ async function exclusiveCeremony(action,work){
   const previous=center?.inert;
   if(center)center.inert=true;
   if(loginButton)loginButton.disabled=true;
+  if(picker)picker.disabled=true;
   try{
     if(!navigator.locks?.request)return await work();
     return await navigator.locks.request('rian-owner-passkey',{ifAvailable:true},async lock=>{
@@ -75,6 +123,7 @@ async function exclusiveCeremony(action,work){
     ceremonyBusy=false;
     if(center)center.inert=previous;
     if(loginButton)loginButton.disabled=false;
+    if(picker)picker.disabled=false;
   }
 }
 async function memoryCeremony(action,payload,extra={}){
@@ -89,14 +138,16 @@ async function memoryCeremony(action,payload,extra={}){
       }
       const options=await post(action+'/options',payload);
       const request={...options.optionsJSON,timeout:180000};
-      if(phoneMode){
-        request.hints=['client-device'];
-        // Keep the server-selected key IDs. Stored transport hints from the PC
-        // need not describe the passkey provider on this phone.
+      const route=selectedRoute();
+      if(route!=='desktop'){
+        request.hints=[route==='phone'?'client-device':'hybrid'];
+        // Preserve server-selected IDs without constraining a different device
+        // to the transports reported when the key was originally registered.
         if(request.allowCredentials)request.allowCredentials=request.allowCredentials.map(({id,type})=>({id,type}));
       }
       stage='signature';
-      notify(phoneMode?'이 휴대전화의 패스키 응답을 기다립니다.':'패스키 응답을 기다립니다. 이 탭을 그대로 두세요.');
+      notify(phoneMode?'이 휴대전화의 패스키 응답을 기다립니다.':route==='desktop-hybrid'?
+        'PC에서 연결된 휴대전화의 응답을 기다립니다.':'PC 브라우저의 패스키 응답을 기다립니다.');
       const response=await webauthn.startAuthentication({optionsJSON:request});
       stage='verify';
       stageEvent(action,'signed');
@@ -118,7 +169,7 @@ async function memoryCeremony(action,payload,extra={}){
       const reason=stage==='signature'?'브라우저가 서명을 돌려주지 않아 서버에 제출되지 않았습니다.':
         stage==='options'?'인증 요청을 준비하지 못했습니다.':
         stage==='verify'?'서버 검증 결과를 확인하지 못했습니다.':'서버 검증 후 로그인 세션이 확인되지 않았습니다.';
-      notify(reason+' ['+action+'/'+stage+' · '+serverCode+']',true);
+      notify(reason+' ['+action+'/'+selectedRoute()+'/'+stage+' · '+serverCode+']',true);
       if(action==='approve'&&stage==='verify')await refresh(true);
     }
   });
@@ -127,7 +178,6 @@ if(memoryPage&&loginButton){
   // Cross-site navigation can omit Strict cookies on the initial HTML request.
   // Only a same-origin server check may establish that this session is live.
   loginButton.disabled=true;
-  if(phoneMode)loginButton.textContent='이 휴대전화에서 패스키로 로그인';
   hasOwnerSession().then(active=>{
     if(active){stageEvent('login','resumed');continueMemory();}
     else loginButton.disabled=false;
