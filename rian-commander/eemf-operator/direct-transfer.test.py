@@ -535,13 +535,14 @@ class DirectTransferTest(unittest.TestCase):
         tls_context = old.socket.context
         old.shutdown()
         old.server_close()
-        self.server = direct.DirectReceiver(("127.0.0.1", 0), tls_context=tls_context,
+        # The signed endpoint includes its port. Restart the fixture on exactly that endpoint.
+        self.server = direct.DirectReceiver(old.server_address, tls_context=tls_context,
             public_key=self.public_key, target_device="eem", root_id="external-1", destination_root=self.dest,
             mount_anchor=self.dest.anchor, allow_loopback=True)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
-        args["address"] = "https://127.0.0.1:" + str(self.server.server_address[1])
+        self.assertEqual(args["address"], "https://127.0.0.1:" + str(self.server.server_address[1]))
         self.assertEqual(direct.send_file(public_key=self.public_key, **args)["state"], "DELIVERED")
         self.assertEqual(direct.file_sha(self.dest / "fault.bin"), claims["sha256"])
 
