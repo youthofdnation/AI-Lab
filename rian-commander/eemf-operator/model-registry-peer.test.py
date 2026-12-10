@@ -89,13 +89,14 @@ def run():
                 if method=="PUT" and path.startswith("/direct/v1/"):
                     writes.append(len(body))
                 return original(conn,method,path,body,headers or {},**kwargs)
-            def test_connection(_host, _port=None, **kwargs):
-                if _host != "100.64.0.1":
-                    return original_connection(_host, _port, **kwargs)
-                return original_connection("127.0.0.1", fixture.server.server_port, **kwargs)
-            original_connection=d.http.client.HTTPSConnection
+            # Python 3.12 resolves the class by name in super(HTTPSConnection, self).
+            original_init = d.http.client.HTTPSConnection.__init__
+            def test_connection(conn, host, port=None, **kwargs):
+                if host == "100.64.0.1":
+                    host, port = "127.0.0.1", fixture.server.server_port
+                original_init(conn, host, port, **kwargs)
             with patch.object(d.http.client.HTTPSConnection,"request",monitor), patch.object(
-                    d.http.client,"HTTPSConnection",side_effect=test_connection), patch.object(
+                    d.http.client.HTTPSConnection,"__init__",test_connection), patch.object(
                     d,"tailnet_preflight",return_value="DIRECT"):
                 for _ in range(8):
                     received=d.run_source_once(type("Local",(),{"request":staticmethod(call)})(),{src:str(source_root)},fixture.client_tls,

@@ -6,6 +6,7 @@ import {OAuth2Client} from 'google-auth-library';
 import QRCode from 'qrcode';
 import {OwnerCenterStore} from './owner-center-store.mjs';
 import {DirectOwnerOAuth} from './direct-owner-oauth.mjs';
+import {memoryFlowCookie} from './project-memory-oauth.mjs';
 import {planReadPolicy} from './read-policy-scope.mjs';
 
 const CLIENT=readFileSync(new URL('./owner-center-client.js',import.meta.url));
@@ -44,7 +45,7 @@ function html(content,status=200){
       'referrer-policy':'no-referrer','content-security-policy':"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}});
 }
 
-export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,formSecret,googleOwner=null,googleClient=null,transferIntents=null,directIssuer=null,clock=()=>Date.now()}){
+export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,formSecret,googleOwner=null,googleClient=null,transferIntents=null,directIssuer=null,memory=null,memoryOAuth=null,clock=()=>Date.now()}){
   const rpID=new URL(publicOrigin).hostname;
   if(!/^https:\/\//.test(publicOrigin)&&!/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(publicOrigin))throw Error('HTTPS_ORIGIN_REQUIRED');
   if(typeof formSecret!=='string'||Buffer.byteLength(formSecret)<48)throw Error('INVALID_FORM_SECRET');
@@ -100,6 +101,7 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
     const audit=store.db.prepare('SELECT object_id,action,ts FROM audit WHERE tenant=? AND actor=? ORDER BY id DESC LIMIT 80')
       .all(s.tenant,s.owner);
     return {owner:s.owner,tenant:s.tenant,session_expires_at:s.expires_at,auth_method:s.method,
+      ...(memory?{memory_projects:memory.summary(a)}:{}),
       passkeys:passkeys(s).map(k=>({id:k.id,id_suffix:k.id.slice(-8),created_at:k.created})),
       requests:requests.map(p=>({request_id:p.request_id,device:p.device,account:p.account,account_type:p.account_type,
         client_ref_suffix:p.client_ref.slice(-8),
@@ -233,6 +235,15 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       const p=queue.prepareReadPolicyChange({actor:actor(s),grantId:x.grant_id,scope:x.scope});
       return json({request_id:p.request_id,state:p.state});
     }
+    if(memoryOAuth&&path==='/v2/permissions/api/memory/consent'){
+      exact(x,['id'],['id']);
+      const redirect=memoryOAuth.consent(cookie(request,memoryOAuth.bindingName),s,x.id);
+      return json({redirect},200,{'set-cookie':memoryFlowCookie('')});
+    }
+    if(memory&&path==='/v2/permissions/api/memory/revoke'){
+      exact(x,['memory_id'],['memory_id']);
+      return json(memory.setGrant(actor(s),x.memory_id,null));
+    }
     if(path==='/v2/permissions/api/revoke'){
       exact(x,['grant_id'],['grant_id']);
       return json(queue.revokeGrant({actor:actor(s),grantId:x.grant_id}));
@@ -243,12 +254,24 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       return json(transferIntents.cancel(actor(s),x.request_id));
     }
     if(path==='/v2/permissions/api/approve/options'){
-      exact(x,['request_id','job_id','transfer_id','transfer_ids','scope']);
-      if([x.request_id,x.job_id,x.transfer_id,x.transfer_ids].filter(Boolean).length!==1)throw Error('INVALID_APPROVAL_TARGET');
+      const targets=['request_id','job_id','transfer_id','transfer_ids'];
+      if(memory)targets.push('memory_id','import_session');
+      exact(x,[...targets,'scope']);
+      if(targets.filter(k=>x[k]).length!==1)throw Error('INVALID_APPROVAL_TARGET');
       const keys=passkeys(s);
       if(!keys.length)throw Error('PASSKEY_NOT_REGISTERED');
       let kind,requestId,scopeHash,scopeJson=null;
-      if(x.transfer_ids){
+      if(memory&&Object.hasOwn(x,'memory_id')){
+        exact(x,['memory_id'],['memory_id']);
+        kind='approve_memory';
+        requestId=x.memory_id;
+        scopeHash=memory.approvalHash(actor(s),requestId);
+      }else if(memory&&Object.hasOwn(x,'import_session')){
+        exact(x,['import_session'],['import_session']);
+        kind='import_memory';
+        scopeHash=memory.importScope(actor(s),x.import_session);
+        requestId=x.import_session.session_id;
+      }else if(x.transfer_ids){
         const batch=transferBatchPreview(s,x.transfer_ids);
         kind='approve_transfer_batch';requestId=batch.previews[0].request_id;scopeHash=batch.digest;
         scopeJson=JSON.stringify(batch.previews.map(p=>p.request_id));
@@ -281,10 +304,16 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       return json({challenge_id:c.id,kind,optionsJSON:options});
     }
     if(path==='/v2/permissions/api/approve/verify'){
-      exact(x,['challenge_id','response','kind'],['challenge_id','response','kind']);
-      if(!['approve_policy','approve_job','approve_transfer','approve_direct','approve_transfer_batch'].includes(x.kind))throw Error('INVALID_APPROVAL_TARGET');
+      const keys=['challenge_id','response','kind'];
+      if(memory&&x.kind==='import_memory')keys.push('import_session');
+      exact(x,keys,keys);
+      const kinds=['approve_policy','approve_job','approve_transfer','approve_direct','approve_transfer_batch'];
+      if(memory)kinds.push('approve_memory','import_memory');
+      if(!kinds.includes(x.kind))throw Error('INVALID_APPROVAL_TARGET');
       const c=auth.consumeChallenge({id:x.challenge_id,kind:x.kind,tenant:s.tenant,owner:s.owner,sessionSha:s.sha});
       await verifyAssertion(x.response,c.challenge,s.tenant,s.owner);
+      if(c.kind==='approve_memory')return json(memory.setGrant(actor(s),c.request_id,c.scope_hash));
+      if(c.kind==='import_memory')return json(memory.importSession(actor(s),x.import_session,c.scope_hash));
       if(c.kind==='approve_transfer_batch'){
         let batch;
         try{batch=transferBatchPreview(s,JSON.parse(c.scope_json));}catch{throw Error('TRANSFER_SCOPE_CHANGED');}
@@ -455,7 +484,23 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
         '<p><a href="'+phoneEnroll+'">이 휴대전화에 패스키 처음 등록</a></p>'+
         '<p role="status" aria-live="polite" id="notice"></p><a id="phone-finish" hidden href="/v2/permissions">권한센터에서 파일 전송 확인</a></section></main>');
     }
+    if(memoryOAuth&&method==='GET'&&path==='/v2/permissions/memory-entry'){
+      return html('<main><h1>공동 프로젝트 연결</h1><a id="continue-memory-login" href="/v2/permissions">권한센터에서 계속</a></main>');
+    }
     if(method==='GET'&&path==='/v2/permissions'){
+      if(memoryOAuth&&s){
+        let pending;
+        try{pending=memoryOAuth.pending(cookie(request,memoryOAuth.bindingName),s);}catch{pending=null;}
+        if(pending){
+          const labels={read:'조회',append:'기록 추가',review:'교차검토'};
+          return html('<main><h1>공동 프로젝트 연결 승인</h1><section><h2>'+escapeHtml(pending.project)+' · '+escapeHtml(pending.projectId)+'</h2>'+
+            '<p>'+escapeHtml(pending.provider)+' · '+escapeHtml(pending.permissions.map(p=>labels[p]).join(', '))+'</p>'+
+            '<p>응답 주소 <code>'+escapeHtml(pending.redirect)+'</code></p><p>프로젝트 승인 만료 '+new Date(pending.expires*1000).toISOString()+'</p>'+
+            (pending.refresh?'<p>승인 기간 중 이 앱의 연결을 자동 갱신합니다.</p>':'')+
+            '<button id="consent-memory" data-id="'+escapeHtml(pending.id)+'">이 앱에 연결</button>'+
+            '<button id="cancel-memory">취소</button><p role="status" id="notice"></p></section></main>');
+        }
+      }
       const pending=directOAuth?.pending(transferFlow(request));
       if(pending&&s){
         if(s.owner!==pending.owner||s.tenant!==pending.tenant)return fail('OWNER_SCOPE_MISMATCH',403);
@@ -484,6 +529,9 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
     if(method==='GET'&&path==='/v2/permissions/api/state'){
       if(!s)return fail('OWNER_LOGIN_REQUIRED',401);
       try{return json(summary(s));}catch{return fail('STATE_UNAVAILABLE',500);}
+    }
+    if(memoryOAuth&&method==='POST'&&path==='/v2/permissions/memory-cancel'&&sameOrigin(request)){
+      return json({ok:true},200,{'set-cookie':memoryFlowCookie('')});
     }
     if(method==='POST'&&path==='/v2/permissions/login'){
       if(!sameOrigin(request))return html('<main><h1>다른 출처의 로그인 요청 차단</h1></main>',403);

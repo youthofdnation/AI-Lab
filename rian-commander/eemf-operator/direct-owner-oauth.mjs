@@ -20,8 +20,12 @@ export function registeredRedirect(value){
 // Browser interaction and the one-use code live at the permission center.
 // The gateway remains the issuer and authenticates both back-channel calls.
 export class DirectOwnerOAuth {
-  constructor(store,issuer,clock=()=>Date.now()){
+  constructor(store,issuer,clock=()=>Date.now(),purpose='transfer'){
     if(new URL(issuer).origin!==issuer||!issuer.startsWith('https://'))throw Error('INVALID_TRANSFER_ISSUER');
+    if(!['transfer','memory'].includes(purpose))throw Error('INVALID_OAUTH_PURPOSE');
+    this.resource=issuer+(purpose==='memory'?'/v2/collaboration/mcp':'/mcp');
+    this.scope=purpose==='memory'?'project:memory':'eemf:operate';
+    this.consentEvent=purpose==='memory'?'MEMORY_OAUTH_CONSENT':'DIRECT_OAUTH_CONSENT';
     this.store=store;this.issuer=issuer;this.now=()=>Math.floor(clock()/1000);
     store.db.exec(`CREATE TABLE IF NOT EXISTS direct_oauth_requests (
       id TEXT PRIMARY KEY, tenant TEXT NOT NULL, owner TEXT NOT NULL, expires INTEGER NOT NULL,
@@ -41,8 +45,8 @@ export class DirectOwnerOAuth {
   prepare(actor,data){
     if(actor.kind!=='owner'||!data||Object.keys(data).sort().join(',')!=='challenge,client_id,redirect,resource,scope,state'||
        !opaque.test(data.challenge)||typeof data.client_id!=='string'||!/^rian\.[\w.-]{1,2995}$/.test(data.client_id)||
-       !registeredRedirect(data.redirect)||data.resource!==this.issuer+'/mcp'||typeof data.state!=='string'||data.state.length>2048||
-       !['eemf:operate','eemf:operate offline_access','offline_access eemf:operate'].includes(data.scope))
+       !registeredRedirect(data.redirect)||data.resource!==this.resource||typeof data.state!=='string'||data.state.length>2048||
+       ![this.scope,this.scope+' offline_access','offline_access '+this.scope].includes(data.scope))
       throw Error('INVALID_AUTHORIZATION_REQUEST');
     return this.store.transaction(()=>{
       this.store.db.prepare('DELETE FROM direct_oauth_requests WHERE expires<=?').run(this.now());
@@ -73,7 +77,11 @@ export class DirectOwnerOAuth {
     const row=this.browserRequest(cookie);
     return row&&!row.code?row:null;
   }
-  data(row){return JSON.parse(this.store.decrypt(row,'direct-oauth|'+row.id).toString());}
+  data(row){
+    const request=JSON.parse(this.store.decrypt(row,'direct-oauth|'+row.id).toString());
+    if(request.resource!==this.resource)throw Error('INVALID_GRANT');
+    return request;
+  }
   // The phone receives a user code, never the browser binding or the OAuth code.
   // The signed-in owner compares it with the PC and confirms the registered callback.
   startPhone(cookie,secret){
@@ -146,7 +154,7 @@ export class DirectOwnerOAuth {
     const code=random(),request=this.data(row),url=new URL(request.redirect);
     this.store.db.prepare('UPDATE direct_oauth_requests SET code=?,session_sha=?,expires=? WHERE id=?')
       .run(digest(code),session.sha,Math.min(this.now()+90,session.expires_at,row.expires),row.id);
-    this.store.audit(row.tenant,row.owner,row.id,'DIRECT_OAUTH_CONSENT',this.now());
+    this.store.audit(row.tenant,row.owner,row.id,this.consentEvent,this.now());
     url.searchParams.set('code',code);url.searchParams.set('iss',this.issuer);
     if(request.state)url.searchParams.set('state',request.state);
     return url.toString();

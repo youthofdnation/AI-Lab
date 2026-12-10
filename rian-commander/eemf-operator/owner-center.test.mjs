@@ -2,7 +2,7 @@ import test from 'node:test';
 import './transfer-owner-center.test.mjs';
 import './passkey-feedback.test.mjs';
 import assert from 'node:assert/strict';
-import {createHash,randomBytes,generateKeyPairSync,sign} from 'node:crypto';
+import {createHash,randomBytes} from 'node:crypto';
 import {mkdtempSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -14,36 +14,10 @@ import {hashApprovalPassword} from './long-job-http.mjs';
 import {createOwnerCenter} from './owner-center.mjs';
 import {OwnerCenterStore} from './owner-center-store.mjs';
 import {createStagingService,stagingConfigFromEnv} from './staging-server.mjs';
-import {encodeCBOR} from '@levischuck/tiny-cbor';
+import {syntheticPasskey} from './test-passkey.mjs';
 
 const origin='https://center.example.test';
 const sha=x=>createHash('sha256').update(x).digest('hex');
-const b64=x=>Buffer.from(x).toString('base64url');
-function syntheticPasskey(){
-  const {publicKey,privateKey}=generateKeyPairSync('ec',{namedCurve:'prime256v1'});
-  const jwk=publicKey.export({format:'jwk'}),id=randomBytes(32),rpHash=createHash('sha256').update('center.example.test').digest();
-  const cose=Buffer.from(encodeCBOR(new Map([[1,2],[3,-7],[-1,1],[-2,Buffer.from(jwk.x,'base64url')],[-3,Buffer.from(jwk.y,'base64url')]])));
-  const clientData=(type,challenge,clientOrigin=origin)=>Buffer.from(JSON.stringify({type,challenge,origin:clientOrigin,crossOrigin:false}));
-  return {
-    id:b64(id),
-    registration(challenge){
-      const length=Buffer.alloc(2);length.writeUInt16BE(id.length);
-      const authData=Buffer.concat([rpHash,Buffer.from([0x45]),Buffer.alloc(4),Buffer.alloc(16),length,id,cose]);
-      const attestation=encodeCBOR(new Map([['fmt','none'],['attStmt',new Map()],['authData',new Uint8Array(authData)]]));
-      return {id:b64(id),rawId:b64(id),type:'public-key',authenticatorAttachment:'platform',
-        response:{clientDataJSON:b64(clientData('webauthn.create',challenge)),attestationObject:b64(attestation),transports:['internal']},
-        clientExtensionResults:{}};
-    },
-    assertion(challenge,counter=1,{uv=true,clientOrigin=origin}={}){
-      const count=Buffer.alloc(4);count.writeUInt32BE(counter);
-      const authData=Buffer.concat([rpHash,Buffer.from([uv?0x05:0x01]),count]);
-      const client=clientData('webauthn.get',challenge,clientOrigin);
-      const signature=sign('sha256',Buffer.concat([authData,createHash('sha256').update(client).digest()]),privateKey);
-      return {id:b64(id),rawId:b64(id),type:'public-key',response:{authenticatorData:b64(authData),
-        clientDataJSON:b64(client),signature:b64(signature),userHandle:null},clientExtensionResults:{}};
-    }
-  };
-}
 function fixture(t,clock=()=>Date.now()){
   const dir=mkdtempSync(join(tmpdir(),'rian-owner-center-'));
   const filename=join(dir,'stage.db'),storageKey=randomBytes(32).toString('hex');

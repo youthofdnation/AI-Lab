@@ -6,6 +6,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY tenant-artifact-core.mjs tenant-artifact-http.mjs tenant-job-policy.mjs ./
 COPY staging-sqlite.mjs durable-tenant-artifacts.mjs durable-tenant-jobs.mjs ./
+COPY project-memory.mjs project-memory-http.mjs project-memory-oauth.mjs ./
 COPY model-registry.mjs model-registry-http.mjs transfer-http.mjs transfer-intents.mjs direct-transfer-control.mjs ./
 COPY outlook-ops-scope.mjs long-job-kinds.mjs mail-review-scope.mjs read-policy-scope.mjs read-policy-store.mjs durable-long-jobs.mjs long-job-http.mjs owner-center-store.mjs owner-center.mjs owner-center-client.js staging-server.mjs ./
 COPY direct-owner-oauth.mjs staging-entry.mjs ./

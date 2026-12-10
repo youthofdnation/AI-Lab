@@ -134,6 +134,19 @@ if(phoneForm){
 }
 
 if(document.getElementById('continue-transfer-login'))location.replace(base);
+if(document.getElementById('continue-memory-login'))location.replace(base);
+document.getElementById('consent-memory')?.addEventListener('click',async event=>{
+  const button=event.currentTarget;
+  button.disabled=true;
+  try{
+    const result=await post('memory/consent',{id:button.dataset.id});
+    location.assign(result.redirect);
+  }catch{notify('프로젝트 승인이나 연결 요청이 만료됐습니다.',true);}
+});
+document.getElementById('cancel-memory')?.addEventListener('click',async()=>{
+  const result=await fetch(base+'/memory-cancel',{method:'POST',credentials:'same-origin'});
+  if(result.ok)location.replace(base);
+});
 document.getElementById('consent-transfer')?.addEventListener('click',async event=>{
   const button=event.currentTarget;button.disabled=true;
   try{
@@ -162,6 +175,51 @@ function scopeForm(id,features,allowed,duration,maxDays,maxMessages,buttonLabel,
     '<button type="submit">'+esc(buttonLabel)+'</button></form>';
 }
 const allMail=['mail.status','mail.sync','mail.search','mail.recent','mail.review_pending','mail.read'];
+function memorySection(projects){
+  if(!projects?.length)return '';
+  const labels={read:'조회',append:'기록 추가',review:'교차검토'};
+  return '<section><h2>AI 공동 프로젝트 기억</h2><p>승인한 AI가 이 프로젝트의 기존 기록과 기간 중 추가되는 기록을 볼 수 있습니다.</p>'+
+    projects.map(p=>'<article><h3>'+esc(p.name)+' · '+esc(p.project_id)+'</h3><p>기록 '+esc(p.revision)+'건</p>'+
+      p.clients.map(c=>'<p>'+esc(c.provider)+' · '+esc(c.client_id)+' · '+esc(c.permissions.map(k=>labels[k]).join(', '))+
+        (c.redirect_uri?' · <code>'+esc(c.redirect_uri)+'</code>':'')+
+        (c.expires_at?' · '+esc(when(c.expires_at))+' 만료 <button data-action="revoke-memory" data-id="'+esc(c.id)+'">즉시 철회</button>':
+          ' <button data-action="approve-memory" data-id="'+esc(c.id)+'">'+esc(c.minutes)+'분간 허용</button>')+'</p>').join('')+
+      '<details><summary>RIAN State 대화 요약 가져오기</summary><p>이 프로젝트의 AI에 공개할 수 있는 요약을 선택하고 전송할 내용을 확인하세요.</p>'+
+      '<input type="file" aria-label="세션 요약 JSON" accept=".json" data-project="'+esc(p.project_id)+'">'+
+      '<pre></pre><button disabled data-action="import-memory">확인한 요약 공유</button></details></article>').join('')+'</section>';
+}
+const memoryImports=new WeakMap();
+center?.addEventListener('change',async event=>{
+  const input=event.target;
+  if(!input.matches('input[type=file][data-project]'))return;
+  const details=input.closest('details'),button=details.querySelector('button'),preview=details.querySelector('pre');
+  button.disabled=true;
+  memoryImports.delete(button);
+  preview.textContent='';
+  const file=input.files[0];
+  if(!file)return;
+  try{
+    if(file.size>64000)throw Error('64,000바이트 이하의 요약 파일을 선택하세요.');
+    const session=JSON.parse(await file.text());
+    if(input.files[0]!==file)return;
+    if(session.project!==input.dataset.project||!session.records?.length)throw Error('프로젝트와 요약 형식을 확인하세요.');
+    preview.textContent=JSON.stringify(session,null,2);
+    memoryImports.set(button,session);
+    button.disabled=false;
+  }catch{preview.textContent='프로젝트 ID, 세션 요약 형식과 파일 크기(64,000바이트 이하)를 확인하세요.';}
+});
+async function approveMemory(button){
+  if(!available())return;
+  const session=memoryImports.get(button);
+  const importing=button.dataset.action==='import-memory';
+  if(importing&&!session)throw Error('먼저 공유할 요약을 선택하세요.');
+  const payload=importing?{import_session:session}:{memory_id:button.dataset.id};
+  const options=await post('approve/options',payload);
+  const response=await webauthn.startAuthentication({optionsJSON:options.optionsJSON});
+  const result=await post('approve/verify',{kind:options.kind,challenge_id:options.challenge_id,response,...(importing?payload:{})});
+  notify(importing?'프로젝트에 요약 '+result.added+'건을 추가했습니다.':'프로젝트 접근을 '+when(result.expires_at)+'까지 허용했습니다.');
+  await refresh(true);
+}
 function render(state){
   const pending=state.requests.filter(p=>p.state==='PENDING'||p.renewable);
   const completed=state.requests.filter(p=>p.state==='APPROVED');
@@ -173,6 +231,7 @@ function render(state){
       state.passkeys.map(k=>'<p>패스키 …'+esc(k.id_suffix)+' · '+esc(when(k.created_at))+
         ' <button data-action="revoke-passkey" data-id="'+esc(k.id)+'">패스키 철회</button></p>').join(''):'')+
     '<button data-action="logout">로그아웃</button></section>'+
+    memorySection(state.memory_projects)+
     (state.transfers?.length?'<section><h2>등록 PC 간 파일 전송</h2><p>원본 경로와 해시를 확인해 주세요. 승인 방식은 파일에 적용된 정책에 따라 표시됩니다. 기존 중계 전송의 파일 최대 10개만 일괄 선택할 수 있습니다.</p><button data-action="approve-transfer-batch">선택한 중계 파일 일괄 승인</button>'+
       state.transfers.map(t=>'<article><h3>'+esc(t.source_device)+' → '+esc(t.target_device)+(t.transport==='DIRECT'?' · 직접 mTLS':'')+'</h3><p>원본: <code>'+esc(t.source_path)+'</code>'+
         (t.model_scope?(t.model_scope.revoked?' · 모델 전송 권한 철회':
@@ -232,7 +291,7 @@ async function refresh(force=false){
     appliedStateRequest=request;
     showRegistrationState(data.passkeys);
     if(force||serialized!==last){
-      if(!force&&(document.activeElement?.closest('#center article')||center.querySelector('input[name=transfer_selected]:checked')))return;
+      if(!force&&(document.activeElement?.closest('#center article')||center.querySelector('input[name=transfer_selected]:checked, details[open] input[data-project]')))return;
       last=serialized;render(data);
     }
   }catch(error){if(request===stateRequest && !notice?.textContent)notify(error.message,true);}
@@ -364,6 +423,12 @@ center?.addEventListener('click',async event=>{
   button.disabled=true;
   try{
     if(button.dataset.action==='register')await enroll();
+    else if(['approve-memory','import-memory'].includes(button.dataset.action))await approveMemory(button);
+    else if(button.dataset.action==='revoke-memory'){
+      await post('memory/revoke',{memory_id:button.dataset.id});
+      notify('프로젝트 접근을 철회했습니다.');
+      await refresh(true);
+    }
     else if(button.dataset.action==='repeat-inventory')await approveJob(button.dataset.id,true);
     else if(button.dataset.action==='approve-job')await approveJob(button.dataset.id);
     else if(button.dataset.action==='confirm-transfer'){

@@ -14,6 +14,9 @@ import {LongJobKinds} from './long-job-kinds.mjs';
 import {createLongJobHandler} from './long-job-http.mjs';
 import {createOwnerCenter} from './owner-center.mjs';
 import {ModelRegistry} from './model-registry.mjs';
+import {ProjectMemory} from './project-memory.mjs';
+import {memoryHandler} from './project-memory-http.mjs';
+import {createMemoryOAuth} from './project-memory-oauth.mjs';
 import {TransferIntents} from './transfer-intents.mjs';
 import {createTransferHandler} from './transfer-http.mjs';
 import {DirectTransferControl,combinedTransferIntents,validateDirectRoute} from './direct-transfer-control.mjs';
@@ -98,6 +101,11 @@ export function stagingConfigFromEnv(env){
       cfg.googleOwner={...g,tenantId:owners[0].tenantId,ownerId:owners[0].ownerId};
     }
   }
+  if(env.RIAN_STAGE_COLLABORATION_JSON!==undefined){
+    if(!jobsEnabled||directOnly)throw Error('COLLABORATION_REQUIRES_OWNER_CENTER');
+    cfg.collaboration=parseJson(env.RIAN_STAGE_COLLABORATION_JSON,'COLLABORATION');
+    if(!Array.isArray(cfg.collaboration)||!cfg.collaboration.length)throw Error('INVALID_COLLABORATION');
+  }
   return cfg;
 }
 
@@ -105,6 +113,9 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
   if(!(store instanceof StagingSqlite))throw Error('INVALID_STORE');
   let artifactHandler=null,jobHandler=null,ownerCenter=null,jobs=null,directory=null,transferHandler=null,intents=null,direct=null;
   if(config.artifactsEnabled||config.jobsEnabled)directory=new TenantDirectory({principals:config.principals,devices:config.devices});
+  const memory=config.collaboration ? new ProjectMemory({store,directory,config,clock}) : null;
+  const memoryOAuth=memory?.hasWebClients ? createMemoryOAuth({memory,store,clock,publicOrigin:config.publicOrigin}) : null;
+  const collaboration=memory ? memoryHandler(memory,config.publicOrigin,memoryOAuth) : null;
   if(config.artifactsEnabled){
     const maxBytes=config.transferEnabled?(config.transferMaxBytes??ARTIFACT_MAX_BYTES):ARTIFACT_MAX_BYTES;
     const approval=new OwnerTransferApproval(config.artifactApprovalSecret,{maxBytes});
@@ -124,7 +135,7 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     jobs=new LongJobQueue({directory,store,kinds:new LongJobKinds({allowStorageInventory:config.allowStorageInventory===true,allowDiagnostics:config.allowDiagnostics===true,allowMailReviewTools:config.allowMailReviewTools===true}),clock,deviceKinds});
     recovery=jobs.recoverAfterRestart();
     jobHandler=createLongJobHandler({directory,queue:jobs,approvers:config.approvers,publicOrigin:config.publicOrigin,formSecret:config.formSecret,clock});
-    ownerCenter=createOwnerCenter({store,queue:jobs,directory,approvers:config.approvers,publicOrigin:config.publicOrigin,
+    ownerCenter=createOwnerCenter({store,queue:jobs,directory,memory,memoryOAuth,approvers:config.approvers,publicOrigin:config.publicOrigin,
       formSecret:config.formSecret,googleOwner:config.googleOwner,directIssuer:config.directIssuer,
       transferIntents:intents&&direct?combinedTransferIntents(intents,direct):(direct||intents),clock});
   }
@@ -145,6 +156,8 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     }
     const url=req.url||'';
     const target=url==='/v2/permissions'||url.startsWith('/v2/permissions/')?ownerCenter:
+      url==='/v2/collaboration/mcp'?collaboration:
+      memoryOAuth?.matches(url)?memoryOAuth.handle:
       transferHandler&&(url==='/v2/mcp'||url==='/v2/registry/mcp'||url.startsWith('/v2/transfer-requests/')||url.startsWith('/v2/direct-requests/'))?transferHandler:
       url.startsWith('/v2/mcp')||url.startsWith('/v2/agent/')||url.startsWith('/v2/approve/')||url.startsWith('/v2/policy/')?(transferHandler?null:jobHandler):url.startsWith('/v2/')?artifactHandler:null;
     if(!target){res.writeHead(404,{'content-type':'application/json'});res.end('{"error":"NOT_FOUND"}');return;}

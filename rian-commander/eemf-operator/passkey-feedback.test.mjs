@@ -44,6 +44,23 @@ test('an existing server registration has a receipt on first load and following 
   assert.equal(page.receipt.textContent,'');
 });
 
+test('the permission center shows only configured project actions and escapes untrusted labels',async()=>{
+  const page=await openPage();
+  assert.doesNotMatch(page.center.innerHTML,/approve-memory/);
+  page.state.memory_projects=[{project_id:'demo',name:'A <script> B',revision:3,clients:[{
+    id:'scope',client_id:'gemini',provider:'gemini',minutes:15,expires_at:null,permissions:['read','review']
+  }]}];
+  await page.listeners.poll();
+  assert.match(page.center.innerHTML,/A &lt;script&gt; B/);
+  assert.match(page.center.innerHTML,/조회, 교차검토/);
+  assert.match(page.center.innerHTML,/data-action="approve-memory" data-id="scope"/);
+  assert.doesNotMatch(page.center.innerHTML,/data-action="revoke-memory"/);
+  page.state.memory_projects[0].clients[0].expires_at=1900000000;
+  await page.listeners.poll();
+  assert.match(page.center.innerHTML,/data-action="revoke-memory" data-id="scope"/);
+  assert.doesNotMatch(page.center.innerHTML,/data-action="approve-memory"/);
+});
+
 test('registration shows waiting and verification, prevents duplicate prompts, then confirms',async()=>{
   let finishDevice,finishVerify;
   let prompts=0;
