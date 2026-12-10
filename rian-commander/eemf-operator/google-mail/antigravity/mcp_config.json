@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "rian-synthetic-mail": {
+      "serverUrl": "https://mail-stage.example.test/v2/google-mail/mcp",
+      "enabledTools": [
+        "mail_status",
+        "mail_sync",
+        "mail_search",
+        "mail_recent",
+        "mail_review_pending",
+        "mail_read",
+        "rian_v2_job_status"
+      ]
+    }
+  }
+}

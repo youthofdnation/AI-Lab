@@ -1,3 +1,5 @@
+import {googleRef} from './google-mail.mjs';
+import {googleTools,googleParams,googleResult} from './google-mail-boundary.mjs';
 /**
  * RIAN Commander V2 long-job HTTP surface for the isolated staging service.
  *
@@ -113,7 +115,7 @@ function tools(kinds){
 }
 const text=v=>({content:[{type:'text',text:JSON.stringify(v)}]});
 
-export function createLongJobHandler({directory,queue,approvers,publicOrigin,formSecret,clock=()=>Date.now()}){
+export function createLongJobHandler({directory,queue,googleMail=null,approvers,publicOrigin,formSecret,clock=()=>Date.now()}){
   if(!(directory instanceof TenantDirectory)||!(queue instanceof LongJobQueue))throw Error('INVALID_LONG_JOB_HANDLER');
   if(typeof publicOrigin!=='string'||!/^https?:\/\/[^/?#]+$/.test(publicOrigin))throw Error('INVALID_PUBLIC_ORIGIN');
   if(!/^https:\/\//.test(publicOrigin)&&!/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(publicOrigin))throw Error('HTTPS_ORIGIN_REQUIRED');
@@ -143,7 +145,8 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
   const managementUrl=publicOrigin+'/v2/permissions';
   const withApproval=s=>s.state==='AWAITING_APPROVAL'?{...s,approval_url:managementUrl,management_url:managementUrl}:s;
 
-  async function callTool(actor,name,args,clientRef){
+  async function callTool(actor,name,args,clientRef,access=null,implicitSince=false){
+    const requiredPolicyId=access?.policy.id??null;
     if(!args||typeof args!=='object'||Array.isArray(args))throw Error('INVALID_ARGUMENTS');
     if(name==='rian_v2_devices'){exact(args,[]);return {devices:queue.devices(actor)};}
     const mailSpec={mail_status:['mail.status',['coverage_offset','coverage_limit']],mail_sync:['mail.sync',['days','max_messages']],mail_archive_sync:['mail.sync',['max_messages']],
@@ -157,7 +160,7 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
       if(typeof args.device!=='string')throw Error('INVALID_ARGUMENTS');
       const params=Object.fromEntries(fields.filter(k=>args[k]!==undefined).map(k=>[k==='max_messages'?'maxMessages':k==='message_id'?'messageId':k==='attachment_index'?'attachmentIndex':k==='coverage_offset'?'coverageOffset':k==='coverage_limit'?'coverageLimit':k,args[k]]));
       if(name==='mail_archive_sync')params.mode='full';
-      return withApproval(queue.request({actor,deviceId:args.device,kind,params,requestKey:args.request_key,clientRef}));
+      return withApproval(queue.request({actor,deviceId:args.device,kind,params,requestKey:args.request_key,clientRef,requiredPolicyId,implicitSince}));
     }
     if(name==='rian_v2_storage_inventory' && queue.kinds.names().includes('storage.inventory')){
       exact(args,['device','request_key'],['device']);
@@ -194,15 +197,15 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
       exact(args,['job_id','wait_seconds'],['job_id']);
       const wait=args.wait_seconds===undefined?0:args.wait_seconds;
       if(!Number.isInteger(wait)||wait<0||wait>20)throw Error('INVALID_ARGUMENTS');
-      let s=queue.get({actor,jobId:args.job_id});
+      let s=queue.get({actor,jobId:args.job_id,clientRef,requiredPolicyId});
       const first=JSON.stringify([s.state,s.progress]),until=Date.now()+wait*1000;
-      while(!s.terminal&&Date.now()<until){await sleep(Math.min(1000,until-Date.now()));s=queue.get({actor,jobId:args.job_id});if(JSON.stringify([s.state,s.progress])!==first)break;}
+      while(!s.terminal&&Date.now()<until){await sleep(Math.min(1000,until-Date.now()));s=queue.get({actor,jobId:args.job_id,clientRef,requiredPolicyId});if(JSON.stringify([s.state,s.progress])!==first)break;}
       return withApproval(s);
     }
-    if(name==='rian_v2_list_jobs'){exact(args,['limit']);return {jobs:queue.list({actor,limit:args.limit===undefined?10:args.limit}).map(withApproval)};}
+    if(name==='rian_v2_list_jobs'){exact(args,['limit']);return {jobs:queue.list({actor,excludeGoogle:true,limit:args.limit===undefined?10:args.limit}).map(withApproval)};}
     if(name==='rian_v2_cancel_job'){exact(args,['job_id'],['job_id']);return queue.cancel({actor,jobId:args.job_id});}
-    if(name==='rian_v2_list_grants'){exact(args,[]);return {grants:queue.listGrants(actor)};}
-    if(name==='rian_v2_revoke_grant'){exact(args,['grant_id'],['grant_id']);return queue.revokeGrant({actor,grantId:args.grant_id});}
+    if(name==='rian_v2_list_grants'){exact(args,[]);return {grants:queue.listGrants(actor).filter(g=>!queue.isGooglePolicy(g.grant_id))};}
+    if(name==='rian_v2_revoke_grant'){exact(args,['grant_id'],['grant_id']);if(queue.isGooglePolicy(args.grant_id))throw Error('GRANT_NOT_FOUND');return queue.revokeGrant({actor,grantId:args.grant_id});}
     throw Error('UNKNOWN_TOOL');
   }
 
@@ -211,18 +214,44 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
     if(actor.kind!==kind)throw Error('UNAUTHENTICATED');
     return actor;
   };
-  async function mcp(request){
-    const actor=authenticate(request,'owner');
-    const clientRef=request.headers.get('x-rian-client-ref');
+  async function mcp(request,external=false){
+    let access=null;
+    if(external){
+      if(request.headers.has('origin')&&request.headers.get('origin')!==publicOrigin)return json({error:'INVALID_ORIGIN'},403);
+      try{access=googleMail.authenticate(request);}
+      catch{return Response.json({error:'invalid_token'},{status:401,headers:{'www-authenticate':googleMail.challenge}});}
+      if(request.method!=='POST')return new Response(null,{status:405,headers:{allow:'POST'}});
+    }
+    const actor=access?.actor??authenticate(request,'owner');
+    const clientRef=access?.client.ref??request.headers.get('x-rian-client-ref');
+    if(!external&&googleRef(clientRef))throw Error('UNAUTHENTICATED');
     const x=await jsonBody(request),id=x.id??null;
+    if(external)access=googleMail.authenticate(request);
+    const catalog=()=>access?googleTools(tools(queue.kinds),access):tools(queue.kinds);
     if(x.method==='notifications/initialized')return new Response(null,{status:202});
     let result;
-    if(x.method==='initialize')result={protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'rian-commander-v2-jobs',version:'2.0.0'}};
-    else if(x.method==='tools/list')result={tools:tools(queue.kinds)};
+    if(x.method==='initialize')result={protocolVersion:external&&['2025-11-25','2025-06-18'].includes(x.params?.protocolVersion)?x.params.protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'rian-commander-v2-jobs',version:'2.0.0'}};
+    else if(x.method==='tools/list')result={tools:catalog()};
     else if(x.method==='ping')result={};
     else if(x.method==='tools/call'){
-      try{result=text(await callTool(actor,x.params?.name,x.params?.arguments??{},clientRef&&/^[a-f0-9]{16,64}$/.test(clientRef)?clientRef:null));}
-      catch(e){result={isError:true,content:[{type:'text',text:publicError(e)}]};}
+      const name=x.params?.name;
+      try{
+        let args=x.params?.arguments??{};
+        const implicitSince=!!access&&name==='mail_search'&&args.since===undefined;
+        if(access){
+          if(!catalog().some(t=>t.name===name))throw Error('UNKNOWN_TOOL');
+          args=googleParams(access,name,args,clock());
+        }
+        const value=await callTool(actor,name,args,clientRef&&/^[a-f0-9]{16,64}$/.test(clientRef)?clientRef:null,access,implicitSince);
+        if(access){
+          const current=googleMail.authenticate(request);
+          result=text(googleResult(value,current.policy,clock()));
+          googleMail.audit(access.client,value.job_id,name.toUpperCase());
+        }else result=text(value);
+      }catch(e){
+        if(access)googleMail.audit(access.client,access.policy.id,'DENIED');
+        result={isError:true,content:[{type:'text',text:publicError(e)}]};
+      }
     }else return json({jsonrpc:'2.0',id,error:{code:-32601,message:'Unknown method'}});
     return json({jsonrpc:'2.0',id,result});
   }
@@ -395,7 +424,10 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
         }
         if(method==='POST')return await approve(request,approveMatch[1]);
       }
+      if(googleMail&&path==='/v2/google-mail/mcp')return await mcp(request,true);
       if(policyMatch&&UUID.test(policyMatch[1])){
+        try{if(googleRef(queue.readPolicyPreview(policyMatch[1]).client_ref))return json({error:'NOT_FOUND'},404);}
+        catch{return json({error:'NOT_FOUND'},404);}
         if(method==='GET'){
           let p;try{p=queue.readPolicyPreview(policyMatch[1]);}catch{return page('<h1>정책 요청을 찾을 수 없습니다.</h1>',404);}
           if(p.state==='APPROVED')return policyResultPage(p);

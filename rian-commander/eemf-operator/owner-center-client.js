@@ -39,11 +39,11 @@ function scopeFrom(form){
   return {features:data.getAll('features'),duration:data.get('duration'),
     maxSyncDays:Number(data.get('maxSyncDays')),maxSyncMessages:Number(data.get('maxSyncMessages'))};
 }
-function scopeForm(id,features,allowed,duration,maxDays,maxMessages,buttonLabel,kind){
+function scopeForm(id,features,allowed,duration,maxDays,maxMessages,buttonLabel,kind,external=false){
   return '<form data-action="'+kind+'" data-id="'+esc(id)+'"><p>허용 기능</p>'+featureChoices(features,allowed)+
-    '<label>유효기간 '+durationSelect(duration)+'</label>'+
-    '<label>동기화 최대 일수 <input type="number" name="maxSyncDays" min="1" max="14" value="'+esc(maxDays)+'" required></label>'+
-    '<label>동기화 최대 건수 <input type="number" name="maxSyncMessages" min="1" max="1000" value="'+esc(maxMessages)+'" required></label>'+
+    (external?'<p>외부 AI에 제공 · 최대 24시간</p><input type="hidden" name="duration" value="day">':'<label>유효기간 '+durationSelect(duration)+'</label>')+
+    '<label>'+(external?'조회·동기화 최대 일수':'동기화 최대 일수')+' <input type="number" name="maxSyncDays" min="1" max="'+(external?esc(maxDays):14)+'" value="'+esc(maxDays)+'" required></label>'+
+    '<label>'+(external?'조회 메일 총 한도 및 회당 동기화 건수':'동기화 최대 건수')+' <input type="number" name="maxSyncMessages" min="1" max="'+(external?esc(maxMessages):1000)+'" value="'+esc(maxMessages)+'" required></label>'+
     '<button type="submit">'+esc(buttonLabel)+'</button></form>';
 }
 const allMail=['mail.status','mail.sync','mail.search','mail.recent','mail.review_pending','mail.read'];
@@ -58,24 +58,28 @@ function render(state){
       state.passkeys.map(k=>'<p>패스키 …'+esc(k.id_suffix)+' · '+esc(when(k.created_at))+
         ' <button data-action="revoke-passkey" data-id="'+esc(k.id)+'">패스키 철회</button></p>').join(''):'')+
     '<button data-action="logout">로그아웃</button></section>'+
+    (state.google_mail?.length?'<section><h2>외부 AI 업무메일 연결</h2><p>회사에서 제공과 보관을 승인한 범위만 선택하세요. 메일은 외부 서비스에서 처리될 수 있습니다.</p>'+
+      state.google_mail.map(c=>'<article><h3>'+esc(c.name)+'</h3><p>'+esc(c.device)+' · '+esc(c.account)+' · 승인 근거 '+esc(c.approval_ref)+'</p><p>'+
+        esc(c.features.join(', '))+' · 최대 '+esc(c.max_days)+'일 / '+esc(c.max_messages)+'건</p>'+
+        '<button data-action="google-mail-request" data-id="'+esc(c.provider)+'">읽기 정책 요청</button></article>').join('')+'</section>':'')+
     '<section><h2>승인 대기 <small>자동 갱신</small></h2>'+
-    (pending.length?pending.map(p=>'<article><h3>'+esc(p.device)+' · '+esc(p.account)+'</h3><p>계정: '+esc(p.account_type)+
+    (pending.length?pending.map(p=>'<article><h3>'+esc(p.external_client||'')+' '+esc(p.device)+' · '+esc(p.account)+'</h3><p>계정: '+esc(p.account_type)+
       ' · OAuth 연결 …'+esc(p.client_ref_suffix)+' · 상태: '+(p.state==='EXPIRED'?'원래 15분 경과, 같은 요청에서 승인 가능':'승인 대기')+
       ' · 최종 가능 시간: '+esc(when(p.renewable_until_at))+'</p>'+
-      scopeForm(p.request_id,p.features,p.features,p.duration,p.max_days,p.max_messages,'패스키로 이 범위 승인','approve-policy')+'</article>').join(''):
+      scopeForm(p.request_id,p.features,p.features,p.duration,p.max_days,p.max_messages,'패스키로 이 범위 승인','approve-policy',!!p.external_client)+'</article>').join(''):
       '<p>대기 중인 읽기 전용 정책이 없습니다. ChatGPT의 기존 MCP에서 최초 정책 요청을 준비하면 이곳에 자동 표시됩니다.</p>')+
     (state.pending_jobs.length?'<h3>작업별 승인 대기</h3>'+state.pending_jobs.map(j=>'<article><p>'+esc(j.device)+' · '+esc(j.label)+
       ' · '+esc(j.state)+'</p><ul>'+j.lines.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul><p><code>'+esc(JSON.stringify(j.params))+
       '</code></p><button data-action="approve-job" data-id="'+esc(j.job_id)+'">패스키로 이번 작업만 승인</button>'+(j.kind==='storage.inventory'?'<button data-action="repeat-inventory" data-id="'+esc(j.job_id)+'">동일 장치 저장장치 조회를 24시간 동안 추가 12회 승인</button>':'')+'</article>').join(''):'')+
     '</section><section><h2>활성 권한</h2>'+(state.grants.length?state.grants.map(g=>{
       const p=state.requests.find(x=>x.request_id===g.grant_id);
-      return '<article><h3>'+esc(g.device)+' · '+esc(g.account||accountFor(g.grant_id))+'</h3><p>'+esc(g.kind)+' · '+esc(g.state)+
+      return '<article><h3>'+esc(p?.external_client||'')+' '+esc(g.device)+' · '+esc(g.account||accountFor(g.grant_id))+'</h3><p>'+esc(g.kind)+' · '+esc(g.state)+
         (p?' · OAuth 연결 …'+esc(p.client_ref_suffix):'')+
         ' · 만료: '+esc(when(g.expires_at))+' · 사용: '+esc(g.calls_used??0)+
         (g.runs_left===undefined?'':' · 남은 실행: '+esc(g.runs_left))+'</p><p>허용 기능: '+esc((g.features||[]).join(', ')||g.kind)+'</p>'+
         '<button data-action="revoke" data-id="'+esc(g.grant_id)+'">즉시 철회</button>'+
-        (g.kind==='read.policy'&&p?scopeForm(g.grant_id,g.features,allMail,p.duration,p.max_days,p.max_messages,
-          '변경 요청 만들기 (적용 전 패스키 재승인)','change-policy'):'')+'</article>';}).join(''):'<p>활성 권한이 없습니다.</p>')+
+        (g.kind==='read.policy'&&p?scopeForm(g.grant_id,g.features,p.external_client?p.features:allMail,p.duration,p.max_days,p.max_messages,
+          '변경 요청 만들기 (적용 전 패스키 재승인)','change-policy',!!p.external_client):'')+'</article>';}).join(''):'<p>활성 권한이 없습니다.</p>')+
     '</section><section><h2>요청 상태와 실행 이력</h2><p>완료 요청 '+completed.length+'건 · 최종 만료 요청 '+expired.length+'건</p>'+
     '<ul>'+state.requests.filter(p=>p.state==='APPROVED'||(p.state==='EXPIRED'&&!p.renewable)).slice(0,20).map(p=>
       '<li>'+esc(p.device)+' · '+esc(p.account)+' · '+esc(p.state==='APPROVED'?(p.grant?.state||'APPROVED'):'EXPIRED')+
@@ -145,6 +149,10 @@ center?.addEventListener('click',async event=>{
   button.disabled=true;
   try{
     if(button.dataset.action==='register')await enroll();
+    else if(button.dataset.action==='google-mail-request'){
+      await post('google-mail/request',{provider:button.dataset.id});await refresh(true);
+      notify('승인 대기 목록과 활성 권한을 확인하세요.');
+    }
     else if(button.dataset.action==='repeat-inventory')await approveJob(button.dataset.id,true);
     else if(button.dataset.action==='approve-job')await approveJob(button.dataset.id);
     else if(button.dataset.action==='revoke'){
@@ -162,4 +170,15 @@ center?.addEventListener('click',async event=>{
   }catch(error){notify('요청 실패: '+error.message,true);}
   finally{if(button.isConnected)button.disabled=false;}
 });
+if(document.getElementById('mail-entry'))location.replace(base);
+for(const action of ['consent','cancel']){
+  const button=document.getElementById('mail-'+action);
+  if(button)button.addEventListener('click',async()=>{
+    button.disabled=true;
+    try{
+      const result=await post('google-mail/'+action,action==='consent'?{id:button.dataset.id}:{});
+      location.replace(result.redirect||base);
+    }catch{notify('연결 요청이 만료되었거나 철회되었습니다. 앱에서 연결을 확인하세요.',true);}
+  });
+}
 if(center){refresh(true);setInterval(()=>refresh(),5000);}

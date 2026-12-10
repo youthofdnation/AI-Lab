@@ -1,3 +1,5 @@
+import {googleRef} from './google-mail.mjs';
+import {googleResult} from './google-mail-boundary.mjs';
 /**
  * RIAN Commander V2 durable long-running job queue (staging service only).
  *
@@ -66,7 +68,9 @@ export class LongJobQueue {
    * only be asked for those kinds (server-side, before any approval page); unlisted devices keep
    * every configured kind. The PC agent still enforces its own local allowlist independently.
    */
-  constructor({directory,store,kinds=new LongJobKinds(),clock=()=>Date.now(),limits={},deviceKinds=null}){
+  #mailKey;#allowsExternal;
+  constructor({directory,store,kinds=new LongJobKinds(),clock=()=>Date.now(),limits={},deviceKinds=null,externalMailKey=null,allowsExternal=()=>false}){
+    this.#mailKey=externalMailKey;this.#allowsExternal=allowsExternal;
     if(!(directory instanceof TenantDirectory)||!(store instanceof StagingSqlite)||!(kinds instanceof LongJobKinds)||typeof clock!=='function')throw Error('INVALID_LONG_JOB_QUEUE');
     this.#store=store;this.#directory=directory;this.#kinds=kinds;this.#clock=clock;this.#policies=new ReadPolicyStore(store,clock);
     this.#limits=Object.freeze({...LONG_JOB_LIMITS,...limits});
@@ -210,14 +214,20 @@ export class LongJobQueue {
   listReadPolicyRequests(actor,limit=50){this.#directory.assertOwner(actor);return this.#policies.listRequests(actor,limit);}
   readPolicyPreview(id){return this.#policies.preview(id);}
   approveReadPolicy({id,tenant,owner,scopeOverride=null}){return this.#policies.approve({id,tenant,owner,scopeOverride});}
-  request({actor,deviceId,kind,params,requestKey,clientRef=null}){
+  request({actor,deviceId,kind,params,requestKey,clientRef=null,requiredPolicyId=null,implicitSince=false}){
     this.#directory.assertOwner(actor);
     this.#directory.assertDevice(actor.tenantId,deviceId);
     if(!this.#kindAllowed(deviceId,kind))throw Error('KIND_NOT_ALLOWED_FOR_DEVICE');
     if(requestKey!==undefined&&requestKey!==null&&(typeof requestKey!=='string'||!KEY.test(requestKey)))throw Error('INVALID_REQUEST_KEY');
     if(clientRef!==null&&(typeof clientRef!=='string'||!/^[a-f0-9]{16,64}$/.test(clientRef)))throw Error('INVALID_CLIENT_REF');
     const {kind:spec,params:safe,specSha:canonicalSha}=this.#kinds.canonical(deviceId,kind,params);
-    const specSha=kind==='storage.inventory'?sha(JSON.stringify([canonicalSha,clientRef])):canonicalSha;
+    if(googleRef(clientRef)!==!!requiredPolicyId)throw Error('MAIL_SCOPE_DENIED');
+    if(requiredPolicyId&&requestKey)requestKey=sha(JSON.stringify([clientRef,requiredPolicyId,requestKey]));
+    // A retry of an implicit rolling search must not become a different job as the clock advances.
+    const querySha=requiredPolicyId&&implicitSince&&kind==='mail.search'
+      ?sha(JSON.stringify([deviceId,kind,{...safe,since:'rolling-policy-window'}])):canonicalSha;
+    const specSha=requiredPolicyId?sha(JSON.stringify([querySha,clientRef,requiredPolicyId])):
+      kind==='storage.inventory'?sha(JSON.stringify([canonicalSha,clientRef])):canonicalSha;
 
     const now=this.#now(),db=this.#db();
     return this.#store.transaction(()=>{
@@ -262,6 +272,7 @@ export class LongJobQueue {
         }
       }
       const policy=!grant&&!review&&clientRef!==null?this.#policies.find({actor,device:deviceId,clientRef,kind,params:safe}):null;
+      if(requiredPolicyId&&policy?.id!==requiredPolicyId)throw Error('MAIL_SCOPE_DENIED');
       const row={id,tenant:actor.tenantId};
       const enc=this.#store.encrypt(Buffer.from(JSON.stringify(safe),'utf8'),this.#aad('params',row));
       const state=(grant||review||policy)?'QUEUED':'AWAITING_APPROVAL';
@@ -354,6 +365,7 @@ export class LongJobQueue {
   }
   cancel({actor,jobId}){
     const j=this.#ownedRow(actor,jobId),now=this.#now();
+    if(googleRef(j.client_ref))throw Error('JOB_NOT_FOUND');
     if(TERMINAL.has(j.state))return this.#summary(j,{withResult:false});
     const next=j.state==='AWAITING_APPROVAL'?'APPROVAL_CANCELLED':j.state==='QUEUED'?'CANCELLED':'CANCEL_REQUESTED';
     return this.#store.transaction(()=>{
@@ -368,15 +380,23 @@ export class LongJobQueue {
       return this.#summary(this.#row(j.id),{withResult:false});
     });
   }
-  get({actor,jobId}){
+  get({actor,jobId,clientRef=null,requiredPolicyId=null}){
     this.reap();
-    return this.#summary(this.#ownedRow(actor,jobId));
+    const j=this.#ownedRow(actor,jobId);
+    if((googleRef(j.client_ref)||requiredPolicyId)&&(!requiredPolicyId||j.client_ref!==clientRef||
+      this.#policies.forJob(j.id)?.id!==requiredPolicyId))throw Error('JOB_NOT_FOUND');
+    return this.#summary(j);
   }
-  list({actor,limit=10}){
+  isGooglePolicy(id){
+    return typeof id==='string'&&googleRef(this.#db().prepare('SELECT client_ref FROM read_policies WHERE id=?').get(id)?.client_ref);
+  }
+  list({actor,limit=10,excludeGoogle=false}){
     this.#directory.assertOwner(actor);
     if(!Number.isInteger(limit)||limit<1||limit>50)throw Error('INVALID_LIMIT');
     this.reap();
-    return this.#db().prepare('SELECT * FROM long_jobs WHERE tenant=? AND owner=? ORDER BY created DESC,rowid DESC LIMIT ?').all(actor.tenantId,actor.id,limit).map(j=>this.#summary(j,{withResult:false}));
+    const filter=excludeGoogle?" AND (client_ref IS NULL OR length(client_ref)<>64 OR substr(client_ref,1,8) NOT IN ('ee0f0001','ee0f0002'))":'';
+    return this.#db().prepare('SELECT * FROM long_jobs WHERE tenant=? AND owner=?'+filter+' ORDER BY created DESC,rowid DESC LIMIT ?')
+      .all(actor.tenantId,actor.id,limit).map(j=>this.#summary(j,{withResult:false}));
   }
   listGrants(actor){
     this.#directory.assertOwner(actor);
@@ -417,6 +437,10 @@ export class LongJobQueue {
       const j=db.prepare("SELECT * FROM long_jobs WHERE tenant=? AND device=? AND state='QUEUED' AND queue_deadline>? ORDER BY approved_at ASC,created ASC LIMIT 1").get(actor.tenantId,deviceId,now);
       if(!j)return {job:null};
       const policy=this.#policies.forJob(j.id);
+      if(googleRef(j.client_ref)&&(!policy||policy.client_ref!==j.client_ref||!this.#allowsExternal(j.client_ref))){
+        db.prepare("UPDATE long_jobs SET state='CANCELLED',finished=? WHERE id=? AND state='QUEUED'").run(now,j.id);
+        this.#audit(j,'system','MAIL_EXTERNAL_DISABLED');return {job:null};
+      }
       if(policy&&(policy.state!=='ACTIVE'||policy.expires<=now||policy.account_fp!==accountFp||policy.account_type!==accountType)){
         db.prepare("UPDATE long_jobs SET state='CANCELLED',finished=? WHERE id=? AND state='QUEUED'").run(now,j.id);
         if(accountFp!==null&&accountType!==null&&(policy.account_fp!==accountFp||policy.account_type!==accountType)){
@@ -508,6 +532,27 @@ export class LongJobQueue {
         }
       }
       const policy=this.#policies.forJob(j.id);
+      if(googleRef(j.client_ref)){
+        // Filter before encrypted result persistence and before a hit can authorize a future body read.
+        let safe=null;
+        if(this.#mailKey&&this.#allowsExternal(j.client_ref)&&policy?.client_ref===j.client_ref&&policy.state==='ACTIVE'&&policy.expires>now&&exitCode===0){
+          try{
+            safe=googleResult({kind:j.kind,state:outcome,params:this.#params(j),result:parsed},policy,now*1000,this.#mailKey).result;
+          }catch{safe=null;}
+        }
+        parsed=safe||{ok:false};
+        if(Array.isArray(parsed.results)){
+          // Bound distinct IDs across different filters, not just a single page. Runs under the completion transaction.
+          const known=new Set(this.#db().prepare('SELECT msg_sha FROM read_policy_message_hashes WHERE policy_id=?').all(policy.id).map(x=>x.msg_sha));
+          parsed.results=parsed.results.filter(row=>{
+            const hash=reviewMessageHash(row.message_id);
+            if(!known.has(hash)&&known.size>=policy.max_messages){parsed.policy_limit_reached=true;return false;}
+            known.add(hash);return true;
+          });
+          parsed.count=parsed.results.length;
+          if(parsed.policy_limit_reached)delete parsed.next_offset;
+        }
+      }
       if(policy&&['mail.search','mail.recent','mail.review_pending'].includes(j.kind)&&outcome==='SUCCEEDED'&&exitCode===0&&
         policy.state==='ACTIVE'&&policy.expires>now)this.#policies.recordSearch(policy,parsed);
       const enc=this.#store.encrypt(Buffer.from(JSON.stringify(parsed),'utf8'),this.#aad('result',j));

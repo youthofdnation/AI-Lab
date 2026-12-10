@@ -4,6 +4,7 @@ import {readFileSync} from 'node:fs';
 import {generateRegistrationOptions,verifyRegistrationResponse,generateAuthenticationOptions,verifyAuthenticationResponse} from '@simplewebauthn/server';
 import {OAuth2Client} from 'google-auth-library';
 import {OwnerCenterStore} from './owner-center-store.mjs';
+import {googleRef,flowCookie as googleMailCookie} from './google-mail.mjs';
 import {planReadPolicy} from './read-policy-scope.mjs';
 
 const CLIENT=readFileSync(new URL('./owner-center-client.js',import.meta.url));
@@ -42,7 +43,7 @@ function html(content,status=200){
       'referrer-policy':'no-referrer','content-security-policy':"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}});
 }
 
-export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,formSecret,googleOwner=null,googleClient=null,clock=()=>Date.now()}){
+export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,formSecret,googleOwner=null,googleClient=null,googleMail=null,clock=()=>Date.now()}){
   const rpID=new URL(publicOrigin).hostname;
   if(!/^https:\/\//.test(publicOrigin)&&!/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(publicOrigin))throw Error('HTTPS_ORIGIN_REQUIRED');
   if(typeof formSecret!=='string'||Buffer.byteLength(formSecret)<48)throw Error('INVALID_FORM_SECRET');
@@ -73,9 +74,10 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
     const audit=store.db.prepare('SELECT object_id,action,ts FROM audit WHERE tenant=? AND actor=? ORDER BY id DESC LIMIT 80')
       .all(s.tenant,s.owner);
     return {owner:s.owner,tenant:s.tenant,session_expires_at:s.expires_at,auth_method:s.method,
+      ...(googleMail?{google_mail:googleMail.describe(s)}:{}),
       passkeys:passkeys(s).map(k=>({id:k.id,id_suffix:k.id.slice(-8),created_at:k.created})),
       requests:requests.map(p=>({request_id:p.request_id,device:p.device,account:p.account,account_type:p.account_type,
-        client_ref_suffix:p.client_ref.slice(-8),
+        client_ref_suffix:p.client_ref.slice(-8),external_client:googleMail?.name(p.client_ref),
         features:p.features,duration:p.duration,max_days:p.max_days,max_messages:p.max_messages,state:p.state,
         renewable:p.renewable,renewable_until_at:p.renewable_until_at,replace_policy_id:p.replace_policy_id,grant:p.grant})),
       grants:queue.listGrants(a),pending_jobs:pendingJobs.map(p=>({job_id:p.jobId,device:p.device,kind:p.kind,
@@ -127,6 +129,20 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       return json({ok:true},200,{'set-cookie':sessionCookie(created.token,1800)});
     }
     if(!s)return fail('OWNER_LOGIN_REQUIRED',401);
+    if(googleMail&&path==='/v2/permissions/api/google-mail/request'){
+      exact(x,['provider'],['provider']);
+      return json(googleMail.requestPolicy(s,x.provider));
+    }
+    if(googleMail&&path==='/v2/permissions/api/google-mail/consent'){
+      exact(x,['id'],['id']);
+      const redirect=googleMail.consent(s,cookie(request,'__Host-rian_google_mail'),x.id);
+      return json({redirect},200,{'set-cookie':googleMailCookie('')});
+    }
+    if(googleMail&&path==='/v2/permissions/api/google-mail/cancel'){
+      exact(x,[]);
+      googleMail.cancel(s,cookie(request,'__Host-rian_google_mail'));
+      return json({ok:true},200,{'set-cookie':googleMailCookie('')});
+    }
     if(path==='/v2/permissions/api/logout'){
       exact(x,[]);auth.logout(s);return json({ok:true},200,{'set-cookie':sessionCookie('',0)});
     }
@@ -176,6 +192,10 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
         const p=queue.readPolicyPreview(x.request_id);
         if(p.tenant!==s.tenant||p.owner!==s.owner||!(p.state==='PENDING'||p.renewable))throw Error('APPROVAL_NOT_PENDING');
         const chosen=scopeFor(p,x.scope);
+        if(googleRef(p.client_ref)){
+          if(!googleMail)throw Error('GOOGLE_MAIL_DISABLED');
+          googleMail.validatePolicy(p,chosen);
+        }
         kind='approve_policy';requestId=p.request_id;scopeHash=policyDigest(p,chosen);scopeJson=JSON.stringify(chosen);
       }else{
         const p=queue.approvalPreview(x.job_id);
@@ -204,6 +224,10 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
         const p=queue.readPolicyPreview(c.request_id),chosen=JSON.parse(c.scope_json);
         if(p.tenant!==s.tenant||p.owner!==s.owner||policyDigest(p,chosen)!==c.scope_hash)
           throw Error('POLICY_SCOPE_CHANGED');
+        if(googleRef(p.client_ref)){
+          if(!googleMail)throw Error('GOOGLE_MAIL_DISABLED');
+          googleMail.validatePolicy(p,chosen);
+        }
         const result=queue.approveReadPolicy({id:p.request_id,tenant:s.tenant,owner:s.owner,scopeOverride:chosen});
         store.audit(s.tenant,s.owner,p.request_id,'READ_POLICY_APPROVED_WITH_PASSKEY',now());
         return json(result);
@@ -278,7 +302,19 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
     if(method==='GET'&&path==='/v2/permissions/vendor.js')return new Response(BROWSER,{headers:{'content-type':'text/javascript; charset=utf-8','cache-control':'public, max-age=86400','x-content-type-options':'nosniff'}});
     if(method==='GET'&&path==='/v2/permissions/app.js')return new Response(CLIENT,{headers:{'content-type':'text/javascript; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'}});
     const s=session(request);
+    if(googleMail&&method==='GET'&&path==='/v2/permissions/google-mail-entry')
+      return html('<main><a id="mail-entry" href="/v2/permissions">업무메일 권한센터에서 계속</a></main>');
     if(method==='GET'&&path==='/v2/permissions'){
+      if(googleMail&&s){
+        let link;
+        try{link=googleMail.pending(s,cookie(request,'__Host-rian_google_mail'));}catch{link=null;}
+        if(link)return html('<main><h1>'+escapeHtml(link.name)+' 업무메일 연결</h1><section>'+
+          '<p>TEST-MAIL-01 · '+escapeHtml(link.account)+' · 최근 '+link.days+'일 · 최대 '+link.messages+'건</p><p>'+escapeHtml(link.features.join(', '))+'</p>'+
+          '<p>승인 근거 '+escapeHtml(link.approvalRef)+'</p><p>외부 AI에 승인된 메일 정보가 제공됩니다. '+(link.offline?'승인 기간 중 자동 갱신합니다.':'')+'</p>'+
+          '<p>'+escapeHtml(link.redirect)+' · '+new Date(link.expires*1000).toISOString()+' 만료</p>'+
+          '<button id="mail-consent" data-id="'+escapeHtml(link.id)+'">이 연결 허용</button><button id="mail-cancel">취소</button>'+
+          '<p role="status" id="notice"></p></section></main>');
+      }
       return html(s?'<main><h1>RIAN Commander 권한 관리센터</h1><p class="muted">승인 대기 요청을 자동 확인합니다. 새 링크가 필요하지 않습니다.</p><div id="notice" role="status"></div><div id="center"></div></main>':
         '<main><h1>RIAN Commander 권한 관리센터</h1><section><p>최초 소유자 인증 후 패스키를 등록할 수 있습니다. 이후 Windows Hello, Touch ID 또는 호환 모바일 인증으로 로그인하고 승인합니다.</p>'+
         (googleOwner?'<p><a href="/v2/permissions/google/start">휴대폰 Google 계정으로 소유자 확인</a></p>':'')+

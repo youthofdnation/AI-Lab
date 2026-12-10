@@ -110,3 +110,4 @@ allowlists, task-scoped source writes and per-session limits. Gateway restart
 invalidates in-memory grants and requires another owner approval for a new probe.
 Do not bypass an intentional executable restriction through Python subprocess
 wrappers. Any change to the agent's executable policy needs separate owner consent.
+[V2 합성메일용 Antigravity·Gemini 설정 및 합성메일 검증](google-mail/README.md) · 기본 비활성, 별도 승인 필요

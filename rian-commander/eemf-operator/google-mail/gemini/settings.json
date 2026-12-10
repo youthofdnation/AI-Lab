@@ -1,0 +1,28 @@
+{
+  "mcpServers": {
+    "rian-synthetic-mail": {
+      "httpUrl": "https://mail-stage.example.test/v2/google-mail/mcp",
+      "trust": false,
+      "includeTools": [
+        "mail_status",
+        "mail_sync",
+        "mail_search",
+        "mail_recent",
+        "mail_review_pending",
+        "mail_read",
+        "rian_v2_job_status"
+      ],
+      "oauth": {
+        "enabled": true,
+        "clientId": "rian.synthetic.gemini-cli",
+        "redirectUri": "http://127.0.0.1:8765/oauth/callback",
+        "authorizationUrl": "https://mail-stage.example.test/v2/google-mail/oauth/authorize",
+        "tokenUrl": "https://mail-stage.example.test/v2/google-mail/oauth/token",
+        "scopes": [
+          "mail:read",
+          "offline_access"
+        ]
+      }
+    }
+  }
+}

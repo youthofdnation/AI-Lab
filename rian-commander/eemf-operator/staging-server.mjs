@@ -13,6 +13,7 @@ import {LongJobQueue} from './durable-long-jobs.mjs';
 import {LongJobKinds} from './long-job-kinds.mjs';
 import {createLongJobHandler} from './long-job-http.mjs';
 import {createOwnerCenter} from './owner-center.mjs';
+import {googleMailAccess} from './google-mail.mjs';
 
 const LIMIT=110000;
 function parseJson(text,label){
@@ -51,6 +52,10 @@ export function stagingConfigFromEnv(env){
       throw Error('INVENTORY_DEVICE_NOT_ACTIVE_OR_ALLOWLIST_MISSING');
     member.allowedKinds=[...new Set([...member.allowedKinds,'storage.inventory'])];
   }
+  if(env.RIAN_STAGE_GOOGLE_MAIL_JSON!==undefined){
+    cfg.googleMail=parseJson(env.RIAN_STAGE_GOOGLE_MAIL_JSON,'GOOGLE_MAIL');
+    if(!jobsEnabled||!cfg.googleMail)throw Error('INVALID_GOOGLE_MAIL');
+  }
   return cfg;
 }
 
@@ -62,14 +67,16 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     const approval=new OwnerTransferApproval(config.artifactApprovalSecret);
     artifactHandler=createStagingArtifactHandler({directory,broker:new DurableTenantArtifactBroker({directory,approval,store,clock})});
   }
-  let recovery=null;
+  let recovery=null,googleMail=null;
   if(config.jobsEnabled){
     // Optional per-device allowlist: RIAN_STAGE_DEVICES_JSON [{id,tenantId,allowedKinds:["diag.wait"]}]
     const deviceKinds=new Map((config.devices||[]).filter(d=>d&&d.allowedKinds!==undefined).map(d=>[d.id,d.allowedKinds]));
-    jobs=new LongJobQueue({directory,store,kinds:new LongJobKinds({allowStorageInventory:config.allowStorageInventory===true,allowDiagnostics:config.allowDiagnostics===true,allowMailReviewTools:config.allowMailReviewTools===true}),clock,deviceKinds});
+    jobs=new LongJobQueue({directory,store,externalMailKey:config.googleMail?config.formSecret:null,
+      allowsExternal:ref=>!!googleMail?.name(ref),kinds:new LongJobKinds({allowStorageInventory:config.allowStorageInventory===true,allowDiagnostics:config.allowDiagnostics===true,allowMailReviewTools:config.allowMailReviewTools===true}),clock,deviceKinds});
     recovery=jobs.recoverAfterRestart();
-    jobHandler=createLongJobHandler({directory,queue:jobs,approvers:config.approvers,publicOrigin:config.publicOrigin,formSecret:config.formSecret,clock});
-    ownerCenter=createOwnerCenter({store,queue:jobs,directory,approvers:config.approvers,publicOrigin:config.publicOrigin,
+    if(config.googleMail)googleMail=googleMailAccess({store,queue:jobs,directory,config,clock});
+    jobHandler=createLongJobHandler({directory,queue:jobs,googleMail,approvers:config.approvers,publicOrigin:config.publicOrigin,formSecret:config.formSecret,clock});
+    ownerCenter=createOwnerCenter({store,queue:jobs,directory,googleMail,approvers:config.approvers,publicOrigin:config.publicOrigin,
       formSecret:config.formSecret,googleOwner:config.googleOwner,clock});
   }
   const reaper=jobs?setInterval(()=>{try{jobs.reap();store.sweep(Math.floor(clock()/1000));}catch{log('RIAN_STAGING_REAP_FAILED');}},5000):null;
@@ -84,6 +91,7 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     }
     const url=req.url||'';
     const target=url==='/v2/permissions'||url.startsWith('/v2/permissions?')||url.startsWith('/v2/permissions/')?ownerCenter:
+      googleMail?.matches(url)?googleMail.handle:googleMail&&url==='/v2/google-mail/mcp'?jobHandler:
       url.startsWith('/v2/mcp')||url.startsWith('/v2/agent/')||url.startsWith('/v2/approve/')||url.startsWith('/v2/policy/')?jobHandler:url.startsWith('/v2/')?artifactHandler:null;
     if(!target){res.writeHead(404,{'content-type':'application/json'});res.end('{"error":"NOT_FOUND"}');return;}
     const chunks=[];let size=0;
