@@ -71,6 +71,9 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
   const transferCookie=(value,ttl)=>'__Host-rian_transfer='+value+'; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age='+ttl;
   const transferFlow=request=>cookie(request,'__Host-rian_transfer');
   const phonePage='/v2/permissions/phone';
+  const phoneEnroll=phonePage+'/enroll';
+  const phoneCodeForm='<form id="phone-code-form"><label for="pair-code">내 PC에 표시된 연결 코드</label><input id="pair-code" required maxlength="11" autocapitalize="characters" spellcheck="false" autocomplete="off"><button>요청 확인</button></form>'+
+    '<div id="phone-review" hidden><p id="phone-details"></p><p>이 앱은 전송 경로와 상태를 조회하고 전송을 요청하거나 취소할 수 있습니다. 직접 시작한 연결인지 확인하세요.</p><button id="phone-approve">이 PC의 전송 연결 승인</button></div>';
   let phoneQR;
   const passkeys=s=>auth.credentials(s.tenant,s.owner);
   const summary=s=>{
@@ -152,6 +155,11 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       return json({ok:true},200,{'set-cookie':sessionCookie(created.token,1800)});
     }
     if(!s)return fail('OWNER_LOGIN_REQUIRED',401);
+    if(directOAuth&&path==='/v2/permissions/api/register/status'){
+      exact(x,['id'],['id']);
+      const key=auth.credential(x.id);
+      return json({registered:!!key&&key.tenant===s.tenant&&key.owner===s.owner});
+    }
     if(directOAuth&&path==='/v2/permissions/api/transfer/confirm'&&transferIntents?.approveReviewed){
       exact(x,['id','sha256'],['id','sha256']);
       return json(transferIntents.approveReviewed(actor(s),x.id,x.sha256));
@@ -340,11 +348,11 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       }
       return fail('NOT_FOUND',404);
     }
-    if(googleOwner&&method==='GET'&&path==='/v2/permissions/google/start'&&!url.search){
+    if(googleOwner&&method==='GET'&&!url.search&&(path==='/v2/permissions/google/start'||(directOAuth&&path===phoneEnroll+'/google'))){
       const state=randomBytes(32).toString('base64url'),nonce=randomBytes(32).toString('base64url');
       const verifier=randomBytes(32).toString('base64url');
       const challenge=auth.createChallenge({kind:'google_login',challenge:nonce,flowSha:sha(state),
-        scopeJson:JSON.stringify({verifier})});
+        scopeJson:JSON.stringify({verifier,phoneEnrollment:path===phoneEnroll+'/google'})});
       const fullState=challenge.id+'.'+state;
       const destination=oauth.generateAuthUrl({access_type:'online',scope:['openid','email'],
         response_type:'code',prompt:'select_account',state:fullState,nonce,
@@ -364,7 +372,7 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
         const [id,state]=received.split('.');
         if(!UUID.test(id)||!state||state.length!==43)throw Error('INVALID_STATE');
         const challenge=auth.consumeChallenge({id,kind:'google_login',flowSha:sha(state)});
-        const {verifier}=JSON.parse(challenge.scope_json);
+        const {verifier,phoneEnrollment}=JSON.parse(challenge.scope_json);
         const tokenResult=await oauth.getToken({code,codeVerifier:verifier,
           redirect_uri:publicOrigin+'/v2/permissions/google/callback'});
         const idToken=tokenResult.tokens?.id_token;
@@ -377,7 +385,7 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
           throw Error('OWNER_IDENTITY_MISMATCH');
         auth.bindGoogleIdentity({tenant:googleOwner.tenantId,owner:googleOwner.ownerId,subject:claims.sub});
         const created=auth.createSession({tenant:googleOwner.tenantId,owner:googleOwner.ownerId,method:'google'});
-        const response=new Response(null,{status:303,headers:{location:'/v2/permissions','cache-control':'no-store',
+        const response=new Response(null,{status:303,headers:{location:directOAuth&&phoneEnrollment===true?phoneEnroll:'/v2/permissions','cache-control':'no-store',
           'referrer-policy':'no-referrer'}});
         response.headers.append('set-cookie',clear);
         response.headers.append('set-cookie',sessionCookie(created.token,1800));
@@ -390,11 +398,23 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
     if(method==='GET'&&path==='/v2/permissions/vendor.js')return new Response(BROWSER,{headers:{'content-type':'text/javascript; charset=utf-8','cache-control':'public, max-age=86400','x-content-type-options':'nosniff'}});
     if(method==='GET'&&path==='/v2/permissions/app.js')return new Response(CLIENT,{headers:{'content-type':'text/javascript; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'}});
     const s=session(request);
+    if(directOAuth&&method==='GET'&&path===phoneEnroll){
+      const authorized=s&&['password','google'].includes(s.method);
+      return html('<main><h1>이 휴대전화에 패스키 등록</h1><section>'+
+        (authorized?'<p>소유자 확인을 마쳤습니다. 휴대전화 암호 관리자에 전송 권한센터 패스키를 저장하세요.</p>'+
+          '<button id="phone-register">이 휴대전화에 패스키 저장</button><div id="phone-after-register" hidden>'+phoneCodeForm+'</div>':
+          '<p>이 휴대전화의 첫 등록에는 기존 소유자 확인이 필요합니다.</p>'+
+          (googleOwner?'<p><a href="'+phoneEnroll+'/google">Google로 소유자 확인</a></p>':'')+
+          '<form method="POST" action="/v2/permissions/login"><input type="hidden" name="flow" value="phone-enroll">'+
+          '<label for="recovery">권한관리센터 복구 암호</label><input id="recovery" name="password" type="password" autocomplete="current-password" required>'+
+          '<p>직접 전송 최초 설정에서 지정한 첫 번째 암호입니다.</p><button>소유자 확인</button></form>')+
+        '<p role="status" aria-live="polite" id="notice"></p><a id="phone-finish" hidden href="/v2/permissions">권한센터에서 파일 전송 확인</a></section></main>');
+    }
     if(directOAuth&&method==='GET'&&path===phonePage){
       return html('<main><h1>휴대전화로 전송 연결 확인</h1><section>'+
-        (s?'<form id="phone-code-form"><label for="pair-code">내 PC에 표시된 연결 코드</label><input id="pair-code" required maxlength="11" autocapitalize="characters" spellcheck="false" autocomplete="off"><button>요청 확인</button></form>'+
-          '<div id="phone-review" hidden><p id="phone-details"></p><p>이 앱은 전송 경로와 상태를 조회하고 전송을 요청하거나 취소할 수 있습니다. 직접 시작한 연결인지 확인하세요.</p><button id="phone-approve">이 PC의 전송 연결 승인</button></div>':
-          '<p>휴대전화에 저장된 전송 권한센터 패스키로 본인을 확인한 뒤, 내 PC에 표시된 코드를 입력하세요.</p><button id="passkey-login">이 휴대전화에서 패스키로 인증</button>')+
+        (s?phoneCodeForm:
+          '<p>이 주소에서 만든 패스키가 휴대전화에 있으면 로그인하세요.</p><button id="passkey-login">이 휴대전화에서 패스키로 인증</button>')+
+        '<p><a href="'+phoneEnroll+'">이 휴대전화에 패스키 처음 등록</a></p>'+
         '<p role="status" aria-live="polite" id="notice"></p><a id="phone-finish" hidden href="/v2/permissions">권한센터에서 파일 전송 확인</a></section></main>');
     }
     if(method==='GET'&&path==='/v2/permissions'){
@@ -426,6 +446,7 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       if(!sameOrigin(request))return html('<main><h1>다른 출처의 로그인 요청 차단</h1></main>',403);
       if(request.headers.get('content-type')?.split(';')[0].trim().toLowerCase()!=='application/x-www-form-urlencoded')return fail('INVALID_BODY');
       const form=new URLSearchParams(await request.text()),password=form.get('password')||'',key=rateKey(request);
+      const returnPath=directOAuth&&form.get('flow')==='phone-enroll'?phoneEnroll:'/v2/permissions';
       if(!auth.loginAllowed(key))return html('<main><h1>로그인 시도 횟수 초과</h1><p>잠시 뒤 같은 주소에서 다시 시도하세요.</p></main>',429);
       let matches=[];
       if(password.length>=16&&password.length<=256){
@@ -434,10 +455,10 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
           if(timingSafeEqual(hash,known))matches.push(a);
         }
       }
-      if(matches.length!==1){auth.failedLogin(key);return html('<main><h1>소유자 인증 실패</h1><p role="alert">암호가 일치하지 않습니다. 권한은 변경되지 않았습니다.</p><a href="/v2/permissions">관리센터로 돌아가기</a></main>',401);}
+      if(matches.length!==1){auth.failedLogin(key);return html('<main><h1>소유자 인증 실패</h1><p role="alert">복구 암호가 일치하지 않습니다.</p><a href="'+returnPath+'">돌아가기</a></main>',401);}
       auth.clearLoginFailure(key);
       const created=auth.createSession({tenant:matches[0].tenantId,owner:matches[0].ownerId,method:'password'});
-      return new Response(null,{status:303,headers:{location:'/v2/permissions','cache-control':'no-store','set-cookie':sessionCookie(created.token,1800)}});
+      return new Response(null,{status:303,headers:{location:returnPath,'cache-control':'no-store','set-cookie':sessionCookie(created.token,1800)}});
     }
     if(method==='POST'&&path.startsWith('/v2/permissions/api/')){
       if(!sameOrigin(request))return fail('CROSS_ORIGIN_BLOCKED',403);

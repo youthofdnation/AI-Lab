@@ -91,9 +91,23 @@ test('phone-local passkey confirms only the displayed transfer client and both d
     const enter=await get('/v2/permissions/transfer-oauth/enter?request_uri='+oauth.prepare(f.oa,args));
     return enter.headers.get('set-cookie').split(';')[0];
   }
-  const pc=await desktop(),otherPC=await desktop(),key=syntheticPasskey(),initial=await f.login();
+  const pc=await desktop(),otherPC=await desktop(),key=syntheticPasskey();
+  assert.match(await (await get('/v2/permissions/phone')).text(),/휴대전화에 패스키 처음 등록/);
+  const enrollPath='/v2/permissions/phone/enroll',first=await (await get(enrollPath)).text();
+  assert.match(first,/권한관리센터 복구 암호/);assert.doesNotMatch(first,/id="phone-register"/);
+  const recover=(password,requestOrigin=origin)=>center(new Request(origin+'/v2/permissions/login',{method:'POST',
+    headers:{origin:requestOrigin},body:new URLSearchParams({password,flow:'phone-enroll'})}));
+  assert.equal((await recover('incorrect')).status,401);
+  assert.equal((await recover(f.pw,'https://other.example.test')).status,403);
+  assert.equal((await post('api/register/options',{})).status,401);
+  const recovered=await recover(f.pw);
+  assert.equal(recovered.status,303);assert.equal(recovered.headers.get('location'),enrollPath);
+  const initial=recovered.headers.get('set-cookie').split(';')[0];
+  assert.match(await (await get(enrollPath,initial)).text(),/id="phone-register"/);
+  assert.deepEqual(await (await post('api/register/status',{id:key.id},initial)).json(),{registered:false});
   const reg=await (await post('api/register/options',{},initial)).json();
   assert.equal((await post('api/register/verify',{challenge_id:reg.challenge_id,response:key.registration(reg.optionsJSON.challenge)},initial)).status,200);
+  assert.deepEqual(await (await post('api/register/status',{id:key.id},initial)).json(),{registered:true});
   const ceremony=await post('api/login/options',{}),login=await ceremony.json();
   const checked=await post('api/login/verify',{challenge_id:login.challenge_id,response:key.assertion(login.optionsJSON.challenge)},
     ceremony.headers.get('set-cookie').split(';')[0]);
@@ -107,6 +121,7 @@ test('phone-local passkey confirms only the displayed transfer client and both d
   assert.equal((await phone('review',{code},pc)).status,401);
   const wrongOwner=new OwnerCenterStore({store:f.store,clock:f.clock,rpID:new URL(origin).hostname})
     .createSession({tenant:'B',owner:'ob',method:'passkey'});
+  assert.deepEqual(await (await post('api/register/status',{id:key.id},'__Host-rian_owner='+wrongOwner.token)).json(),{registered:false});
   assert.equal((await phone('review',{code},'__Host-rian_owner='+wrongOwner.token)).status,410);
   const {id,redirect:shown}=await (await phone('review',{code},mobile)).json();
   assert.equal(shown,redirect);

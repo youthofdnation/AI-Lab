@@ -229,22 +229,39 @@ async function refresh(force=false){
 }
 async function enroll(){
   if(registering || !available())return;
+  const phoneButton=document.getElementById('phone-register');
   registering=true;
   unconfirmed=null;
-  notify('기기 인증 대기 중입니다. 휴대폰 또는 Windows Hello에서 확인해 주세요.');
+  if(phoneButton)phoneButton.disabled=true;
+  notify(phoneButton?'휴대전화에서 새 패스키 저장을 확인해 주세요.':'기기 인증 대기 중입니다. 휴대폰 또는 Windows Hello에서 확인해 주세요.');
   let credentialId;
+  const phoneComplete=()=>{
+    phoneButton.hidden=true;
+    document.getElementById('phone-after-register').hidden=false;
+    notify('이 휴대전화의 패스키 등록이 완료되었습니다. 내 PC의 연결 코드를 입력하세요.');
+  };
   try{
     const options=await post('register/options',{});
+    if(phoneButton){
+      options.optionsJSON.authenticatorSelection={...options.optionsJSON.authenticatorSelection,authenticatorAttachment:'platform'};
+      options.optionsJSON.hints=['client-device'];
+    }
     const response=await webauthn.startRegistration({optionsJSON:options.optionsJSON});
     credentialId=response.id;
     notify('기기 인증을 받았습니다. 서버에서 패스키 등록을 확인하고 있습니다.');
     const result=await post('register/verify',{challenge_id:options.challenge_id,response});
     if(result.registered!==true)throw Error('등록 확인 응답을 받지 못했습니다.');
-    notify(registrationComplete);
+    if(phoneButton)phoneComplete();else notify(registrationComplete);
   }catch(error){
     if(credentialId && !(error.status>=400 && error.status<500)){
-      unconfirmed={id:credentialId,checked:false};
-      notify('서버의 등록 결과를 확인 중입니다. 이 페이지에서 결과를 확인해 주세요.');
+      if(phoneButton){
+        const state=await post('register/status',{id:credentialId}).catch(()=>null);
+        if(state?.registered===true)phoneComplete();
+        else notify('서버에서 이번 패스키의 저장을 확인하지 못했습니다. 연결 상태를 확인해 주세요.',true);
+      }else{
+        unconfirmed={id:credentialId,checked:false};
+        notify('서버의 등록 결과를 확인 중입니다. 이 페이지에서 결과를 확인해 주세요.');
+      }
     }else if(error.name==='NotAllowedError' || error.name==='AbortError'){
       notify('기기 인증이 완료되지 않았습니다. 이 페이지로 돌아와 등록을 다시 시작할 수 있습니다.',true);
     }else{
@@ -252,11 +269,12 @@ async function enroll(){
     }
   }finally{
     registering=false;
-    const button=center.querySelector('button[data-action="register"]');
+    const button=phoneButton||center?.querySelector('button[data-action="register"]');
     if(button)button.disabled=false;
     await refresh(true);
   }
 }
+document.getElementById('phone-register')?.addEventListener('click',enroll);
 async function approvePolicy(form){
   if(!available())return;
   const request_id=form.dataset.id,scope=scopeFrom(form);

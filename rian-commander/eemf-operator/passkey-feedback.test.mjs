@@ -82,3 +82,28 @@ test('a cancelled phone prompt does not display a new success or submit verifica
   assert.match(page.notice.textContent,/기기 인증이 완료되지 않았습니다/);
   assert.equal(page.receipt.textContent,'');
 });
+
+test('first phone enrollment creates a local credential and unlocks code entry only after server confirmation',async()=>{
+  for(const confirmed of [true,false]){
+    let click,created=false;
+    const notice={setAttribute(){}},next={hidden:true},button={addEventListener:(_,fn)=>{click=fn;}};
+    const document={getElementById:id=>({'phone-register':button,'phone-after-register':next,notice})[id]};
+    const webauthn={browserSupportsWebAuthn:()=>true,startRegistration:async({optionsJSON})=>{
+      assert.equal(optionsJSON.authenticatorSelection.authenticatorAttachment,'platform');
+      assert.equal(optionsJSON.authenticatorSelection.userVerification,'required');
+      assert.equal(optionsJSON.hints[0],'client-device');created=true;return {id:'new-phone-key'};
+    }};
+    const fetch=async(url,init)=>{
+      let result;
+      if(url.endsWith('register/options'))result={challenge_id:'test',optionsJSON:{authenticatorSelection:{userVerification:'required'}}};
+      else if(url.endsWith('register/verify'))throw new TypeError('response lost');
+      else if(url.endsWith('register/status')){
+        assert.deepEqual(JSON.parse(init.body),{id:'new-phone-key'});result={registered:confirmed};
+      }else throw Error('unexpected endpoint');
+      return {ok:true,json:async()=>result};
+    };
+    runInNewContext(client,{document,window:{SimpleWebAuthnBrowser:webauthn},fetch});
+    await click();assert.equal(created,true);assert.equal(next.hidden,!confirmed);
+    assert.equal(notice.textContent.includes('등록이 완료'),confirmed);
+  }
+});
