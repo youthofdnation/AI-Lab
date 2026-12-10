@@ -135,3 +135,42 @@ test('a real handset uses its local picker even with no fragment or a stale PC p
     assert.ok(b.requests.includes('passkey-event/login/phone/signed'));
   }
 });
+
+function accountState(count=1,method='password'){
+  return {owner:'example',tenant:'lab',auth_method:method,session_expires_at:2000000000,
+    passkeys:count?[{id:'k',id_suffix:'demo',created_at:123}]:[],
+    memory_projects:[{project_id:'test',name:'Test',revision:0,
+      clients:[{provider:'claude',client_id:'sample',id:'demo',permissions:['read'],minutes:30}]}]};
+}
+test('signed-in owner sees project approval before collapsed key management',async()=>{
+  const b=browser();await tick();
+  const panel=b.ctx.memoryOwnerPanel(accountState());
+  assert.match(panel,/등록된 패스키 1개/);
+  assert.match(panel,/claude 30분간 허용/);
+  assert.ok(panel.indexOf('data-action="approve-memory"')<panel.indexOf('data-action="register"'));
+  assert.match(panel,/<details><summary>패스키 추가·철회<\/summary>.*data-action="register".*data-action="revoke-passkey".*<\/details>/);
+  assert.ok(!panel.includes('첫 패스키 등록'));
+  assert.ok(!b.requests.some(p=>/register|approve/.test(p)));
+});
+test('first enrollment remains visible only when needed and never unlocks approval by itself',async()=>{
+  const b=browser();await tick();
+  const panel=b.ctx.memoryOwnerPanel(accountState(0));
+  assert.match(panel,/첫 패스키 등록/);
+  assert.match(panel,/data-action="approve-memory" data-id="demo" disabled/);
+  assert.doesNotMatch(b.ctx.memoryOwnerPanel(accountState(1,'passkey')),/data-action="(register|revoke-passkey)"/);
+});
+test('aborted additional registration leaves owner session and existing key alone',async()=>{
+  for(const [error,code] of [['NotAllowedError','not_allowed'],['InvalidStateError','already_registered'],['AbortError','interrupted']]){
+    const b=browser({phone:false,fragment:'#phone'});await tick();
+    b.ctx.showRegistrationState(accountState().passkeys);
+    b.ctx.window.SimpleWebAuthnBrowser.startRegistration=async({optionsJSON})=>{
+      assert.equal(optionsJSON.hints[0],'hybrid');
+      throw Object.assign(Error('no details'),{name:error});
+    };
+    await b.ctx.enroll();
+    assert.match(b.notice.textContent,/기존 패스키/);
+    assert.ok(b.requests.includes('passkey-event/register/desktop-hybrid/'+code));
+    assert.ok(!b.requests.some(p=>/verify|revoke|logout|approve/.test(p)));
+    assert.equal(b.navigations.length,0);
+  }
+});

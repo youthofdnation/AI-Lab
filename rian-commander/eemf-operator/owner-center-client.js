@@ -9,11 +9,13 @@ const when=value=>value===null?'직접 철회 시까지':value?new Date(value*10
 const notify=(message,error=false)=>{if(notice){notice.textContent=message;notice.setAttribute('role',error?'alert':'status');}};
 const registrationComplete='패스키 등록이 완료되었습니다. 휴대폰에 연결 창이 남아 있으면 닫아도 됩니다.';
 let registering=false;
+let registeredKeys=0;
 let unconfirmed=null;
 function showRegistrationState(keys){
   const latest=keys.at(-1); // The server returns active credentials in creation order.
   const message=latest?'최근 패스키 등록 완료 · '+when(latest.created_at)+' · 사용 가능한 패스키 '+keys.length+'개':'';
-  if(receipt && receipt.textContent!==message)receipt.textContent=message;
+  registeredKeys=keys.length;
+  if(!memoryPage&&receipt && receipt.textContent!==message)receipt.textContent=message;
   if(!unconfirmed)return;
   if(keys.some(key=>key.id===unconfirmed.id)){
     unconfirmed=null;
@@ -324,15 +326,16 @@ function scopeForm(id,features,allowed,duration,maxDays,maxMessages,buttonLabel,
     '<button type="submit">'+esc(buttonLabel)+'</button></form>';
 }
 const allMail=['mail.status','mail.sync','mail.search','mail.recent','mail.review_pending','mail.read'];
-function memorySection(projects){
+function memorySection(projects,hasKey=true){
   if(!projects?.length)return '';
   const labels={read:'조회',append:'기록 추가',review:'교차검토'};
-  return '<section><h2>AI 공동 프로젝트 기억</h2><p>승인한 AI가 이 프로젝트의 기존 기록과 기간 중 추가되는 기록을 볼 수 있습니다.</p>'+
+  const guidance=hasKey?'기존 패스키로 승인할 수 있습니다. 허용할 AI 옆의 버튼을 선택하세요.':'프로젝트 접근을 승인하려면 먼저 패스키가 필요합니다.';
+  return '<section><h2>AI별 프로젝트 접근 승인</h2><p>'+guidance+'</p><p>허용한 AI는 기존 기록과 승인 기간에 추가되는 기록을 볼 수 있습니다.</p>'+
     projects.map(p=>'<article><h3>'+esc(p.name)+' · '+esc(p.project_id)+'</h3><p>기록 '+esc(p.revision)+'건</p>'+
       p.clients.map(c=>'<p>'+esc(c.provider)+' · '+esc(c.client_id)+' · '+esc(c.permissions.map(k=>labels[k]).join(', '))+
         (c.redirect_uri?' · <code>'+esc(c.redirect_uri)+'</code>':'')+
         (c.expires_at?' · '+esc(when(c.expires_at))+' 만료 <button data-action="revoke-memory" data-id="'+esc(c.id)+'">즉시 철회</button>':
-          ' <button data-action="approve-memory" data-id="'+esc(c.id)+'">'+esc(c.minutes)+'분간 허용</button>')+'</p>').join('')+
+          ' <button data-action="approve-memory" data-id="'+esc(c.id)+'"'+(hasKey?'':' disabled')+'>'+esc(c.provider)+' '+esc(c.minutes)+'분간 허용</button>')+'</p>').join('')+
       '<details><summary>RIAN State 대화 요약 가져오기</summary><p>이 프로젝트의 AI에 공개할 수 있는 요약을 선택하고 전송할 내용을 확인하세요.</p>'+
       '<input type="file" aria-label="세션 요약 JSON" accept=".json" data-project="'+esc(p.project_id)+'">'+
       '<pre></pre><button disabled data-action="import-memory">확인한 요약 공유</button></details></article>').join('')+'</section>';
@@ -368,18 +371,32 @@ async function approveMemory(button){
   notify(importing?'프로젝트에 요약 '+result.added+'건을 추가했습니다.':'프로젝트 접근을 '+when(result.expires_at)+'까지 허용했습니다.');
   await refresh(true);
 }
+function memoryOwnerPanel(state){
+  const count=state.passkeys.length, canManage=['password','google'].includes(state.auth_method);
+  const projects=memorySection(state.memory_projects,count>0);
+  const addKey=canManage?'<button data-action="register"'+(registering?' disabled':'')+'>'+
+    (count?'다른 기기에 패스키 추가':'첫 패스키 등록')+'</button>':'';
+  const manage=canManage&&count?'<details><summary>패스키 추가·철회</summary>'+
+    '<p>새 기기에 패스키를 만들 때만 추가하세요. 프로젝트 승인에는 기존 패스키를 사용합니다.</p>'+addKey+
+    state.passkeys.map(k=>'<p>패스키 …'+esc(k.id_suffix)+' · '+esc(when(k.created_at))+
+      ' <button data-action="revoke-passkey" data-id="'+esc(k.id)+'">패스키 철회</button></p>').join('')+'</details>':'';
+  const security='<section><h2>계정 관리</h2><p>'+esc(state.tenant)+' / '+esc(state.owner)+
+    ' · 세션 만료 '+esc(when(state.session_expires_at))+'</p>'+manage+'<button data-action="logout">로그아웃</button></section>';
+  const setup=count?'':(canManage?addKey:'<p>첫 등록에는 소유자 복구 인증이 필요합니다.</p>');
+  return '<p>등록된 패스키 '+count+'개</p>'+setup+projects+security;
+}
 function render(state){
   const pending=state.requests.filter(p=>p.state==='PENDING'||p.renewable);
   const completed=state.requests.filter(p=>p.state==='APPROVED');
   const expired=state.requests.filter(p=>p.state==='EXPIRED'&&!p.renewable);
   const accountFor=id=>state.requests.find(p=>p.request_id===id)?.account||'이 계정';
-  center.innerHTML='<section><h2>소유자 보안</h2><p>'+esc(state.tenant)+' / '+esc(state.owner)+
+  const standardSecurity='<section><h2>소유자 보안</h2><p>'+esc(state.tenant)+' / '+esc(state.owner)+
     ' · 로그인 방식: '+esc(state.auth_method)+' · 세션 만료: '+esc(when(state.session_expires_at))+'</p><p>등록된 패스키: '+
     state.passkeys.length+'개</p>'+(state.auth_method==='password'||state.auth_method==='google'?'<button data-action="register"'+(registering?' disabled':'')+'>Windows Hello·Touch ID·모바일 패스키 등록</button>'+
       state.passkeys.map(k=>'<p>패스키 …'+esc(k.id_suffix)+' · '+esc(when(k.created_at))+
         ' <button data-action="revoke-passkey" data-id="'+esc(k.id)+'">패스키 철회</button></p>').join(''):'')+
-    '<button data-action="logout">로그아웃</button></section>'+
-    memorySection(state.memory_projects)+
+    '<button data-action="logout">로그아웃</button></section>';
+  center.innerHTML=(memoryPage?memoryOwnerPanel(state):standardSecurity)+
     (state.transfers?.length?'<section><h2>등록 PC 간 파일 전송</h2><p>원본 경로와 해시를 확인해 주세요. 승인 방식은 파일에 적용된 정책에 따라 표시됩니다. 기존 중계 전송의 파일 최대 10개만 일괄 선택할 수 있습니다.</p><button data-action="approve-transfer-batch">선택한 중계 파일 일괄 승인</button>'+
       state.transfers.map(t=>'<article><h3>'+esc(t.source_device)+' → '+esc(t.target_device)+(t.transport==='DIRECT'?' · 직접 mTLS':'')+'</h3><p>원본: <code>'+esc(t.source_path)+'</code>'+
         (t.model_scope?(t.model_scope.revoked?' · 모델 전송 권한 철회':
@@ -397,7 +414,7 @@ function render(state){
         (t.state==='AWAITING_APPROVAL'?(t.transport==='DIRECT'?'':'<label><input type="checkbox" name="transfer_selected" value="'+esc(t.request_id)+'"> 이 파일을 일괄 승인 목록에 포함</label>')+'<button data-action="'+(t.click_allowed?'confirm-transfer':'approve-transfer')+'" data-sha="'+esc(t.sha256)+'" data-id="'+esc(t.request_id)+'">'+(t.click_allowed?'확인한 파일 한 건 전송 승인':t.project?'표시된 프로젝트 목록을 패스키로 승인':'이 파일만 패스키로 승인')+'</button>':'')+
         (['INSPECTING','AWAITING_APPROVAL','TRANSFERRING'].includes(t.state)?'<button data-action="cancel-transfer" data-id="'+esc(t.request_id)+'">전송 취소</button>':'')+
         '</article>').join('')+'</section>':'')+
-    '<section><h2>승인 대기 <small>자동 갱신</small></h2>'+
+    (memoryPage&&!pending.length&&!state.pending_jobs.length&&!state.grants.length?'':'<section><h2>승인 대기 <small>자동 갱신</small></h2>'+
     (pending.length?pending.map(p=>'<article><h3>'+esc(p.device)+' · '+esc(p.account)+'</h3><p>계정: '+esc(p.account_type)+
       ' · OAuth 연결 …'+esc(p.client_ref_suffix)+' · 상태: '+(p.state==='EXPIRED'?'원래 15분 경과, 같은 요청에서 승인 가능':'승인 대기')+
       ' · 최종 가능 시간: '+esc(when(p.renewable_until_at))+'</p>'+
@@ -415,7 +432,7 @@ function render(state){
         '<button data-action="revoke" data-id="'+esc(g.grant_id)+'">즉시 철회</button>'+
         (g.kind==='read.policy'&&p?scopeForm(g.grant_id,g.features,allMail,p.duration,p.max_days,p.max_messages,
           '변경 요청 만들기 (적용 전 패스키 재승인)','change-policy'):'')+'</article>';}).join(''):'<p>활성 권한이 없습니다.</p>')+
-    '</section><section><h2>요청 상태와 실행 이력</h2><p>완료 요청 '+completed.length+'건 · 최종 만료 요청 '+expired.length+'건</p>'+
+    '</section>')+'<section><h2>요청 상태와 실행 이력</h2><p>완료 요청 '+completed.length+'건 · 최종 만료 요청 '+expired.length+'건</p>'+
     '<ul>'+state.requests.filter(p=>p.state==='APPROVED'||(p.state==='EXPIRED'&&!p.renewable)).slice(0,20).map(p=>
       '<li>'+esc(p.device)+' · '+esc(p.account)+' · '+esc(p.state==='APPROVED'?(p.grant?.state||'APPROVED'):'EXPIRED')+
       ' · 요청 '+esc(p.request_id.slice(0,8))+'</li>').join('')+'</ul>'+
@@ -462,6 +479,11 @@ async function enroll(){
   };
   try{
     const options=await post('register/options',{});
+    if(memoryPage){
+      options.optionsJSON.timeout=180000;
+      if(phoneMode)options.optionsJSON.hints=['client-device'];
+      else if(selectedRoute()==='desktop-hybrid')options.optionsJSON.hints=['hybrid'];
+    }
     if(phoneButton){
       options.optionsJSON.authenticatorSelection={...options.optionsJSON.authenticatorSelection,authenticatorAttachment:'platform'};
       options.optionsJSON.hints=['client-device'];
@@ -473,7 +495,14 @@ async function enroll(){
     if(result.registered!==true)throw Error('등록 확인 응답을 받지 못했습니다.');
     if(phoneButton)phoneComplete();else notify(registrationComplete);
   }catch(error){
-    if(phoneButton && (error.code==='ERROR_AUTHENTICATOR_PREVIOUSLY_REGISTERED'||error.name==='InvalidStateError')){
+    const duplicate=error.code==='ERROR_AUTHENTICATOR_PREVIOUSLY_REGISTERED'||error.name==='InvalidStateError';
+    if(memoryPage&&!credentialId&&(duplicate||error.name==='NotAllowedError'||error.name==='AbortError')){
+      const code=duplicate?'already_registered':error.name==='AbortError'?'interrupted':'not_allowed';
+      stageEvent('register',code);
+      const reason=duplicate?'이 기기에서 기존 패스키가 감지됐습니다.':'새 패스키 등록이 완료되지 않았습니다.';
+      report(reason+(registeredKeys?' 기존 패스키로 AI별 프로젝트 접근을 승인할 수 있습니다.':' 계정 로그인은 유지됩니다.')+
+        ' [register/'+code+']',!duplicate);
+    }else if(phoneButton && duplicate){
       phoneButton.hidden=true;
       report('휴대전화가 기존 등록을 감지했습니다. 현재 소유자 세션으로 위의 PC 연결 코드를 입력하세요. 기존 패스키는 별도로 확인할 수 있습니다.');
     }else if(credentialId && !(error.status>=400 && error.status<500)){

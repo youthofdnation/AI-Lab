@@ -162,7 +162,7 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
     // These are untrusted UI observations, never proof of authentication.
     if(memory&&path.startsWith('/v2/permissions/api/passkey-event/')){
       exact(x,[]);
-      if(!/^\/v2\/permissions\/api\/passkey-event\/(login|approve)\/(phone|desktop|desktop-hybrid)\/(options_failed|busy|not_allowed|interrupted|security|browser_error|signed|verify_failed|no_session|resumed)$/.test(path))
+      if(!/^\/v2\/permissions\/api\/passkey-event\/(login|approve|register)\/(phone|desktop|desktop-hybrid)\/(options_failed|busy|not_allowed|interrupted|security|browser_error|signed|verify_failed|no_session|resumed|already_registered)$/.test(path))
         return fail('INVALID_EVENT');
       return new Response(null,{status:204,headers:{'cache-control':'no-store'}});
     }
@@ -547,7 +547,13 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
           (googleOwner?'<p><a href="/v2/permissions/google/start">Google 계정으로 소유자 확인</a></p>':'')+
           '<details id="lab-recovery"><summary>최초 인증 또는 계정 복구</summary><form method="POST" action="/v2/permissions/login"><label for="password">소유자 복구 암호</label><input id="password" name="password" type="password" minlength="16" autocomplete="current-password" required><button type="submit">소유자 확인</button></form></details></section></main>');
       }
-      return html(s?'<main><h1>RIAN Commander 권한 관리센터</h1>'+devicePicker+'<p class="muted">승인 대기 요청을 자동 확인합니다. 새 링크가 필요하지 않습니다.</p><div id="notice" role="status" aria-atomic="true"></div><p id="passkey-receipt" role="status" aria-atomic="true"></p><div id="center"'+(memory?' data-memory="1"':'')+'></div></main>':
+      if(memory&&s){
+        const method=({password:'복구 암호',passkey:'패스키',google:'Google'})[s.method];
+        return html('<main><h1>공동 기억 권한센터</h1><p id="passkey-receipt" role="status" aria-atomic="true">로그인 완료 · '+escapeHtml(method)+' · '+escapeHtml(s.owner)+'</p>'+
+          '<details><summary>패스키 인증 방식 및 휴대전화 연결</summary>'+devicePicker+'</details>'+
+          '<div id="notice" role="status" aria-atomic="true"></div><div id="center" data-memory="1"></div></main>');
+      }
+      return html(s?'<main><h1>RIAN Commander 권한 관리센터</h1><p class="muted">승인 대기 요청을 자동 확인합니다. 새 링크가 필요하지 않습니다.</p><div id="notice" role="status" aria-atomic="true"></div><p id="passkey-receipt" role="status" aria-atomic="true"></p><div id="center"></div></main>':
         '<main><h1>RIAN Commander 권한 관리센터</h1><section><p>최초 소유자 인증 후 패스키를 등록할 수 있습니다. 이후 Windows Hello, Touch ID 또는 호환 모바일 인증으로 로그인하고 승인합니다.</p>'+
         (googleOwner?'<p><a href="/v2/permissions/google/start">휴대폰 Google 계정으로 소유자 확인</a></p>':'')+
         '<form method="POST" action="/v2/permissions/login"><label for="password">소유자 복구 암호</label><input id="password" name="password" type="password" minlength="16" autocomplete="current-password" required><button type="submit">암호로 최초 인증 또는 복구</button></form><p>등록된 패스키가 있다면 아래 버튼을 사용하세요.</p><button id="passkey-login" type="button">패스키로 로그인</button><p id="notice" role="status"></p></section></main>');
