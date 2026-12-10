@@ -3,6 +3,7 @@ import {createHash,createHmac,randomBytes,scryptSync,timingSafeEqual} from 'node
 import {readFileSync} from 'node:fs';
 import {generateRegistrationOptions,verifyRegistrationResponse,generateAuthenticationOptions,verifyAuthenticationResponse} from '@simplewebauthn/server';
 import {OAuth2Client} from 'google-auth-library';
+import QRCode from 'qrcode';
 import {OwnerCenterStore} from './owner-center-store.mjs';
 import {DirectOwnerOAuth} from './direct-owner-oauth.mjs';
 import {planReadPolicy} from './read-policy-scope.mjs';
@@ -69,6 +70,8 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
   const directOAuth=directIssuer?new DirectOwnerOAuth(store,directIssuer,clock):null;
   const transferCookie=(value,ttl)=>'__Host-rian_transfer='+value+'; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age='+ttl;
   const transferFlow=request=>cookie(request,'__Host-rian_transfer');
+  const phonePage='/v2/permissions/phone';
+  let phoneQR;
   const passkeys=s=>auth.credentials(s.tenant,s.owner);
   const summary=s=>{
     const a=actor(s),requests=queue.listReadPolicyRequests(a,50);
@@ -310,6 +313,31 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
           return json({redirect},200,{'set-cookie':transferCookie('',0)});
         }catch{return fail('AUTHORIZATION_EXPIRED_OR_WRONG_OWNER',403);}
       }
+      if(method==='POST'&&!url.search&&['phone/start','phone/status','phone/review','phone/approve','phone/receipt'].includes(path.slice(root.length))){
+        if(request.headers.get('origin')!==publicOrigin)return fail('CROSS_ORIGIN_BLOCKED',403);
+        const action=path.slice(root.length);
+        try{
+          const x=await body(request);
+          if(action==='phone/start'||action==='phone/status'){
+            exact(x,[]);
+            return json(action==='phone/start'?directOAuth.startPhone(transferFlow(request),formSecret):directOAuth.pollPhone(transferFlow(request)));
+          }
+          const s=session(request);
+          if(!s)return fail('OWNER_LOGIN_REQUIRED',401);
+          if(action==='phone/receipt'){
+            exact(x,['id'],['id']);
+            return json(directOAuth.phoneReceipt(s,x.id));
+          }
+          exact(x,action==='phone/review'?['code']:['code','id'],action==='phone/review'?['code']:['code','id']);
+          if(!directOAuth.allowPhoneLookup(s))return fail('TOO_MANY_ATTEMPTS',429);
+          if(action==='phone/approve'){
+            directOAuth.approvePhone(s,x.code,x.id);
+            return json({approved:true});
+          }
+          const row=directOAuth.phoneRequest(s,x.code),data=directOAuth.data(row);
+          return json({id:row.id,redirect:data.redirect,scope:data.scope,expires_at:row.expires});
+        }catch{return fail(action==='phone/start'||action==='phone/status'?'AUTHORIZATION_EXPIRED':'PHONE_CODE_INVALID',410);}
+      }
       return fail('NOT_FOUND',404);
     }
     if(googleOwner&&method==='GET'&&path==='/v2/permissions/google/start'&&!url.search){
@@ -362,6 +390,13 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
     if(method==='GET'&&path==='/v2/permissions/vendor.js')return new Response(BROWSER,{headers:{'content-type':'text/javascript; charset=utf-8','cache-control':'public, max-age=86400','x-content-type-options':'nosniff'}});
     if(method==='GET'&&path==='/v2/permissions/app.js')return new Response(CLIENT,{headers:{'content-type':'text/javascript; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'}});
     const s=session(request);
+    if(directOAuth&&method==='GET'&&path===phonePage){
+      return html('<main><h1>휴대전화로 전송 연결 확인</h1><section>'+
+        (s?'<form id="phone-code-form"><label for="pair-code">내 PC에 표시된 연결 코드</label><input id="pair-code" required maxlength="11" autocapitalize="characters" spellcheck="false" autocomplete="off"><button>요청 확인</button></form>'+
+          '<div id="phone-review" hidden><p id="phone-details"></p><p>이 앱은 전송 경로와 상태를 조회하고 전송을 요청하거나 취소할 수 있습니다. 직접 시작한 연결인지 확인하세요.</p><button id="phone-approve">이 PC의 전송 연결 승인</button></div>':
+          '<p>휴대전화에 저장된 전송 권한센터 패스키로 본인을 확인한 뒤, 내 PC에 표시된 코드를 입력하세요.</p><button id="passkey-login">이 휴대전화에서 패스키로 인증</button>')+
+        '<p role="status" aria-live="polite" id="notice"></p><a id="phone-finish" hidden href="/v2/permissions">권한센터에서 파일 전송 확인</a></section></main>');
+    }
     if(method==='GET'&&path==='/v2/permissions'){
       const pending=directOAuth?.pending(transferFlow(request));
       if(pending&&s){
@@ -372,7 +407,10 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
           '<button id="consent-transfer" data-id="'+escapeHtml(pending.id)+'">이 앱의 전송 연결 승인</button><p role="status" id="notice"></p></main>');
       }
       if(directOAuth&&!s)return html('<main><h1>RIAN 직접 전송 권한센터</h1><section>'+
-        '<button id="passkey-login" type="button">패스키로 로그인</button><button id="phone-passkey-login" type="button">휴대전화 QR로 인증</button><p>휴대전화 패스키는 기기 선택 화면에서 다른 기기를 선택한 뒤 QR 코드를 스캔하고 휴대전화에서 본인 확인을 해 주세요.</p>'+
+        (directOAuth.browserRequest(transferFlow(request))?'<div id="phone-pair"><h2>휴대전화로 연결</h2><p>휴대전화 카메라로 QR을 스캔해 권한센터를 열고, 이 화면의 연결 코드를 입력하세요.</p>'+
+          '<div style="max-width:200px">'+await (phoneQR??=QRCode.toString(publicOrigin+phonePage,{type:'svg',margin:4,errorCorrectionLevel:'M'}))+'</div>'+
+          '<p>연결 코드 <strong id="desktop-code"></strong></p><a href="'+phonePage+'" target="_blank" rel="noopener">휴대전화용 페이지</a></div>':'')+
+        '<button id="passkey-login" type="button">이 기기에 저장된 패스키로 로그인</button>'+
         (googleOwner?'<p><a href="/v2/permissions/google/start">Google로 로그인</a></p>':'')+
         '<details><summary>암호를 사용한 계정 복구</summary><form method="POST" action="/v2/permissions/login"><label>소유자 복구 암호 <input type="password" name="password" autocomplete="current-password" required></label><button>복구 인증</button></form></details><p id="notice" role="status"></p></section></main>');
       return html(s?'<main><h1>RIAN Commander 권한 관리센터</h1><p class="muted">승인 대기 요청을 자동 확인합니다. 새 링크가 필요하지 않습니다.</p><div id="notice" role="status" aria-atomic="true"></div><p id="passkey-receipt" role="status" aria-atomic="true"></p><div id="center"></div></main>':

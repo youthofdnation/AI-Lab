@@ -74,6 +74,71 @@ function fixture(t,clock=()=>Date.now()){
   return {store,queue,directory,center,oa,ob,get,post,login,pw,secret,filename,storageKey,approvers,principals,devices,clock};
 }
 
+test('phone-local passkey confirms only the displayed transfer client and both devices observe its redemption',async t=>{
+  let millis=Date.now();
+  const f=fixture(t,()=>millis),issuer='https://direct.example.test';
+  const center=createOwnerCenter({...f,publicOrigin:origin,formSecret:f.secret,directIssuer:issuer});
+  const post=(path,data,cookie='',extra={})=>center(new Request(origin+'/v2/permissions/'+path,{method:'POST',
+    headers:{origin,'content-type':'application/json',cookie,...extra},body:JSON.stringify(data)}));
+  const phone=(action,data,cookie='',extra={})=>post('transfer-oauth/phone/'+action,data,cookie,extra);
+  const get=(path,cookie='')=>center(new Request(origin+path,{headers:{cookie}}));
+  const {DirectOwnerOAuth}=await import('./direct-owner-oauth.mjs');
+  const oauth=new DirectOwnerOAuth(f.store,issuer,f.clock);
+  const verifier=randomBytes(48).toString('base64url'),redirect='http://127.0.0.1:41991/callback';
+  const args={client_id:'rian.phone-test',state:'synthetic-state',scope:'eemf:operate',resource:issuer+'/mcp',
+    challenge:createHash('sha256').update(verifier).digest('base64url'),redirect};
+  async function desktop(){
+    const enter=await get('/v2/permissions/transfer-oauth/enter?request_uri='+oauth.prepare(f.oa,args));
+    return enter.headers.get('set-cookie').split(';')[0];
+  }
+  const pc=await desktop(),otherPC=await desktop(),key=syntheticPasskey(),initial=await f.login();
+  const reg=await (await post('api/register/options',{},initial)).json();
+  assert.equal((await post('api/register/verify',{challenge_id:reg.challenge_id,response:key.registration(reg.optionsJSON.challenge)},initial)).status,200);
+  const ceremony=await post('api/login/options',{}),login=await ceremony.json();
+  const checked=await post('api/login/verify',{challenge_id:login.challenge_id,response:key.assertion(login.optionsJSON.challenge)},
+    ceremony.headers.get('set-cookie').split(';')[0]);
+  assert.equal(checked.status,200);
+  const mobile=checked.headers.get('set-cookie').split(';')[0];
+  assert.match(await (await get('/v2/permissions',pc)).text(),/<svg/);
+  assert.match(await (await get('/v2/permissions/phone',mobile)).text(),/phone-code-form/);
+  assert.equal((await phone('start',{},mobile)).status,410);
+  const {user_code:code}=await (await phone('start',{},pc)).json();
+  assert.equal((await (await phone('start',{},pc)).json()).user_code,code);
+  assert.equal((await phone('review',{code},pc)).status,401);
+  const wrongOwner=new OwnerCenterStore({store:f.store,clock:f.clock,rpID:new URL(origin).hostname})
+    .createSession({tenant:'B',owner:'ob',method:'passkey'});
+  assert.equal((await phone('review',{code},'__Host-rian_owner='+wrongOwner.token)).status,410);
+  const {id,redirect:shown}=await (await phone('review',{code},mobile)).json();
+  assert.equal(shown,redirect);
+  assert.equal((await phone('approve',{id,code},mobile,{origin:issuer})).status,403);
+  assert.equal((await phone('approve',{id:'wrong',code},mobile)).status,410);
+  assert.deepEqual(await (await phone('status',{},pc)).json(),{state:'pending'});
+  assert.equal((await phone('receipt',{id},mobile)).status,410);
+  assert.deepEqual(await (await phone('approve',{id,code},mobile)).json(),{approved:true});
+  assert.equal((await phone('approve',{id,code},mobile)).status,410);
+  assert.equal((await phone('status',{},otherPC)).status,410);
+  assert.equal((await phone('status',{},mobile)).status,410);
+  assert.deepEqual(await (await phone('receipt',{id},mobile)).json(),{state:'approved'});
+  const result=await (await phone('status',{},pc)).json();
+  const authCode=new URL(result.redirect).searchParams.get('code');
+  assert.ok(authCode);
+  assert.deepEqual(await (await phone('status',{},pc)).json(),result);
+  const exchange={code:authCode,client_id:args.client_id,redirect,resource:args.resource,verifier};
+  assert.throws(()=>oauth.redeem(f.oa,{...exchange,verifier:randomBytes(48).toString('base64url')}),/INVALID_GRANT/);
+  assert.equal(oauth.redeem(f.oa,exchange).authorized,true);
+  assert.deepEqual(await (await phone('receipt',{id},mobile)).json(),{state:'connected'});
+  assert.equal((await phone('receipt',{id},initial)).status,410);
+  assert.throws(()=>oauth.redeem(f.oa,exchange),/INVALID_GRANT/);
+  assert.equal((await phone('status',{},pc)).status,410);
+  const otherCode=(await (await phone('start',{},otherPC)).json()).user_code;
+  const other=(await (await phone('review',{code:otherCode},mobile)).json()).id;
+  assert.equal((await phone('approve',{code:otherCode,id:other},mobile)).status,200);
+  await post('api/logout',{},mobile);
+  assert.equal((await phone('status',{},otherPC)).status,410);
+  millis+=601000;
+  assert.equal((await phone('start',{},otherPC)).status,410);
+});
+
 test('the fixed permission address is wired into the actual staging HTTP service',async t=>{
   const f=fixture(t);
   const service=createStagingService({store:f.store,config:{artifactsEnabled:false,jobsEnabled:true,

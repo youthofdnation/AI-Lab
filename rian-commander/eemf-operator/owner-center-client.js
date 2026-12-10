@@ -34,19 +34,94 @@ function available(){
   if(!webauthn?.browserSupportsWebAuthn?.()){notify('이 브라우저에서 패스키를 사용할 수 없습니다. 휴대폰 Chrome/Safari 또는 Windows Chrome/Edge, Mac Safari에서 이 고정 주소를 열어 주세요.',true);return false;}
   return true;
 }
-async function passkeyLogin(onPhone=false){
+let loggingIn=false;
+async function passkeyLogin(){
+  if(loggingIn)return;
   if(!available())return;
+  loggingIn=true;
   notify('패스키 확인을 시작합니다…');
   try{
     const options=await post('login/options',{});
-    if(onPhone===true)options.optionsJSON.hints=['hybrid'];
+    if(location.pathname===base+'/phone')options.optionsJSON.hints=['client-device'];
     const response=await webauthn.startAuthentication({optionsJSON:options.optionsJSON});
     await post('login/verify',{challenge_id:options.challenge_id,response});
-    location.replace(base);
-  }catch(error){notify('패스키 로그인 실패: '+error.message,true);}
+    location.replace(location.pathname===base+'/phone'?base+'/phone':base);
+  }catch(error){
+    if(error.name==='NotAllowedError'||error.name==='AbortError'){
+      notify('이 기기에서 전송 권한센터 패스키 확인을 마치지 못했습니다. 패스키를 저장한 기기 또는 암호 관리자를 선택해 주세요.',true);
+    }else if(error.message==='PASSKEY_NOT_REGISTERED'){
+      notify('이 패스키는 전송 권한센터에 등록된 키와 일치하지 않습니다. 등록할 때 사용한 기기의 패스키를 선택해 주세요.',true);
+    }else notify('패스키 로그인 실패: '+error.message,true);
+  }finally{loggingIn=false;}
 }
 document.getElementById('passkey-login')?.addEventListener('click',()=>passkeyLogin());
-document.getElementById('phone-passkey-login')?.addEventListener('click',()=>passkeyLogin(true));
+
+async function phoneCall(action,data={}){
+  const response=await fetch(base+'/transfer-oauth/phone/'+action,{method:'POST',credentials:'same-origin',cache:'no-store',
+    headers:{'content-type':'application/json'},body:JSON.stringify(data)});
+  if(!response.ok)throw Object.assign(Error('PHONE_REQUEST_FAILED'),{status:response.status});
+  return response.json();
+}
+async function waitForPhone(){
+  let pair;
+  try{pair=await phoneCall('start');}catch{
+    notify('전송 연결을 열 수 없습니다. 요청을 시작한 앱에서 연결을 다시 열어 주세요.',true);return;
+  }
+  document.getElementById('desktop-code').textContent=pair.user_code;
+  notify('휴대전화 본인 확인을 기다립니다.');
+  async function check(){
+    if(Date.now()>=pair.expires_at*1000){notify('연결 코드가 만료되었습니다. 요청을 시작한 앱에서 새 연결을 열어 주세요.',true);return;}
+    try{
+      const status=await phoneCall('status');
+      if(status.redirect){notify('휴대전화 확인이 완료되었습니다. 요청 앱으로 돌아갑니다.');location.replace(status.redirect);return;}
+    }catch(error){
+      if(error.status && error.status<500){notify('이 연결이 종료되었습니다. 요청을 시작한 앱에서 확인해 주세요.',true);return;}
+    }
+    setTimeout(check,3000);
+  }
+  await check();
+}
+if(document.getElementById('phone-pair'))waitForPhone();
+
+const phoneForm=document.getElementById('phone-code-form');
+if(phoneForm){
+  const review=document.getElementById('phone-review'),approve=document.getElementById('phone-approve');
+  let reviewed=null;
+  phoneForm.addEventListener('submit',async event=>{
+    event.preventDefault();
+    const code=document.getElementById('pair-code').value;
+    try{
+      const result=await phoneCall('review',{code});
+      reviewed={code,id:result.id};
+      document.getElementById('phone-details').textContent='요청 앱의 응답 주소 '+result.redirect+
+        (result.scope.includes('offline_access')?' · 앱이 오프라인일 때도 접근 허용':' · 현재 연결에만 적용');
+      phoneForm.hidden=true;review.hidden=false;notify('내 PC의 연결 요청인지 확인해 주세요.');
+    }catch(error){notify(error.status===401?'로그인 세션이 만료되었습니다. 이 페이지를 다시 열어 주세요.':
+      error.status===429?'시도가 많습니다. 1분 후 다시 확인해 주세요.':'현재 소유자와 일치하는 유효한 연결 코드를 찾을 수 없습니다.',true);}
+  });
+  approve.addEventListener('click',async()=>{
+    if(!reviewed)return;
+    approve.disabled=true;
+    try{
+      const result=await phoneCall('approve',reviewed);
+      if(result.approved!==true)throw Error('APPROVAL_UNCONFIRMED');
+      review.hidden=true;document.getElementById('phone-finish').hidden=false;
+      notify('휴대전화 승인 완료. PC가 연결을 마치는 중입니다.');
+      const until=Date.now()+600000;
+      async function confirmConnection(){
+        try{
+          const receipt=await phoneCall('receipt',{id:reviewed.id});
+          if(receipt.state==='connected'){notify('PC 연동 완료. 이 화면을 닫아도 됩니다.');return;}
+        }catch(error){
+          if(error.status && error.status<500){notify('휴대전화 승인은 처리됐지만 PC 연동 완료를 확인할 수 없습니다.',true);return;}
+        }
+        if(Date.now()<until)setTimeout(confirmConnection,3000);
+        else notify('휴대전화 승인은 처리됐지만 PC 연동 완료 확인 시간이 지났습니다.',true);
+      }
+      await confirmConnection();
+    }catch{notify('승인 결과를 확인할 수 없습니다. PC의 연결 상태를 확인해 주세요.',true);approve.disabled=false;}
+  });
+}
 
 if(document.getElementById('continue-transfer-login'))location.replace(base);
 document.getElementById('consent-transfer')?.addEventListener('click',async event=>{
