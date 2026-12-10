@@ -140,17 +140,27 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
   async function api(request,path,s){
     const x=await body(request);
     if(path==='/v2/permissions/api/login/options'){
-      exact(x,[]);
-      const flow=randomBytes(32).toString('base64url'),options=await authenticationOptions([]);
-      const challenge=auth.createChallenge({kind:'login',challenge:options.challenge,flowSha:sha(flow)});
+      const scoped=directOAuth&&x.current_owner===true;
+      exact(x,scoped?['current_owner']:[]);
+      if(scoped&&!s)return fail('OWNER_LOGIN_REQUIRED',401);
+      const flow=randomBytes(32).toString('base64url');
+      const options=scoped?await generateAuthenticationOptions({rpID,userVerification:'required',
+        allowCredentials:passkeys(s).map(k=>({id:k.id}))}):await authenticationOptions([]);
+      if(scoped&&!options.allowCredentials?.length)return fail('PASSKEY_NOT_REGISTERED',404);
+      const binding=scoped?{tenant:s.tenant,owner:s.owner,sessionSha:s.sha}:{};
+      const challenge=auth.createChallenge({kind:'login',challenge:options.challenge,flowSha:sha(flow),...binding});
       return json({challenge_id:challenge.id,optionsJSON:options},200,{'set-cookie':flowCookie(flow,300)});
     }
     if(path==='/v2/permissions/api/login/verify'){
-      exact(x,['challenge_id','response'],['challenge_id','response']);
+      const scoped=directOAuth&&x.current_owner===true;
+      exact(x,scoped?['challenge_id','response','current_owner']:['challenge_id','response'],['challenge_id','response']);
+      if(scoped&&!s)return fail('OWNER_LOGIN_REQUIRED',401);
       const flow=cookie(request,'__Host-rian_flow');
       if(!flow)return fail('CHALLENGE_NOT_FOUND',403);
-      const c=auth.consumeChallenge({id:x.challenge_id,kind:'login',flowSha:sha(flow)});
-      const credential=await verifyAssertion(x.response,c.challenge);
+      const binding=scoped?{tenant:s.tenant,owner:s.owner,sessionSha:s.sha}:{};
+      const c=auth.consumeChallenge({id:x.challenge_id,kind:'login',flowSha:sha(flow),...binding});
+      const credential=await verifyAssertion(x.response,c.challenge,c.tenant,c.owner);
+      if(scoped)return json({verified:true});
       const created=auth.createSession({tenant:credential.tenant,owner:credential.owner,method:'passkey'});
       return json({ok:true},200,{'set-cookie':sessionCookie(created.token,1800)});
     }
@@ -401,8 +411,9 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
     if(directOAuth&&method==='GET'&&path===phoneEnroll){
       const authorized=s&&['password','google'].includes(s.method);
       return html('<main><h1>이 휴대전화에 패스키 등록</h1><section>'+
-        (authorized?'<p>소유자 확인을 마쳤습니다. 휴대전화 암호 관리자에 전송 권한센터 패스키를 저장하세요.</p>'+
-          '<button id="phone-register">이 휴대전화에 패스키 저장</button><div id="phone-after-register" hidden>'+phoneCodeForm+'</div>':
+        (authorized?'<p>소유자 확인을 마쳤습니다. 지금 PC 연결 코드를 입력할 수 있습니다.</p>'+phoneCodeForm+
+          '<details id="phone-keys"><summary>휴대전화 패스키 관리</summary><button id="phone-register">이 휴대전화에 패스키 저장</button>'+
+          '<button id="phone-check-key">기존 패스키 확인</button><p role="status" id="phone-key-status"></p></details>':
           '<p>이 휴대전화의 첫 등록에는 기존 소유자 확인이 필요합니다.</p>'+
           (googleOwner?'<p><a href="'+phoneEnroll+'/google">Google로 소유자 확인</a></p>':'')+
           '<form method="POST" action="/v2/permissions/login"><input type="hidden" name="flow" value="phone-enroll">'+

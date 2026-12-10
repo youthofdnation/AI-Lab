@@ -230,15 +230,18 @@ async function refresh(force=false){
 async function enroll(){
   if(registering || !available())return;
   const phoneButton=document.getElementById('phone-register');
+  const keyStatus=document.getElementById('phone-key-status');
+  const report=keyStatus?(message,error=false)=>{
+    keyStatus.textContent=message;keyStatus.setAttribute('role',error?'alert':'status');
+  }:notify;
   registering=true;
   unconfirmed=null;
   if(phoneButton)phoneButton.disabled=true;
-  notify(phoneButton?'휴대전화에서 새 패스키 저장을 확인해 주세요.':'기기 인증 대기 중입니다. 휴대폰 또는 Windows Hello에서 확인해 주세요.');
+  report(phoneButton?'휴대전화에서 새 패스키 저장을 확인해 주세요.':'기기 인증 대기 중입니다. 휴대폰 또는 Windows Hello에서 확인해 주세요.');
   let credentialId;
   const phoneComplete=()=>{
     phoneButton.hidden=true;
-    document.getElementById('phone-after-register').hidden=false;
-    notify('이 휴대전화의 패스키 등록이 완료되었습니다. 내 PC의 연결 코드를 입력하세요.');
+    report('이 휴대전화의 패스키 등록이 완료되었습니다.');
   };
   try{
     const options=await post('register/options',{});
@@ -248,24 +251,27 @@ async function enroll(){
     }
     const response=await webauthn.startRegistration({optionsJSON:options.optionsJSON});
     credentialId=response.id;
-    notify('기기 인증을 받았습니다. 서버에서 패스키 등록을 확인하고 있습니다.');
+    report('기기 인증을 받았습니다. 서버에서 패스키 등록을 확인하고 있습니다.');
     const result=await post('register/verify',{challenge_id:options.challenge_id,response});
     if(result.registered!==true)throw Error('등록 확인 응답을 받지 못했습니다.');
     if(phoneButton)phoneComplete();else notify(registrationComplete);
   }catch(error){
-    if(credentialId && !(error.status>=400 && error.status<500)){
+    if(phoneButton && (error.code==='ERROR_AUTHENTICATOR_PREVIOUSLY_REGISTERED'||error.name==='InvalidStateError')){
+      phoneButton.hidden=true;
+      report('휴대전화가 기존 등록을 감지했습니다. 현재 소유자 세션으로 위의 PC 연결 코드를 입력하세요. 기존 패스키는 별도로 확인할 수 있습니다.');
+    }else if(credentialId && !(error.status>=400 && error.status<500)){
       if(phoneButton){
         const state=await post('register/status',{id:credentialId}).catch(()=>null);
         if(state?.registered===true)phoneComplete();
-        else notify('서버에서 이번 패스키의 저장을 확인하지 못했습니다. 연결 상태를 확인해 주세요.',true);
+        else report('서버에서 이번 패스키의 저장을 확인하지 못했습니다. 연결 상태를 확인해 주세요.',true);
       }else{
         unconfirmed={id:credentialId,checked:false};
         notify('서버의 등록 결과를 확인 중입니다. 이 페이지에서 결과를 확인해 주세요.');
       }
     }else if(error.name==='NotAllowedError' || error.name==='AbortError'){
-      notify('기기 인증이 완료되지 않았습니다. 이 페이지로 돌아와 등록을 다시 시작할 수 있습니다.',true);
+      report('기기 인증이 완료되지 않았습니다. 이 페이지로 돌아와 등록을 다시 시작할 수 있습니다.',true);
     }else{
-      notify('패스키 등록을 완료하지 못했습니다. '+error.message,true);
+      report('패스키 등록을 완료하지 못했습니다. '+error.message,true);
     }
   }finally{
     registering=false;
@@ -275,6 +281,21 @@ async function enroll(){
   }
 }
 document.getElementById('phone-register')?.addEventListener('click',enroll);
+document.getElementById('phone-check-key')?.addEventListener('click',async event=>{
+  if(!available()||registering)return;
+  const button=event.currentTarget,status=document.getElementById('phone-key-status');
+  registering=true;button.disabled=true;status.setAttribute('role','status');
+  try{
+    const {challenge_id,optionsJSON}=await post('login/options',{current_owner:true});
+    optionsJSON.hints=['client-device'];
+    const response=await webauthn.startAuthentication({optionsJSON});
+    const result=await post('login/verify',{challenge_id,response,current_owner:true});
+    if(result.verified!==true)throw Error('VERIFICATION_UNCONFIRMED');
+    status.textContent='기존 패스키의 서명을 확인했습니다.';
+  }catch{
+    status.setAttribute('role','alert');status.textContent='기존 패스키 서명을 확인하지 못했습니다. 현재 소유자 세션으로 PC 연결을 계속할 수 있습니다.';
+  }finally{registering=false;button.disabled=false;}
+});
 async function approvePolicy(form){
   if(!available())return;
   const request_id=form.dataset.id,scope=scopeFrom(form);

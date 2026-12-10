@@ -103,7 +103,10 @@ test('phone-local passkey confirms only the displayed transfer client and both d
   const recovered=await recover(f.pw);
   assert.equal(recovered.status,303);assert.equal(recovered.headers.get('location'),enrollPath);
   const initial=recovered.headers.get('set-cookie').split(';')[0];
-  assert.match(await (await get(enrollPath,initial)).text(),/id="phone-register"/);
+  const recoveredPage=await (await get(enrollPath,initial)).text();
+  assert.match(recoveredPage,/id="phone-register"/);
+  assert.match(recoveredPage,/소유자 확인을 마쳤습니다[^<]*<\/p><form id="phone-code-form"/);
+  assert.doesNotMatch(first,/id="phone-code-form"/);
   assert.deepEqual(await (await post('api/register/status',{id:key.id},initial)).json(),{registered:false});
   const reg=await (await post('api/register/options',{},initial)).json();
   assert.equal((await post('api/register/verify',{challenge_id:reg.challenge_id,response:key.registration(reg.optionsJSON.challenge)},initial)).status,200);
@@ -113,6 +116,16 @@ test('phone-local passkey confirms only the displayed transfer client and both d
     ceremony.headers.get('set-cookie').split(';')[0]);
   assert.equal(checked.status,200);
   const mobile=checked.headers.get('set-cookie').split(';')[0];
+  assert.equal((await post('api/login/options',{current_owner:true})).status,401);
+  const existing=await post('api/login/options',{current_owner:true},initial),existingOptions=await existing.json();
+  assert.deepEqual(existingOptions.optionsJSON.allowCredentials.map(k=>k.id),[key.id]);
+  const flow=existing.headers.get('set-cookie').split(';')[0];
+  const proof={current_owner:true,challenge_id:existingOptions.challenge_id,response:key.assertion(existingOptions.optionsJSON.challenge,2)};
+  assert.equal((await post('api/login/verify',proof,flow+'; '+mobile)).status,409);
+  const verified=await post('api/login/verify',proof,flow+'; '+initial);
+  assert.deepEqual(await verified.json(),{verified:true});
+  assert.equal(verified.headers.has('set-cookie'),false);
+  assert.equal((await post('api/login/verify',proof,flow+'; '+initial)).status,409);
   assert.match(await (await get('/v2/permissions',pc)).text(),/<svg/);
   assert.match(await (await get('/v2/permissions/phone',mobile)).text(),/phone-code-form/);
   assert.equal((await phone('start',{},mobile)).status,410);

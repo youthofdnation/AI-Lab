@@ -83,15 +83,17 @@ test('a cancelled phone prompt does not display a new success or submit verifica
   assert.equal(page.receipt.textContent,'');
 });
 
-test('first phone enrollment creates a local credential and unlocks code entry only after server confirmation',async()=>{
-  for(const confirmed of [true,false]){
+test('phone enrollment reports only server-confirmed writes and treats an existing authenticator separately',async()=>{
+  for(const confirmed of [true,false,'duplicate']){
     let click,created=false;
-    const notice={setAttribute(){}},next={hidden:true},button={addEventListener:(_,fn)=>{click=fn;}};
-    const document={getElementById:id=>({'phone-register':button,'phone-after-register':next,notice})[id]};
+    const notice={textContent:'PC 연결 대기',setAttribute(){}},keyStatus={setAttribute(){}},button={addEventListener:(_,fn)=>{click=fn;}};
+    const document={getElementById:id=>({'phone-register':button,'phone-key-status':keyStatus,notice})[id]};
     const webauthn={browserSupportsWebAuthn:()=>true,startRegistration:async({optionsJSON})=>{
       assert.equal(optionsJSON.authenticatorSelection.authenticatorAttachment,'platform');
       assert.equal(optionsJSON.authenticatorSelection.userVerification,'required');
-      assert.equal(optionsJSON.hints[0],'client-device');created=true;return {id:'new-phone-key'};
+      assert.equal(optionsJSON.hints[0],'client-device');
+      if(confirmed==='duplicate')throw Object.assign(Error('previously registered'),{code:'ERROR_AUTHENTICATOR_PREVIOUSLY_REGISTERED'});
+      created=true;return {id:'new-phone-key'};
     }};
     const fetch=async(url,init)=>{
       let result;
@@ -103,7 +105,9 @@ test('first phone enrollment creates a local credential and unlocks code entry o
       return {ok:true,json:async()=>result};
     };
     runInNewContext(client,{document,window:{SimpleWebAuthnBrowser:webauthn},fetch});
-    await click();assert.equal(created,true);assert.equal(next.hidden,!confirmed);
-    assert.equal(notice.textContent.includes('등록이 완료'),confirmed);
+    await click();assert.equal(created,confirmed!=='duplicate');
+    assert.equal(keyStatus.textContent.includes('등록이 완료'),confirmed===true);
+    assert.equal(keyStatus.textContent.includes('기존 등록을 감지'),confirmed==='duplicate');
+    assert.equal(notice.textContent,'PC 연결 대기');
   }
 });
