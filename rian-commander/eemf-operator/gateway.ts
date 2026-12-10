@@ -4,8 +4,8 @@ const env=Bun.env;
 const origin=(env.RIAN_GATEWAY_PUBLIC_URL||"").replace(/\/+$/,"");
 const resource=origin+"/mcp",masterSecret=env.RIAN_OAUTH_SIGNING_SECRET||"",secret=createHmac("sha256",masterSecret).update("rian-eemf-owner-operator-v1").digest("base64url"),pw=env.RIAN_OWNER_PASSWORD||"";
 const backend=env.RIAN_EEMF_BACKEND_URL||"",backendKey=env.RIAN_EEMF_GATEWAY_TOKEN||"",execProofKey=env.RIAN_EEMF_APPROVAL_SECRET||"";
-const authReady=origin.startsWith("https://")&&masterSecret.length>=43&&pw.length>=20,bridgeReady=backend==="https://rian-commander-relay-production.up.railway.app/mcp/eemf-owner"&&backendKey.length>=48&&execProofKey.length>=48;
-const pwHash=authReady?scryptSync(pw,createHash("sha256").update("rian-commander-owner-password-v1:"+secret).digest().subarray(0,16),32):null;
+const authReady=origin.startsWith("https://")&&masterSecret.length>=43&&(env.RIAN_V2_DIRECT_GATEWAY==="1"||pw.length>=20),bridgeReady=backend==="https://rian-commander-relay-production.up.railway.app/mcp/eemf-owner"&&backendKey.length>=48&&execProofKey.length>=48;
+const pwHash=authReady&&pw.length>=20?scryptSync(pw,createHash("sha256").update("rian-commander-owner-password-v1:"+secret).digest().subarray(0,16),32):null;
 const devices=["DESKTOP-EEMFO3L","DESKTOP-1QGT8D6","DESKTOP-S0UV4D1","Oui-MacStudio.local"];
 const codes=new Map(),refreshSpent=new Map(),loginFailures=new Map();
 const now=()=>Math.floor(Date.now()/1000),b64=v=>Buffer.from(v).toString("base64url"),un64=v=>Buffer.from(v,"base64url").toString("utf8"),rand=n=>randomBytes(n||32).toString("base64url");
@@ -621,6 +621,14 @@ let v2Cache=null;
 const directGateway=env.RIAN_V2_DIRECT_GATEWAY==="1";
 if(directGateway&&bridgeReady)throw Error("SEPARATE_TRANSFER_GATEWAY_REQUIRED");
 const directToolNames=new Set(["rian_v2_direct_routes","rian_v2_request_direct_transfer","rian_v2_request_direct_project","rian_v2_transfer_status","rian_v2_cancel_transfer","rian_v2_direct_assets"]);
+async function directOwnerCall(path,data){
+ if(!directGateway||!v2Ready||!v2Url.startsWith("https://"))throw Error("DIRECT_PROVIDER_REQUIRED");
+ const url=new URL("/v2/permissions/transfer-oauth/"+path,v2Url);
+ const response=await fetch(url,{method:"POST",redirect:"error",headers:{authorization:"Bearer "+v2Key,"content-type":"application/json"},
+   body:JSON.stringify(data),signal:AbortSignal.timeout(10000)});
+ if(!response.ok)throw Error("DIRECT_OWNER_AUTHORIZATION_FAILED");
+ return response.json();
+}
 export async function directCatalog(clientId,rpc=v2Rpc){
  const listed=(await rpc("tools/list",{},clientId)).tools;
  if(!Array.isArray(listed))throw Error("DIRECT_CATALOG_UNAVAILABLE");
@@ -984,6 +992,10 @@ if(env.RIAN_TEST_MODE!=="1")Bun.serve({hostname:"0.0.0.0",port:Number(env.PORT||
  let u=new URL(req.url),p=u.pathname,m=req.method;
  if(p==="/health"&&m==="GET"&&directGateway)return res({alive:true,profile:"direct-transfer",oauth_configured:authReady,upstream_configured:v2Ready,ready:authReady&&v2Ready,manual_approval_required:true});
  if(p==="/health"&&m==="GET")return res({alive:true,version:"0.5.0",oauth_configured:authReady,backend_configured:bridgeReady,v2_jobs:v2Ready,ready:authReady&&bridgeReady,read_only:false,manual_approval_required:true,device_only:"DESKTOP-EEMFO3L"});
+ if(directGateway){
+  if(p==="/"&&m==="GET")return html("<h1>RIAN Commander 직접 전송</h1><p>연결을 요청한 앱에서 전송 권한센터로 이동해 주세요.</p>");
+  if(!["/mcp","/oauth/authorize","/oauth/register","/oauth/token","/.well-known/oauth-protected-resource","/.well-known/oauth-protected-resource/mcp","/.well-known/oauth-authorization-server","/.well-known/openid-configuration"].includes(p))return res({error:"not_found"},404);
+ }
  if(p==="/"&&m==="GET")return html("<h1>RIAN Commander</h1><p>ChatGPT 원격 MCP 연결. PC 조회를 위해 로그인 승인이 필요합니다.</p>");
  if(p==="/operator"||p.startsWith("/operator/"))return portalHandle(req,p,m);
  if(!authReady)return res({error:"OAuth setup incomplete"},503);
@@ -1098,6 +1110,15 @@ if(p==="/oauth/register"&&m==="POST"){
   let q=u.searchParams,cid=q.get("client_id")||"",cli=client(cid),redirect=q.get("redirect_uri")||"",challenge=q.get("code_challenge")||"",scope=q.get("scope")||"",resourceClaim=q.get("resource")||"",state=q.get("state")||"";
   let sc=scope.split(/\s+/).filter(Boolean);
   if(!cli||!cli.redirects.some(x=>redirectMatches(x,redirect))||q.get("response_type")!=="code"||!sc.includes("eemf:operate")||sc.some(x=>!["eemf:operate","offline_access"].includes(x))||q.get("code_challenge_method")!=="S256"||!/^[\w-]{43}$/.test(challenge)||resourceClaim!==resource||state.length>2048)return html("<h1>잘못된 연결 요청</h1><p>ChatGPT OAuth 등록과 PKCE 값을 확인해 주세요.</p>",400);
+  if(directGateway){
+   try{
+    const pushed=await directOwnerCall("prepare",{client_id:cid,redirect,scope:sc.join(" "),challenge,resource:resourceClaim,state});
+    if(!/^[A-Za-z0-9_-]{43}$/.test(pushed.request_uri))throw Error();
+    const center=new URL("/v2/permissions/transfer-oauth/enter",v2Url);
+    center.searchParams.set("request_uri",pushed.request_uri);
+    return new Response(null,{status:303,headers:{location:center.href,"cache-control":"no-store","referrer-policy":"no-referrer"}});
+   }catch{return res({error:"temporarily_unavailable"},503);}
+  }
   return loginPage(ticket({type:"authorization",exp:now()+300,client_id:cid,redirect,scope:sc.join(" "),challenge,resource:resourceClaim,state}));
  }
  if(p==="/oauth/approve"&&m==="POST"){
@@ -1117,7 +1138,18 @@ if(p==="/oauth/register"&&m==="POST"){
   let f;try{f=await form(req)}catch{return res({error:"invalid_request"},400)}
   let cid=f.get("client_id")||"";if(!client(cid))return res({error:"invalid_client"},401);
   if(f.get("grant_type")==="authorization_code"){
-   let code=f.get("code")||"",v=f.get("code_verifier")||"",c=codes.get(code);codes.delete(code);
+   let code=f.get("code")||"",v=f.get("code_verifier")||"";
+   if(directGateway){
+    try{
+     if(!/^[A-Za-z0-9_-]{43}$/.test(code)||!/^[\w.~-]{43,128}$/.test(v)||f.get("resource")!==resource)throw Error();
+     const approved=await directOwnerCall("redeem",{code,verifier:v,client_id:cid,redirect:f.get("redirect_uri"),resource});
+     if(approved.authorized!==true)throw Error();
+     const issued=issue(cid);
+     if(!approved.scope.split(" ").includes("offline_access"))delete issued.refresh_token;
+     return res(issued);
+    }catch{return res({error:"invalid_grant"},400);}
+   }
+   const c=codes.get(code);codes.delete(code);
    let challenge=createHash("sha256").update(v).digest("base64url");
    if(!c||c.exp<=now()||c.client_id!==cid||c.redirect!==f.get("redirect_uri")||c.resource!==f.get("resource")||!/^[A-Za-z0-9_.~-]{43,128}$/.test(v)||!eq(challenge,c.challenge))return res({error:"invalid_grant"},400);
    return res(issue(cid));

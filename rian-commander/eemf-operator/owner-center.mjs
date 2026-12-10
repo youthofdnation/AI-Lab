@@ -4,6 +4,7 @@ import {readFileSync} from 'node:fs';
 import {generateRegistrationOptions,verifyRegistrationResponse,generateAuthenticationOptions,verifyAuthenticationResponse} from '@simplewebauthn/server';
 import {OAuth2Client} from 'google-auth-library';
 import {OwnerCenterStore} from './owner-center-store.mjs';
+import {DirectOwnerOAuth} from './direct-owner-oauth.mjs';
 import {planReadPolicy} from './read-policy-scope.mjs';
 
 const CLIENT=readFileSync(new URL('./owner-center-client.js',import.meta.url));
@@ -42,7 +43,7 @@ function html(content,status=200){
       'referrer-policy':'no-referrer','content-security-policy':"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}});
 }
 
-export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,formSecret,googleOwner=null,googleClient=null,transferIntents=null,clock=()=>Date.now()}){
+export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,formSecret,googleOwner=null,googleClient=null,transferIntents=null,directIssuer=null,clock=()=>Date.now()}){
   const rpID=new URL(publicOrigin).hostname;
   if(!/^https:\/\//.test(publicOrigin)&&!/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(publicOrigin))throw Error('HTTPS_ORIGIN_REQUIRED');
   if(typeof formSecret!=='string'||Buffer.byteLength(formSecret)<48)throw Error('INVALID_FORM_SECRET');
@@ -65,6 +66,9 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
     (request.headers.get('x-forwarded-for')||'unknown').split(',')[0].trim().slice(0,80)).digest('hex');
   const session=request=>auth.session(cookie(request,'__Host-rian_owner'));
   const actor=s=>directory.ownerFromVerifiedSession(s.tenant,s.owner);
+  const directOAuth=directIssuer?new DirectOwnerOAuth(store,directIssuer,clock):null;
+  const transferCookie=(value,ttl)=>'__Host-rian_transfer='+value+'; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age='+ttl;
+  const transferFlow=request=>cookie(request,'__Host-rian_transfer');
   const passkeys=s=>auth.credentials(s.tenant,s.owner);
   const summary=s=>{
     const a=actor(s),requests=queue.listReadPolicyRequests(a,50);
@@ -145,6 +149,10 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       return json({ok:true},200,{'set-cookie':sessionCookie(created.token,1800)});
     }
     if(!s)return fail('OWNER_LOGIN_REQUIRED',401);
+    if(directOAuth&&path==='/v2/permissions/api/transfer/confirm'&&transferIntents?.approveReviewed){
+      exact(x,['id','sha256'],['id','sha256']);
+      return json(transferIntents.approveReviewed(actor(s),x.id,x.sha256));
+    }
     if(path==='/v2/permissions/api/logout'){
       exact(x,[]);auth.logout(s);return json({ok:true},200,{'set-cookie':sessionCookie('',0)});
     }
@@ -275,6 +283,35 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
 
   return async function handle(request){
     const url=new URL(request.url),path=url.pathname,method=request.method.toUpperCase();
+    if(directOAuth && path.startsWith('/v2/permissions/transfer-oauth/')){
+      const root='/v2/permissions/transfer-oauth/';
+      if(method==='POST' && !url.search && (path===root+'prepare'||path===root+'redeem')){
+        try{
+          const service=directory.authenticate(request.headers.get('authorization'));
+          directory.assertOwner(service);
+          const data=await body(request);
+          if(path===root+'prepare')return json({request_uri:directOAuth.prepare(service,data)},201);
+          return json(directOAuth.redeem(service,data));
+        }catch{return fail('INVALID_AUTHORIZATION_TRANSACTION',400);}
+      }
+      if(method==='GET' && path===root+'enter' && url.searchParams.size===1){
+        try{
+          const browser=directOAuth.bind(url.searchParams.get('request_uri'));
+          const page=html('<main><h1>RIAN 직접 전송</h1><a id="continue-transfer-login" href="/v2/permissions">전송 권한센터에서 계속</a></main>');
+          page.headers.set('set-cookie',transferCookie(browser,600));
+          return page;
+        }catch{return fail('AUTHORIZATION_EXPIRED',410);}
+      }
+      if(method==='POST'&&path===root+'consent'&&!url.search){
+        if(request.headers.get('origin')!==publicOrigin)return fail('CROSS_ORIGIN_BLOCKED',403);
+        try{
+          const x=await body(request);exact(x,['id'],['id']);
+          const redirect=directOAuth.authorize(transferFlow(request),session(request),x.id);
+          return json({redirect},200,{'set-cookie':transferCookie('',0)});
+        }catch{return fail('AUTHORIZATION_EXPIRED_OR_WRONG_OWNER',403);}
+      }
+      return fail('NOT_FOUND',404);
+    }
     if(googleOwner&&method==='GET'&&path==='/v2/permissions/google/start'&&!url.search){
       const state=randomBytes(32).toString('base64url'),nonce=randomBytes(32).toString('base64url');
       const verifier=randomBytes(32).toString('base64url');
@@ -326,6 +363,18 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
     if(method==='GET'&&path==='/v2/permissions/app.js')return new Response(CLIENT,{headers:{'content-type':'text/javascript; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'}});
     const s=session(request);
     if(method==='GET'&&path==='/v2/permissions'){
+      const pending=directOAuth?.pending(transferFlow(request));
+      if(pending&&s){
+        if(s.owner!==pending.owner||s.tenant!==pending.tenant)return fail('OWNER_SCOPE_MISMATCH',403);
+        const target=new URL(directOAuth.data(pending).redirect);
+        return html('<main><h1>직접 전송 연결 승인</h1><p>요청 앱의 응답 주소 <code>'+escapeHtml(target.href)+'</code></p>'+
+          '<p>장치 간 전송 경로와 상태 조회, 요청 등록 및 취소에 사용됩니다. 파일 전송은 해당 요청의 승인 범위를 따릅니다.</p>'+
+          '<button id="consent-transfer" data-id="'+escapeHtml(pending.id)+'">이 앱의 전송 연결 승인</button><p role="status" id="notice"></p></main>');
+      }
+      if(directOAuth&&!s)return html('<main><h1>RIAN 직접 전송 권한센터</h1><section>'+
+        '<button id="passkey-login" type="button">패스키로 로그인</button><button id="phone-passkey-login" type="button">휴대전화 QR로 인증</button><p>휴대전화 패스키는 기기 선택 화면에서 다른 기기를 선택한 뒤 QR 코드를 스캔하고 휴대전화에서 본인 확인을 해 주세요.</p>'+
+        (googleOwner?'<p><a href="/v2/permissions/google/start">Google로 로그인</a></p>':'')+
+        '<details><summary>암호를 사용한 계정 복구</summary><form method="POST" action="/v2/permissions/login"><label>소유자 복구 암호 <input type="password" name="password" autocomplete="current-password" required></label><button>복구 인증</button></form></details><p id="notice" role="status"></p></section></main>');
       return html(s?'<main><h1>RIAN Commander 권한 관리센터</h1><p class="muted">승인 대기 요청을 자동 확인합니다. 새 링크가 필요하지 않습니다.</p><div id="notice" role="status" aria-atomic="true"></div><p id="passkey-receipt" role="status" aria-atomic="true"></p><div id="center"></div></main>':
         '<main><h1>RIAN Commander 권한 관리센터</h1><section><p>최초 소유자 인증 후 패스키를 등록할 수 있습니다. 이후 Windows Hello, Touch ID 또는 호환 모바일 인증으로 로그인하고 승인합니다.</p>'+
         (googleOwner?'<p><a href="/v2/permissions/google/start">휴대폰 Google 계정으로 소유자 확인</a></p>':'')+

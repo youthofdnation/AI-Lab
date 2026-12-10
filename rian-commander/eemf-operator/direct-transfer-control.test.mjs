@@ -16,7 +16,7 @@ const sha=x=>createHash('sha256').update(x).digest('hex');
 const route={sourceDeviceId:'SOURCE',targetDeviceId:'TARGET',sourceRootId:'research',targetRootId:'external-1',
   sourceCertSha256:'a'.repeat(64),targetEndpoint:'https://100.112.91.106:38443'};
 
-function fixture(t){
+function fixture(t,clickScopes=[]){
   const dir=mkdtempSync(join(tmpdir(),'rian-direct-control-'));
   const tokens=Object.fromEntries(['owner','source','target','other'].map(x=>[x,randomBytes(40).toString('base64url')]));
   const directory=new TenantDirectory({devices:[{id:'SOURCE',tenantId:'A'},{id:'TARGET',tenantId:'A'},{id:'OTHER',tenantId:'B'}],
@@ -29,7 +29,7 @@ function fixture(t){
   const encryptionKeyHex=randomBytes(32).toString('hex');
   const open=()=>{
     store=new StagingSqlite({filename:join(dir,'state.db'),encryptionKeyHex});
-    return new DirectTransferControl({store,directory,routes:[route],clock:()=>now});
+    return new DirectTransferControl({store,directory,routes:[route],clickScopes,clock:()=>now});
   };
   t.after(()=>{store?.close();rmSync(dir,{recursive:true,force:true});});
   const control=open();
@@ -276,4 +276,27 @@ test('MCP and agent endpoints expose direct control metadata but no file bytes',
   assert.equal(denied.status,404);
   await rpc('rian_v2_cancel_transfer',{request_id:id});
   assert.equal((await (await call(f.tokens.target,'GET','/v2/direct-requests/'+id+'/active')).json()).active,false);
+});
+
+test('owner click requires the exact active manifest, route and deadline',t=>{
+  const bytes=Buffer.from('test'),digest=sha(bytes);
+  const scope={source_device:'SOURCE',target_device:'TARGET',source_root_id:'research',target_root_id:'external-1',
+    source_path:'probe.bin',source_cert_sha256:route.sourceCertSha256,target_endpoint:route.targetEndpoint,
+    size_bytes:bytes.length,sha256:digest,valid_until:1796025660};
+  const f=fixture(t,[scope]),c=f.control,a=f.actors;
+  const inspect=(path,hash,key)=>{
+    const item=c.request({actor:a.owner,sourceDeviceId:'SOURCE',targetDeviceId:'TARGET',sourceRootId:'research',
+      targetRootId:'external-1',sourcePath:path,requestKey:key,clientRef:'a'.repeat(32)});
+    c.manifest({actor:a.source,id:item.request_id,sizeBytes:4,sha256:hash});return item.request_id;
+  };
+  const good=inspect('probe.bin',digest,'click-test-request-1');
+  const other=inspect('other.bin',digest,'click-test-request-2');
+  const changed=inspect('probe.bin','b'.repeat(64),'click-test-request-3');
+  assert.throws(()=>c.approveReviewed(a.owner,other,digest),/PASSKEY_REQUIRED/);
+  assert.throws(()=>c.approveReviewed(a.owner,changed,'b'.repeat(64)),/PASSKEY_REQUIRED/);
+  assert.throws(()=>c.approveReviewed(a.owner,good,'a'.repeat(64)),/PASSKEY_REQUIRED/);
+  assert.equal(c.approveReviewed(a.owner,good,digest).state,'TRANSFERRING');
+  assert.throws(()=>c.approveReviewed(a.owner,good,digest),/PASSKEY_REQUIRED/);
+  const late=inspect('probe.bin',digest,'click-test-request-4');f.advance(61);
+  assert.throws(()=>c.approveReviewed(a.owner,late,digest),/PASSKEY_REQUIRED/);
 });

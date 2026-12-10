@@ -49,12 +49,17 @@ function signingKey(store){
 }
 
 export class DirectTransferControl {
-  #store;#directory;#routes;#signer;#clock;
-  constructor({store,directory,routes,registry=null,clock=()=>Date.now()}){
+  #store;#directory;#routes;#signer;#clock;#clickScopes;
+  constructor({store,directory,routes,registry=null,clickScopes=[],clock=()=>Date.now()}){
     if(!(store instanceof StagingSqlite)||!(directory instanceof TenantDirectory)||
       !Array.isArray(routes))
       throw Error('INVALID_DIRECT_CONFIG');
     this.#store=store;this.#directory=directory;this.#clock=clock;this.#signer=signingKey(store);
+    const fields=['source_device','target_device','source_root_id','target_root_id','source_path','source_cert_sha256','target_endpoint','size_bytes','sha256','valid_until'].sort().join(',');
+    if(!Array.isArray(clickScopes)||clickScopes.length>32||clickScopes.some(s=>!s||Object.keys(s).sort().join(',')!==fields||
+       !SHA.test(s.sha256)||!SHA.test(s.source_cert_sha256)||!Number.isSafeInteger(s.size_bytes)||s.size_bytes<=0||
+       !Number.isSafeInteger(s.valid_until)||safeTransferPath(s.source_path).path!==s.source_path))throw Error('INVALID_DIRECT_CLICK_SCOPE');
+    this.#clickScopes=clickScopes.map(s=>Object.freeze({...s}));
     this.registry=registry;
     if(registry)registry.direct=this;
     this.#routes=new Map();
@@ -252,7 +257,17 @@ export class DirectTransferControl {
     const raw=Buffer.from(JSON.stringify(claims));
     return encode(raw)+'.'+sign(null,raw,this.#signer).toString('base64url');
   }
-  approve(actor,id){
+  #clickAllowed(view){
+    return view.state==='AWAITING_APPROVAL'&&!view.project&&!view.model_scope&&this.#clickScopes.some(scope=>
+      scope.valid_until>this.#now()&&Object.entries(scope).every(([key,value])=>key==='valid_until'||view[key]===value));
+  }
+  approveReviewed(actor,id,sha256){
+    const view=this.preview(actor,id);
+    if(view.sha256!==sha256||!this.#clickAllowed(view))throw Error('PASSKEY_REQUIRED');
+    return this.#approve(actor,id,'DIRECT_APPROVED_WITH_OWNER_CLICK');
+  }
+  approve(actor,id){return this.#approve(actor,id,'DIRECT_APPROVED_WITH_PASSKEY');}
+  #approve(actor,id,auditEvent){
     this.#directory.assertOwner(actor);const row=this.#row(actor,id);
     if(row.owner!==actor.id||this.#state(row)!=='AWAITING_APPROVAL')throw Error('DIRECT_APPROVAL_EXPIRED');
     this.#route(row);
@@ -262,7 +277,7 @@ export class DirectTransferControl {
       if(changed.changes!==1)throw Error('DIRECT_STATE_CHANGED');
       if(this.#project(id))this.#store.db.prepare("UPDATE direct_transfer_intents SET state='TRANSFERRING',expires=?,approved_until=?,updated_at=? WHERE id IN (SELECT id FROM direct_members WHERE project_id=?) AND state='PROJECT_PENDING'")
         .run(this.#now()+900,this.#now()+86400,this.#now(),id);
-      this.#store.audit(row.tenant,actor.id,id,'DIRECT_APPROVED_WITH_PASSKEY',this.#now());
+      this.#store.audit(row.tenant,actor.id,id,auditEvent,this.#now());
       return this.#summary(this.#row(actor,id));
     });
   }
@@ -407,7 +422,10 @@ export class DirectTransferControl {
   list(actor){
     this.#directory.assertOwner(actor);
     return this.#store.db.prepare('SELECT * FROM direct_transfer_intents WHERE tenant=? AND owner=? AND id NOT IN (SELECT id FROM direct_members) ORDER BY created DESC LIMIT 50')
-      .all(actor.tenantId,actor.id).map(row=>this.#summary(row,true));
+      .all(actor.tenantId,actor.id).map(row=>{
+        const view=this.#summary(row,true);
+        return {...view,click_allowed:this.#clickAllowed(view)};
+      });
   }
 }
 

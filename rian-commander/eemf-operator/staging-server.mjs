@@ -66,6 +66,7 @@ export function stagingConfigFromEnv(env){
   }
   if(directEnabled){
     cfg.directOnly=directOnly;
+    if(directOnly&&env.RIAN_STAGE_DIRECT_CLICK_SCOPES_JSON)cfg.clickScopes=parseJson(env.RIAN_STAGE_DIRECT_CLICK_SCOPES_JSON,'DIRECT_CLICK_SCOPES');
     cfg.directRoutes=parseJson(env.RIAN_STAGE_DIRECT_ROUTES_JSON,'DIRECT_ROUTES');
     if(!Array.isArray(cfg.directRoutes)||(!directOnly&&!cfg.directRoutes.length)||cfg.directRoutes.length>20)
       throw Error('INVALID_DIRECT_ROUTE_CONFIG');
@@ -81,6 +82,7 @@ export function stagingConfigFromEnv(env){
     });
   }
   if(jobsEnabled){
+    if(directOnly)cfg.directIssuer=env.RIAN_STAGE_DIRECT_GATEWAY_ORIGIN||null;
     cfg.approvers=parseJson(env.RIAN_STAGE_APPROVERS_JSON,'APPROVER_CONFIGURATION');
     cfg.publicOrigin=(env.RIAN_STAGE_PUBLIC_URL||'').replace(/\/+$/,'');
     cfg.formSecret=env.RIAN_STAGE_FORM_SECRET||'';
@@ -112,7 +114,7 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     }
     artifactHandler=createStagingArtifactHandler({directory,broker,intentOnly:config.transferEnabled});
   }
-  if(config.directEnabled)direct=new DirectTransferControl({store,directory,routes:config.directRoutes,
+  if(config.directEnabled)direct=new DirectTransferControl({store,directory,routes:config.directRoutes,clickScopes:config.clickScopes,
     clock,registry:config.modelProjects?new ModelRegistry({store,directory,projects:config.modelProjects,clock}):null});
   if(intents||direct)transferHandler=createTransferHandler({directory,intents,direct,publicOrigin:config.publicOrigin});
   let recovery=null;
@@ -123,7 +125,7 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     recovery=jobs.recoverAfterRestart();
     jobHandler=createLongJobHandler({directory,queue:jobs,approvers:config.approvers,publicOrigin:config.publicOrigin,formSecret:config.formSecret,clock});
     ownerCenter=createOwnerCenter({store,queue:jobs,directory,approvers:config.approvers,publicOrigin:config.publicOrigin,
-      formSecret:config.formSecret,googleOwner:config.googleOwner,
+      formSecret:config.formSecret,googleOwner:config.googleOwner,directIssuer:config.directIssuer,
       transferIntents:intents&&direct?combinedTransferIntents(intents,direct):(direct||intents),clock});
   }
   const reaper=jobs?setInterval(()=>{try{jobs.reap();store.sweep(Math.floor(clock()/1000));}catch{log('RIAN_STAGING_REAP_FAILED');}},5000):null;
