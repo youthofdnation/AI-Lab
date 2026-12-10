@@ -101,9 +101,58 @@ async function fixture(t,web=false) {
     return payload.result.structuredContent ?? payload.result;
   }
   const call = (client,name,args={}) => rpc(client,'tools/call',{name:'rian_v2_memory_'+name,arguments:args});
-  return {api,ids,approve,proof,rpc,call,dir,config,db,tokens,base,cookie,server:service.server,
+  return {api,ids,approve,proof,rpc,call,dir,config,db,tokens,base,cookie,key,server:service.server,
     advance:ms=>{now+=ms;},restart:async()=>{await stop();await start();}};
 }
+
+test('memory mobile entry uses first-party cookies, verifies login and keeps grants separate',async t=>{
+  const f=await fixture(t,true), root=f.base+'/v2/permissions';
+  const request=(route,body={},cookie='',from=origin)=>fetch(root+'/api/'+route,{
+    method:'POST',headers:{'content-type':'application/json',origin:from,cookie},body:JSON.stringify(body)});
+  const entry=await fetch(root+'/mobile');
+  assert.equal(entry.status,200);
+  assert.match(await entry.text(),/memory-mobile-entry/);
+  assert.equal(entry.headers.has('set-cookie'),false);
+  assert.deepEqual(await (await request('session')).json(),{active:false});
+  assert.deepEqual(await f.api('session',{}),{active:true});
+  assert.equal((await request('session',{},f.cookie,'https://wrong.example.test')).status,403);
+  const event='passkey-event/login/phone/signed';
+  assert.equal((await request(event)).status,204);
+  assert.equal((await request(event,{response:'not accepted'})).status,400);
+  assert.equal((await request(event+'-unknown')).status,400);
+  assert.equal((await request(event,{},'','https://wrong.example.test')).status,403);
+  assert.equal((await request('state')).ok,false);
+  assert.deepEqual(await (await request('session')).json(),{active:false});
+  for(const mode of ['no-uv','wrong-origin','valid']){
+    const start=await request('login/options');
+    const flow=start.headers.getSetCookie()[0].split(';')[0];
+    const {challenge_id,optionsJSON}=await start.json();
+    assert.equal(optionsJSON.rpId,'center.example.test');
+    assert.equal(optionsJSON.userVerification,'required');
+    const proof={challenge_id,response:f.key.assertion(optionsJSON.challenge,1,{
+      uv:mode!=='no-uv',clientOrigin:mode==='wrong-origin'?'https://wrong.example.test':origin})};
+    const res=await request('login/verify',proof,flow);
+    if(mode!=='valid'){assert.equal(res.ok,false);assert.equal(res.headers.has('set-cookie'),false);continue;}
+    assert.equal(res.status,200);
+    const sc=res.headers.getSetCookie()[0];
+    assert.match(sc,/Secure; HttpOnly; SameSite=Strict/);
+    const login=sc.split(';')[0];
+    assert.deepEqual(await (await request('session',{},login)).json(),{active:true});
+    const state=await (await fetch(root+'/api/state',{headers:{cookie:login}})).json();
+    assert.equal(state.auth_method,'passkey');
+    assert.ok(state.memory_projects.flatMap(p=>p.clients).every(c=>!c.expires_at));
+    assert.equal((await request('login/verify',proof,flow)).status,409);
+    const open=await (await request('approve/options',{memory_id:f.ids.claude},login)).json();
+    assert.equal(open.optionsJSON.userVerification,'required');
+    assert.deepEqual(open.optionsJSON.allowCredentials.map(k=>k.id),[f.key.id]);
+    const approval={kind:open.kind,challenge_id:open.challenge_id,response:f.key.assertion(open.optionsJSON.challenge,2)};
+    assert.equal((await request('approve/verify',approval,f.cookie)).status,409);
+    assert.equal((await request('approve/verify',approval,login)).status,200);
+    assert.equal((await request('approve/verify',approval,login)).status,409);
+    const summary=await f.api('state');
+    assert.deepEqual(summary.memory_projects.flatMap(p=>p.clients).filter(c=>c.expires_at).map(c=>c.id),[f.ids.claude]);
+  }
+});
 
 test('existing owner ceremony binds exact project, client, duration and single-use proof',async t=>{
   const f=await fixture(t);

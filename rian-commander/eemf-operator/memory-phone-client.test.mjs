@@ -1,0 +1,84 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
+import {setImmediate as tick} from 'node:timers/promises';
+const script=readFileSync(new URL('./owner-center-client.js',import.meta.url),'utf8');
+const base='/v2/permissions';
+function browser({active=false,blocked=false,phone=true,dropped=false,sign=async()=>({id:'test-only'})}={}){
+  const requests=[],navigations=[],calls=[];
+  const button={dataset:{memory:'1'},addEventListener(_,cb){this.click=cb;}};
+  const notice={setAttribute(){}};
+  const ctx={
+    navigator:{userAgent:'browser',locks:{request:async(name,options,fn)=>fn(blocked?null:{name})}},
+    location:{hash:phone?'#phone':'',pathname:base,replace:href=>navigations.push(href)},
+    window:{SimpleWebAuthnBrowser:{browserSupportsWebAuthn:()=>true,startAuthentication:async({optionsJSON})=>{
+      calls.push(optionsJSON);
+      return sign();
+    }}},
+    document:{getElementById:id=>({'passkey-login':button,notice})[id]||null},
+    fetch:async(url,options)=>{
+      const path=url.slice((base+'/api/').length);
+      requests.push(path);
+      if(path.startsWith('passkey-event/')){
+        assert.equal(options.credentials,'omit');
+        assert.equal(options.body,'{}');
+        return {ok:true};
+      }
+      const body=JSON.parse(options.body);
+      let data={};
+      if(path==='session')data={active};
+      else if(path.endsWith('/options'))data={challenge_id:'demo',kind:'approve_memory',
+        optionsJSON:{challenge:'opaque',userVerification:'required',rpId:'example.test',
+        allowCredentials:[{type:'public-key',id:'test-only',transports:['hybrid']}]}};
+      else if(path.endsWith('/verify')){
+        assert.equal(body.challenge_id,'demo');
+        if(path==='login/verify')active=!dropped;
+        data={ok:true};
+      }else throw Error('unexpected request');
+      return {ok:true,json:async()=>data};
+    }
+  };
+  vm.runInNewContext(script,ctx);
+  return {ctx,requests,navigations,calls,button,notice};
+}
+test('an active session navigates without a second WebAuthn exchange',async()=>{
+  const b=browser({active:true,phone:false});await tick();
+  assert.deepEqual(b.navigations,[base+'/memory-entry']);
+  assert.equal(b.calls.length,0);
+  assert.equal(b.requests.includes('login/options'),false);
+});
+test('phone uses local credentials, preserves IDs and waits for a verified session',async()=>{
+  const b=browser();await tick();await b.button.click();
+  const opts=b.calls[0];
+  assert.equal(opts.hints[0],'client-device');
+  assert.equal(opts.timeout,180000);
+  assert.equal(opts.userVerification,'required');
+  assert.equal(opts.allowCredentials[0].id,'test-only');
+  assert.equal(opts.allowCredentials[0].transports,undefined);
+  assert.deepEqual(b.navigations,[base+'/mobile']);
+  assert.deepEqual(b.requests.slice(-3),['passkey-event/login/phone/signed','login/verify','session']);
+  const lost=browser({dropped:true});await tick();await lost.button.click();
+  assert.deepEqual(lost.navigations,[]);
+  assert.match(lost.notice.textContent,/NO_SESSION/);
+});
+test('simultaneous approvals cannot interrupt the first assertion',async()=>{
+  let release;
+  const b=browser({sign:()=>new Promise(resolve=>{release=resolve;})});await tick();
+  const first=b.ctx.memoryCeremony('approve',{memory_id:'first'});await tick();
+  await b.ctx.memoryCeremony('approve',{memory_id:'second'});
+  assert.equal(b.calls.length,1);
+  release({id:'test-only'});await first;
+  assert.equal(b.requests.filter(p=>p==='approve/verify').length,1);
+  const locked=browser({blocked:true});await tick();await locked.button.click();
+  assert.equal(locked.calls.length,0);
+  assert.match(locked.notice.textContent,/BUSY/);
+});
+test('phone browser rejection is distinct from a server rejection and never posts a grant',async()=>{
+  const b=browser({sign:async()=>{throw Object.assign(Error('redacted'),{name:'NotAllowedError'});}});
+  await tick();await b.button.click();
+  assert.match(b.notice.textContent,/login\/signature · NOT_ALLOWED/);
+  assert.equal(b.requests.at(-1),'passkey-event/login/phone/not_allowed');
+  assert.equal(b.requests.includes('login/verify'),false);
+  assert.equal(b.button.disabled,false);
+});

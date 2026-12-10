@@ -158,6 +158,18 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
 
   async function api(request,path,s){
     const x=await body(request);
+    // Browser-only diagnostics. No challenge, key, raw exception or account identifier.
+    // These are untrusted UI observations, never proof of authentication.
+    if(memory&&path.startsWith('/v2/permissions/api/passkey-event/')){
+      exact(x,[]);
+      if(!/^\/v2\/permissions\/api\/passkey-event\/(login|approve)\/(phone|desktop)\/(options_failed|busy|not_allowed|interrupted|security|browser_error|signed|verify_failed|no_session|resumed)$/.test(path))
+        return fail('INVALID_EVENT');
+      return new Response(null,{status:204,headers:{'cache-control':'no-store'}});
+    }
+    if(memory&&path==='/v2/permissions/api/session'){
+      exact(x,[]);
+      return json({active:!!s});
+    }
     if(path==='/v2/permissions/api/login/options'){
       const scoped=directOAuth&&x.current_owner===true;
       exact(x,scoped?['current_owner']:[]);
@@ -461,6 +473,10 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
     if(method==='GET'&&path==='/v2/permissions/vendor.js')return new Response(BROWSER,{headers:{'content-type':'text/javascript; charset=utf-8','cache-control':'public, max-age=86400','x-content-type-options':'nosniff'}});
     if(method==='GET'&&path==='/v2/permissions/app.js')return new Response(CLIENT,{headers:{'content-type':'text/javascript; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'}});
     const s=session(request);
+    // Enter on this origin before rendering the center. SameSite=Strict stays in force.
+    if(memory&&method==='GET'&&path==='/v2/permissions/mobile'){
+      return html('<main><h1>공동 기억 · 휴대전화 인증</h1><a id="memory-mobile-entry" href="/v2/permissions#phone">이 기기에서 계속</a></main>');
+    }
     if(directOAuth&&method==='GET'&&path===phoneEnroll){
       const authorized=s&&['password','google'].includes(s.method);
       return html('<main><h1>이 휴대전화에 패스키 등록</h1><section>'+
@@ -484,7 +500,7 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
         '<p><a href="'+phoneEnroll+'">이 휴대전화에 패스키 처음 등록</a></p>'+
         '<p role="status" aria-live="polite" id="notice"></p><a id="phone-finish" hidden href="/v2/permissions">권한센터에서 파일 전송 확인</a></section></main>');
     }
-    if(memoryOAuth&&method==='GET'&&path==='/v2/permissions/memory-entry'){
+    if(memory&&method==='GET'&&path==='/v2/permissions/memory-entry'){
       return html('<main><h1>공동 프로젝트 연결</h1><a id="continue-memory-login" href="/v2/permissions">권한센터에서 계속</a></main>');
     }
     if(method==='GET'&&path==='/v2/permissions'){
@@ -521,7 +537,13 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
         (googleOwner?'<p><a href="/v2/permissions/google/start">Google로 로그인</a></p>':'')+
         '<details><summary>암호를 사용한 계정 복구</summary><form method="POST" action="/v2/permissions/login"><label>소유자 복구 암호 <input type="password" name="password" autocomplete="current-password" required></label><button>복구 인증</button></form></details><p id="notice" role="status"></p></section></main>');
       }
-      return html(s?'<main><h1>RIAN Commander 권한 관리센터</h1><p class="muted">승인 대기 요청을 자동 확인합니다. 새 링크가 필요하지 않습니다.</p><div id="notice" role="status" aria-atomic="true"></div><p id="passkey-receipt" role="status" aria-atomic="true"></p><div id="center"></div></main>':
+      if(memory&&!s){
+        return html('<main><h1>공동 기억 로그인</h1><section><p>패스키를 저장한 휴대전화에서 이 페이지를 열면 PC 연결 없이 확인할 수 있습니다. 로그인 후 프로젝트 권한을 직접 선택해 주세요.</p>'+
+          '<button id="passkey-login" data-memory="1" type="button">패스키로 로그인</button><p id="notice" role="status" aria-live="polite"></p>'+
+          (googleOwner?'<p><a href="/v2/permissions/google/start">Google 계정으로 소유자 확인</a></p>':'')+
+          '<details id="lab-recovery"><summary>최초 인증 또는 계정 복구</summary><form method="POST" action="/v2/permissions/login"><label for="password">소유자 복구 암호</label><input id="password" name="password" type="password" minlength="16" autocomplete="current-password" required><button type="submit">소유자 확인</button></form></details></section></main>');
+      }
+      return html(s?'<main><h1>RIAN Commander 권한 관리센터</h1><p class="muted">승인 대기 요청을 자동 확인합니다. 새 링크가 필요하지 않습니다.</p><div id="notice" role="status" aria-atomic="true"></div><p id="passkey-receipt" role="status" aria-atomic="true"></p><div id="center"'+(memory?' data-memory="1"':'')+'></div></main>':
         '<main><h1>RIAN Commander 권한 관리센터</h1><section><p>최초 소유자 인증 후 패스키를 등록할 수 있습니다. 이후 Windows Hello, Touch ID 또는 호환 모바일 인증으로 로그인하고 승인합니다.</p>'+
         (googleOwner?'<p><a href="/v2/permissions/google/start">휴대폰 Google 계정으로 소유자 확인</a></p>':'')+
         '<form method="POST" action="/v2/permissions/login"><label for="password">소유자 복구 암호</label><input id="password" name="password" type="password" minlength="16" autocomplete="current-password" required><button type="submit">암호로 최초 인증 또는 복구</button></form><p>등록된 패스키가 있다면 아래 버튼을 사용하세요.</p><button id="passkey-login" type="button">패스키로 로그인</button><p id="notice" role="status"></p></section></main>');

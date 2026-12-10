@@ -35,12 +35,111 @@ function available(){
   return true;
 }
 let loggingIn=false;
+const loginButton=document.getElementById('passkey-login');
+const memoryPage=(loginButton||center)?.dataset?.memory==='1';
+const phoneMode=memoryPage&&(location.hash==='#phone'||navigator.userAgentData?.mobile===true||
+  /Android|iPhone|iPad|iPod/i.test(navigator.userAgent));
+let ceremonyBusy=false;
+if(document.getElementById('memory-mobile-entry'))location.replace(base+'#phone');
+function stageEvent(action,stage){
+  // Fixed route segments only. Railway sees the stage, never a credential or response.
+  const mode=phoneMode?'phone':'desktop';
+  fetch(base+'/api/passkey-event/'+action+'/'+mode+'/'+stage,{
+    method:'POST',credentials:'omit',referrerPolicy:'no-referrer',keepalive:true,
+    headers:{'content-type':'application/json'},body:'{}'
+  }).catch(()=>{});
+}
+async function hasOwnerSession(){
+  const status=await post('session',{});
+  return status.active===true;
+}
+function continueMemory(){
+  // A fragment-only navigation would keep the old login DOM.
+  if(phoneMode)location.replace(base+'/mobile');
+  else location.replace(base+'/memory-entry');
+}
+async function exclusiveCeremony(action,work){
+  if(ceremonyBusy||registering)return;
+  ceremonyBusy=true;
+  const previous=center?.inert;
+  if(center)center.inert=true;
+  if(loginButton)loginButton.disabled=true;
+  try{
+    if(!navigator.locks?.request)return await work();
+    return await navigator.locks.request('rian-owner-passkey',{ifAvailable:true},async lock=>{
+      if(lock)return work();
+      stageEvent(action,'busy');
+      notify('다른 탭에서 인증 중입니다. 진행 중인 요청은 유지됩니다. [BUSY]',true);
+    });
+  }finally{
+    ceremonyBusy=false;
+    if(center)center.inert=previous;
+    if(loginButton)loginButton.disabled=false;
+  }
+}
+async function memoryCeremony(action,payload,extra={}){
+  return exclusiveCeremony(action,async()=>{
+    let stage='options';
+    try{
+      if(action==='login'&&await hasOwnerSession()){
+        stageEvent(action,'resumed');
+        notify('기존 로그인을 확인했습니다. 권한센터로 이동합니다.');
+        continueMemory();
+        return;
+      }
+      const options=await post(action+'/options',payload);
+      const request={...options.optionsJSON,timeout:180000};
+      if(phoneMode){
+        request.hints=['client-device'];
+        // Keep the server-selected key IDs. Stored transport hints from the PC
+        // need not describe the passkey provider on this phone.
+        if(request.allowCredentials)request.allowCredentials=request.allowCredentials.map(({id,type})=>({id,type}));
+      }
+      stage='signature';
+      notify(phoneMode?'이 휴대전화의 패스키 응답을 기다립니다.':'패스키 응답을 기다립니다. 이 탭을 그대로 두세요.');
+      const response=await webauthn.startAuthentication({optionsJSON:request});
+      stage='verify';
+      stageEvent(action,'signed');
+      notify('패스키 응답을 받았습니다. 서버에서 서명을 검증합니다.');
+      const proof={challenge_id:options.challenge_id,response};
+      if(action==='approve')Object.assign(proof,extra,{kind:options.kind});
+      const result=await post(action+'/verify',proof);
+      if(action==='approve')return result;
+      stage='session';
+      if(result.ok!==true||!(await hasOwnerSession()))throw Error('SESSION_NOT_FOUND');
+      notify('로그인 완료. 프로젝트를 확인해 주세요.');
+      continueMemory();
+    }catch(error){
+      const code=stage==='signature'?({NotAllowedError:'not_allowed',AbortError:'interrupted',
+        SecurityError:'security'}[error.name]||'browser_error'):
+        stage==='options'?'options_failed':stage==='verify'?'verify_failed':'no_session';
+      stageEvent(action,code);
+      const serverCode=error.status&&/^[A-Z][A-Z0-9_]{1,60}$/.test(error.message)?error.message:code.toUpperCase();
+      const reason=stage==='signature'?'브라우저가 서명을 돌려주지 않아 서버에 제출되지 않았습니다.':
+        stage==='options'?'인증 요청을 준비하지 못했습니다.':
+        stage==='verify'?'서버 검증 결과를 확인하지 못했습니다.':'서버 검증 후 로그인 세션이 확인되지 않았습니다.';
+      notify(reason+' ['+action+'/'+stage+' · '+serverCode+']',true);
+      if(action==='approve'&&stage==='verify')await refresh(true);
+    }
+  });
+}
+if(memoryPage&&loginButton){
+  // Cross-site navigation can omit Strict cookies on the initial HTML request.
+  // Only a same-origin server check may establish that this session is live.
+  loginButton.disabled=true;
+  if(phoneMode)loginButton.textContent='이 휴대전화에서 패스키로 로그인';
+  hasOwnerSession().then(active=>{
+    if(active){stageEvent('login','resumed');continueMemory();}
+    else loginButton.disabled=false;
+  }).catch(()=>{loginButton.disabled=false;});
+}
 const scannedPhoneCode=()=>/^#[2-9A-HJ-NP-Z]{5}-[2-9A-HJ-NP-Z]{5}$/.test(location.hash)?location.hash.slice(1):'';
 const recoveryCode=document.getElementById('recovery-pair-code');
 if(recoveryCode)recoveryCode.value=scannedPhoneCode();
 async function passkeyLogin(){
   if(loggingIn)return;
   if(!available())return;
+  if(memoryPage)return memoryCeremony('login',{});
   loggingIn=true;
   notify('패스키 확인을 시작합니다…');
   try{
@@ -214,9 +313,8 @@ async function approveMemory(button){
   const importing=button.dataset.action==='import-memory';
   if(importing&&!session)throw Error('먼저 공유할 요약을 선택하세요.');
   const payload=importing?{import_session:session}:{memory_id:button.dataset.id};
-  const options=await post('approve/options',payload);
-  const response=await webauthn.startAuthentication({optionsJSON:options.optionsJSON});
-  const result=await post('approve/verify',{kind:options.kind,challenge_id:options.challenge_id,response,...(importing?payload:{})});
+  const result=await memoryCeremony('approve',payload,importing?payload:{});
+  if(!result)return;
   notify(importing?'프로젝트에 요약 '+result.added+'건을 추가했습니다.':'프로젝트 접근을 '+when(result.expires_at)+'까지 허용했습니다.');
   await refresh(true);
 }
@@ -279,15 +377,15 @@ let last='';
 let stateRequest=0;
 let appliedStateRequest=0;
 async function refresh(force=false){
-  if(!center)return;
+  if(!center||(!force&&memoryPage&&(ceremonyBusy||registering)))return;
   const request=++stateRequest;
   try{
     const response=await fetch(base+'/api/state',{credentials:'same-origin',cache:'no-store'});
-    if(request<appliedStateRequest)return;
+    if(request<appliedStateRequest||(!force&&memoryPage&&(ceremonyBusy||registering)))return;
     if(response.status===401){appliedStateRequest=request;location.replace(base);return;}
     if(!response.ok)throw Error('상태 조회 실패');
     const data=await response.json(),serialized=JSON.stringify(data);
-    if(request<appliedStateRequest)return;
+    if(request<appliedStateRequest||(!force&&memoryPage&&(ceremonyBusy||registering)))return;
     appliedStateRequest=request;
     showRegistrationState(data.passkeys);
     if(force||serialized!==last){
@@ -420,6 +518,7 @@ center?.addEventListener('submit',async event=>{
 });
 center?.addEventListener('click',async event=>{
   const button=event.target.closest('button[data-action]');if(!button)return;
+  if(memoryPage&&(ceremonyBusy||registering))return;
   button.disabled=true;
   try{
     if(button.dataset.action==='register')await enroll();
