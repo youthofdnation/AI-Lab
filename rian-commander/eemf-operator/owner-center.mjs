@@ -220,6 +220,14 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
 
   return async function handle(request){
     const url=new URL(request.url),path=url.pathname,method=request.method.toUpperCase();
+    // Normalize only the two public browser GET entry routes; never touch
+    // OAuth callback parameters, API calls, or credentials.
+    if(method==='GET'&&!url.hash&&(path==='/v2/permissions'||
+      (googleOwner&&path==='/v2/permissions/google/start'))&&
+      url.searchParams.size===1&&url.searchParams.get('utm_source')==='chatgpt.com'){
+      return new Response(null,{status:303,headers:{location:path,
+        'cache-control':'no-store','referrer-policy':'no-referrer'}});
+    }
     if(googleOwner&&method==='GET'&&path==='/v2/permissions/google/start'&&!url.search){
       const state=randomBytes(32).toString('base64url'),nonce=randomBytes(32).toString('base64url');
       const verifier=randomBytes(32).toString('base64url');
