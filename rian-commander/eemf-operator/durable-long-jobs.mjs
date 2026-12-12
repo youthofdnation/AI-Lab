@@ -77,7 +77,7 @@ export class LongJobQueue {
       this.#deviceKinds.set(device,new Set(list));
     }
   }
-  #kindAllowed(deviceId,kind){const allowed=this.#deviceKinds.get(deviceId);if(['storage.inventory','mail.status','mail.recent','mail.review_pending'].includes(kind))return !!allowed&&allowed.has(kind);return !allowed||allowed.has(kind);}
+  #kindAllowed(deviceId,kind){const allowed=this.#deviceKinds.get(deviceId);if(['ai.inventory','storage.inventory','mail.status','mail.recent','mail.review_pending'].includes(kind))return !!allowed&&allowed.has(kind);return !allowed||allowed.has(kind);}
   get kinds(){return this.#kinds;}
   get limits(){return this.#limits;}
   #now(){return Math.floor(this.#clock()/1000);}
@@ -233,10 +233,10 @@ export class LongJobQueue {
       const open=db.prepare(`SELECT COUNT(*) AS n FROM long_jobs WHERE tenant=? AND device=? AND state IN (${placeholder(ACTIVE.length)})`).get(actor.tenantId,deviceId,...ACTIVE).n;
       if(open>=this.#limits.maxOpenPerDevice)throw Error('QUEUE_FULL');
       const id=randomUUID();
-      // Legacy exact grants have no OAuth-client column. They cannot be used to
-      // widen a client-bound mail policy across a different OAuth connection.
-      const grant=spec.grantable&&!(clientRef!==null&&kind.startsWith('mail.'))?db.prepare("SELECT * FROM long_job_grants WHERE tenant=? AND owner=? AND device=? AND kind=? AND spec_sha=? AND state='ACTIVE' AND expires>? AND runs_left>0 ORDER BY expires LIMIT 1")
-        .get(actor.tenantId,actor.id,deviceId,kind,specSha,now):null;
+      // Exact grants are bound to the original OAuth connection as well as the
+      // owner/device/spec. A legacy NULL client cannot authorize a new client.
+      const grant=spec.grantable&&!(clientRef!==null&&kind.startsWith('mail.'))?db.prepare("SELECT * FROM long_job_grants WHERE tenant=? AND owner=? AND device=? AND kind=? AND spec_sha=? AND client_ref IS ? AND state='ACTIVE' AND expires>? AND runs_left>0 ORDER BY expires LIMIT 1")
+        .get(actor.tenantId,actor.id,deviceId,kind,specSha,clientRef,now):null;
       // Unlike an exact-params grant, the user-approved mail review session is
       // bound to this owner + device + OAuth client and permits bounded, varied queries.
       let review=null,readHash=null;
@@ -320,14 +320,14 @@ export class LongJobQueue {
         this.#store.audit(j.tenant,approver.ownerId,reviewId,'MAIL_REVIEW_CREATED',now);
       }
       if(grant!==null){
-        if(!kind.grantable||(j.kind==='storage.inventory'&&!j.client_ref))throw Error('GRANT_NOT_ALLOWED_FOR_KIND');
+        if(!kind.grantable||(['ai.inventory','storage.inventory'].includes(j.kind)&&!j.client_ref))throw Error('GRANT_NOT_ALLOWED_FOR_KIND');
         const {minutes,maxRuns}=grant;
         if(!Number.isInteger(minutes)||minutes<1||minutes>this.#limits.grantMaxMinutes||!Number.isInteger(maxRuns)||maxRuns<1||maxRuns>this.#limits.grantMaxRuns)throw Error('INVALID_GRANT');
-        const dup=db.prepare("SELECT id FROM long_job_grants WHERE tenant=? AND owner=? AND device=? AND kind=? AND spec_sha=? AND state='ACTIVE' AND expires>?").get(j.tenant,j.owner,j.device,j.kind,j.spec_sha,now);
+        const dup=db.prepare("SELECT id FROM long_job_grants WHERE tenant=? AND owner=? AND device=? AND kind=? AND spec_sha=? AND client_ref IS ? AND state='ACTIVE' AND expires>?").get(j.tenant,j.owner,j.device,j.kind,j.spec_sha,j.client_ref,now);
         if(dup)throw Error('GRANT_ALREADY_ACTIVE');
         grantId=randomUUID();
-        db.prepare("INSERT INTO long_job_grants(id,tenant,owner,device,kind,spec_sha,created,expires,runs_left,state) VALUES(?,?,?,?,?,?,?,?,?,'ACTIVE')")
-          .run(grantId,j.tenant,j.owner,j.device,j.kind,j.spec_sha,now,now+minutes*60,maxRuns);
+        db.prepare("INSERT INTO long_job_grants(id,tenant,owner,device,kind,spec_sha,client_ref,created,expires,runs_left,state) VALUES(?,?,?,?,?,?,?,?,?,?,'ACTIVE')")
+          .run(grantId,j.tenant,j.owner,j.device,j.kind,j.spec_sha,j.client_ref,now,now+minutes*60,maxRuns);
         this.#store.audit(j.tenant,approver.ownerId,grantId,'LONG_JOB_GRANT_CREATED',now);
       }
       const changed=db.prepare("UPDATE long_jobs SET state='QUEUED',approved_at=?,queue_deadline=?,approval_expires=NULL,finished=NULL WHERE id=? AND state=?")

@@ -470,6 +470,22 @@ describe("generic owner-approved development worktree sessions (no project-speci
 
 
 describe("Outlook failure root-cause classification and safe recovery",()=>{
+ test("device execution, shell allowlist and PowerShell policy failures are distinct",()=>{
+  for(const [error,want] of [
+   ["Shell execution disabled","AGENT_SHELL_DISABLED"],
+   ["PowerShell is not allowed by local policy","AGENT_SHELL_DISABLED"],
+   ["cmd.exe blocked","AGENT_SHELL_DISABLED"],
+   ["running scripts is disabled on this system","POWERSHELL_EXECUTION_POLICY_DENIED"],
+   ["PSSecurityException","POWERSHELL_EXECUTION_POLICY_DENIED"],
+   ["Executable not permitted","AGENT_COMMAND_DENIED"],
+   ["can_exec=false","AGENT_EXECUTION_DISABLED"],
+   ["Execution disabled","AGENT_EXECUTION_DISABLED"],
+   ["feature disabled","AGENT_FEATURE_DISABLED_UNCONFIRMED"],
+  ])expect(classifyEemfFailure({ok:false,error})).toBe(want);
+  expect(classifyEemfFailure({ok:false,reason_code:"AGENT_SHELL_DISABLED",error:"private details"})).toBe("AGENT_SHELL_DISABLED");
+  expect(eemfFailureGuidance("AGENT_SHELL_DISABLED")).toContain("우회하지 말고");
+  expect(eemfFailureGuidance("AGENT_FEATURE_DISABLED_UNCONFIRMED")).toContain("반복 승인");
+ });
  test("28-second legacy relay pending is NOT an agent rejection",()=>{
   expect(classifyEemfFailure({ok:false,error:"Job pending 12345678-1234-1234-1234-123456789abc"})).toBe("RELAY_JOB_PENDING_UNCONFIRMED");
   expect(classifyEemfFailure({ok:false,error:"Job expired"})).toBe("RELAY_JOB_EXPIRED_UNCONFIRMED");

@@ -41,7 +41,7 @@ _spec.loader.exec_module(_artifact)
 Client, TransferError = _artifact.Client, _artifact.TransferError
 
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-KNOWN_KINDS = {"storage.inventory", "mail.sync", "mail.search", "mail.read", "mail.status", "mail.recent", "mail.review_pending", "diag.wait"}
+KNOWN_KINDS = {"ai.inventory", "storage.inventory", "mail.sync", "mail.search", "mail.read", "mail.status", "mail.recent", "mail.review_pending", "diag.wait"}
 MAX_OUTPUT = 96 * 1024
 # The result travels as an ASCII-escaped JSON string (Korean = 6 bytes/char) inside a
 # request the relay caps at 110,000 bytes, so bound the *wire* size, not the UTF-8 size.
@@ -95,7 +95,15 @@ def validate_local(kind, params, cfg):
         if not re.fullmatch(r"[a-f0-9]{64}", str(mcfg.get("account_fingerprint", ""))):
             raise mail.MailError("MAIL_ACCOUNT_PIN_REQUIRED")
     keys = set(params)
-    if kind == "storage.inventory":
+    if kind == "ai.inventory":
+        if keys != {"profile_sha256"}:
+            raise mail.MailError("INVALID_PARAMS")
+        from ai_inventory import validate_profile, InventoryError
+        try:
+            validate_profile(cfg.get("ai_inventory"), params["profile_sha256"])
+        except InventoryError as exc:
+            raise mail.MailError(str(exc)) from None
+    elif kind == "storage.inventory":
         if keys:
             raise mail.MailError("INVALID_PARAMS")
     elif kind == "diag.wait":
@@ -157,10 +165,26 @@ def run_job(job_dir, cfg):
         return (job_dir / "cancel").exists() or time.time() >= deadline
 
     outcome, code, output = "FAILED", 1, {"ok": False, "error": "UNEXPECTED"}
+    watchdog = None
     try:
         validate_local(job["kind"], job["params"], cfg)
         params = job["params"]
-        if job["kind"] == "storage.inventory":
+        if job["kind"] == "ai.inventory":
+            if cancelled():
+                raise mail.MailCancelled("CANCELLED")
+            # Only this already detached inventory runner exits if a vendor
+            # library stalls. No other process or registered worker is touched.
+            def expire_inventory():
+                write_json(job_dir / "result.json", {"outcome": "TIMED_OUT", "exitCode": 124,
+                    "output": json.dumps({"ok": False, "error": "INVENTORY_READ_DEADLINE"})})
+                os._exit(124)
+            watchdog = threading.Timer(max(.01, min(25, deadline-time.time())), expire_inventory)
+            watchdog.daemon = True; watchdog.start()
+            from ai_inventory import observe
+            output = observe(cfg["ai_inventory"], params["profile_sha256"])
+            if cancelled():
+                raise mail.MailCancelled("CANCELLED")
+        elif job["kind"] == "storage.inventory":
             from storage_inventory import inventory
             output = inventory()
         elif job["kind"] == "diag.wait":
@@ -211,6 +235,8 @@ def run_job(job_dir, cfg):
         code, output = 2, {"ok": False, "error": str(err)}
     except Exception as err:  # noqa: BLE001 - only the exception type is reported
         code, output = 1, {"ok": False, "error": "RUNNER_" + type(err).__name__.upper()}
+    if watchdog is not None:
+        watchdog.cancel()
     text = json.dumps(output, ensure_ascii=False)
     if len(text.encode("utf-8")) > MAX_OUTPUT or len(json.dumps(text)) > MAX_WIRE:
         text = json.dumps({"ok": False, "error": "OUTPUT_TOO_LARGE"})
