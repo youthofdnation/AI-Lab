@@ -7,13 +7,13 @@ import {setImmediate as settle} from 'node:timers/promises';
 const client=readFileSync(new URL('./owner-center-client.js',import.meta.url),'utf8');
 const key=id=>({id,id_suffix:id.slice(-8),created_at:1796778000});
 
-async function openPage({keys=[],register,verify}={}){
+async function openPage({keys=[],register,verify,memory=false}={}){
   const state={passkeys:keys,requests:[],pending_jobs:[],grants:[],jobs:[],audit:[],auth_method:'password'};
   const notice={textContent:'',setAttribute(){}};
   const receipt={textContent:''};
   const listeners={};
   const button={dataset:{action:'register'},isConnected:true,closest(){return this;}};
-  const center={innerHTML:'',querySelector:selector=>selector.startsWith('button')?button:null,
+  const center={dataset:memory?{memory:'1'}:{},innerHTML:'',querySelector:selector=>selector.startsWith('button')?button:null,
     addEventListener:(name,fn)=>{listeners[name]=fn;}};
   const document={hidden:false,getElementById:id=>({center,notice,'passkey-receipt':receipt})[id],
     addEventListener:(name,fn)=>{listeners[name]=fn;}};
@@ -27,7 +27,8 @@ async function openPage({keys=[],register,verify}={}){
     return {status:200,ok:true,json:async()=>result};
   };
   runInNewContext(client,{document,window:{SimpleWebAuthnBrowser:webauthn},fetch,
-    setInterval:fn=>{listeners.poll=fn;},location:{replace(){throw Error('Unexpected navigation');}}});
+    setInterval:fn=>{listeners.poll=fn;},navigator:{userAgent:'Mozilla/5.0 (Windows NT 10.0)',maxTouchPoints:0},
+    location:{origin:'https://memory.example.test',hash:'',replace(){throw Error('Unexpected navigation');}}});
   await settle();
   return {state,notice,receipt,button,center,listeners,click:()=>listeners.click({target:button})};
 }
@@ -45,7 +46,8 @@ test('an existing server registration has a receipt on first load and following 
 });
 
 test('the permission center shows only configured project actions and escapes untrusted labels',async()=>{
-  const page=await openPage();
+  // The actual memory owner center is rendered with data-memory="1".
+  const page=await openPage({memory:true});
   assert.doesNotMatch(page.center.innerHTML,/approve-memory/);
   page.state.memory_projects=[{project_id:'demo',name:'A <script> B',revision:3,clients:[{
     id:'scope',client_id:'gemini',provider:'gemini',minutes:15,expires_at:null,permissions:['read','review']
@@ -53,8 +55,12 @@ test('the permission center shows only configured project actions and escapes un
   await page.listeners.poll();
   assert.match(page.center.innerHTML,/A &lt;script&gt; B/);
   assert.match(page.center.innerHTML,/조회, 교차검토/);
-  assert.match(page.center.innerHTML,/data-action="approve-memory" data-id="scope"/);
+  assert.match(page.center.innerHTML,/data-action="approve-memory" data-id="scope" disabled/);
   assert.doesNotMatch(page.center.innerHTML,/data-action="revoke-memory"/);
+  page.state.passkeys.push(key('project-key'));
+  await page.listeners.poll();
+  assert.match(page.center.innerHTML,/data-action="approve-memory" data-id="scope">/);
+  assert.doesNotMatch(page.center.innerHTML,/data-action="approve-memory" data-id="scope" disabled/);
   page.state.memory_projects[0].clients[0].expires_at=1900000000;
   await page.listeners.poll();
   assert.match(page.center.innerHTML,/data-action="revoke-memory" data-id="scope"/);
