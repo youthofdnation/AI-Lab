@@ -1,0 +1,70 @@
+name: Agent Rooms isolated staging live smoke
+on:
+  push:
+    branches: ['verify/agent-rooms-live-20261213']
+    paths: ['.github/workflows/rian-agent-rooms-live-smoke.yml']
+permissions:
+  contents: read
+jobs:
+  https-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Verify public navigation and authentication boundaries
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, time, urllib.request, urllib.error
+
+          ORIGIN = 'https://rian-memory-lab-staging.up.railway.app'
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          opener = urllib.request.build_opener(NoRedirect())
+          def get(path):
+              for attempt in range(3):
+                  try:
+                      req = urllib.request.Request(ORIGIN + path, headers={'User-Agent':'RIAN-Agent-Rooms-Deployment-Smoke/1.0','Cache-Control':'no-cache'})
+                      try:
+                          response = opener.open(req, timeout=15)
+                      except urllib.error.HTTPError as exc:
+                          response = exc
+                      with response:
+                          status = response.code
+                          if status in (502,503,504) and attempt < 2:
+                              time.sleep(3)
+                              continue
+                          return status, response.headers, response.read(65536)
+                  except (urllib.error.URLError, TimeoutError):
+                      if attempt == 2:
+                          raise RuntimeError('HTTPS request unavailable: ' + path) from None
+                      time.sleep(3)
+
+          def expect(path, status, location=None):
+              actual, headers, body = get(path)
+              print(path, actual, flush=True)
+              assert actual == status, f'{path}: expected {status}, got {actual}'
+              if location is not None:
+                  assert headers.get('Location') == location, f'{path}: unexpected redirect'
+              return headers, body
+
+          _, body = expect('/health', 200)
+          health = json.loads(body)
+          assert health.get('ok') is True and health.get('agentRoomsEnabled') is True
+          expect('/', 303, '/v2/rooms')
+          expect('/v2/rooms/', 303, '/v2/rooms')
+          expect('/v2/rooms?utm_source=chatgpt.com', 303, '/v2/rooms')
+          expect('/v2/rooms', 303, '/v2/permissions')
+          expect('/v2/permissions/', 303, '/v2/permissions')
+          expect('/v2/permissions?utm_source=chatgpt.com', 303, '/v2/permissions')
+          expect('/v2/permissions?next=https%3A%2F%2Fexample.test', 303, '/v2/permissions')
+          headers, body = expect('/v2/permissions', 200)
+          assert 'text/html' in headers.get('Content-Type','')
+          assert '공동 기억 로그인' in body.decode('utf-8')
+          expect('/v2/permissions/api/state', 401)
+          expect('/v2/rooms/api/rooms', 401)
+          _, body = expect('/.well-known/oauth-protected-resource/v2/collaboration/mcp', 200)
+          assert json.loads(body).get('resource') == ORIGIN + '/v2/collaboration/mcp'
+          print('LIVE SMOKE PASS: 12 HTTP checks; no credentials or protected data accessed.', flush=True)
+          PY
