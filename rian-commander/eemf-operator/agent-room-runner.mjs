@@ -387,7 +387,7 @@ export class AgentRoomRunner {
       }
 
       const finalRoom = this.#rooms.getRoom(actor, roomId);
-      const anyFailed = finalRoom.tasks.some(t => t.state === 'FAILED');
+      const anyFailed = finalRoom.tasks.some(t => t.state !== 'COMPLETED');
       if (finalRoom.state !== 'STOPPED' && finalRoom.state !== 'PAUSED') {
         this.#rooms.setRoomState(actor, roomId, anyFailed ? 'FAILED' : 'COMPLETED');
       }

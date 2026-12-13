@@ -280,6 +280,12 @@ export class AgentRooms {
         last_seen INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_agent_room_bridges_owner ON agent_room_bridges(tenant, owner, last_seen DESC);
+      CREATE TABLE IF NOT EXISTS agent_room_bridge_claims (
+        task_id TEXT PRIMARY KEY REFERENCES agent_room_tasks(id) ON DELETE CASCADE,
+        room_id TEXT NOT NULL REFERENCES agent_rooms(id) ON DELETE CASCADE,
+        worker_id TEXT NOT NULL, tenant TEXT NOT NULL, owner TEXT NOT NULL,
+        participant_id TEXT NOT NULL, claimed_at INTEGER NOT NULL
+      );
     `);
   }
 
@@ -346,6 +352,11 @@ export class AgentRooms {
   }
 
   #readRoomRow(row) {
+    let state=row.state;
+    if(state==='COMPLETED'){
+      const c=this.#db().prepare("SELECT COUNT(*) total, COUNT(CASE WHEN state='COMPLETED' THEN 1 END) done, COUNT(CASE WHEN state IN ('PENDING','RUNNING','DISPATCHED','HANDED_OFF','PAUSED') THEN 1 END) active FROM agent_room_tasks WHERE room_id=?").get(row.id);
+      if(c.total>c.done)state=c.active?'RUNNING':'FAILED';
+    }
     return {
       room_id: row.id,
       tenant_id: row.tenant,
@@ -355,7 +366,7 @@ export class AgentRooms {
       goal: this.#dec(row.goal_cipher, row.goal_iv, row.goal_tag, `room:goal:${row.id}`),
       workspace_path: row.workspace_cipher ? this.#dec(row.workspace_cipher, row.workspace_iv, row.workspace_tag, `room:ws:${row.id}`) : null,
       coordinator_id: row.coordinator_id,
-      state: row.state,
+      state,
       intervention_note: row.intervention_cipher ? this.#dec(row.intervention_cipher, row.intervention_iv, row.intervention_tag, `room:int:${row.id}`) : null,
       memory_head_revision: row.memory_head,
       created_at: row.created,
@@ -518,8 +529,10 @@ export class AgentRooms {
           (SELECT COUNT(*) FROM agent_room_participants WHERE room_id=? AND invite_state!='REMOVED') AS participants,
           (SELECT COUNT(*) FROM agent_room_tasks WHERE room_id=?) AS tasks_total,
           (SELECT COUNT(*) FROM agent_room_tasks WHERE room_id=? AND state='COMPLETED') AS tasks_done,
-          (SELECT COUNT(*) FROM agent_room_tasks WHERE room_id=? AND state='RUNNING') AS tasks_running
-      `).get(r.id, r.id, r.id, r.id);
+          (SELECT COUNT(*) FROM agent_room_tasks WHERE room_id=? AND state='RUNNING') AS tasks_running,
+          (SELECT COUNT(*) FROM agent_room_tasks WHERE room_id=? AND state='FAILED') AS tasks_failed,
+          (SELECT COUNT(*) FROM agent_room_tasks WHERE room_id=? AND state='CANCELLED') AS tasks_cancelled
+      `).get(r.id, r.id, r.id, r.id, r.id, r.id);
       return {...room, counts};
     });
   }
@@ -1058,6 +1071,8 @@ export class AgentRooms {
   registerBridgeHeartbeat(actor, {workerId, hostname, providers = {}, workspaceHints = []}) {
     this.#directory.assertOwner(actor);
     check(typeof workerId === 'string' && IDENT.test(workerId), 'INVALID_WORKER_ID');
+    const existing=this.#db().prepare('SELECT tenant,owner FROM agent_room_bridges WHERE worker_id=?').get(workerId);
+    check(!existing||(existing.tenant===actor.tenantId&&existing.owner===actor.id),'BRIDGE_SCOPE_MISMATCH');
     const cleanHost = safeText(hostname || workerId, 120, 'INVALID_HOSTNAME');
     const now = this.#now();
     this.#db().prepare(`INSERT INTO agent_room_bridges(worker_id,tenant,owner,hostname,providers_json,workspace_hints_json,last_seen)
@@ -1096,6 +1111,9 @@ export class AgentRooms {
 
     const claimed = this.#store.transaction(() => {
       const now = this.#now();
+      const registered=this.#db().prepare('SELECT * FROM agent_room_bridges WHERE worker_id=? AND tenant=? AND owner=?').get(workerId,actor.tenantId,actor.id);
+      if(!registered||now-registered.last_seen>60)return null;
+      const ready=JSON.parse(registered.providers_json||'{}');
       const rows = this.#db().prepare(`
         SELECT t.*, p.provider AS p_provider, p.display_name AS p_name, p.role AS p_role,
                p.model AS p_model, p.effort AS p_effort, p.sandbox AS p_sandbox, p.capabilities_json AS p_capabilities,
@@ -1109,7 +1127,7 @@ export class AgentRooms {
       `).all(actor.tenantId, actor.id, projectId || null, projectId || null);
 
       for (const row of rows) {
-        if (!allowed.has(row.p_provider)) continue;
+        if (!allowed.has(row.p_provider)||ready[row.p_provider]?.authOk!==true) continue;
         if(JSON.parse(row.p_capabilities||'[]').includes('continuity-v1')){
           const bridge=this.#db().prepare('SELECT * FROM agent_room_bridges WHERE worker_id=? AND tenant=? AND owner=?').get(workerId,actor.tenantId,actor.id);
           if(!bridge||now-bridge.last_seen>90)continue;
@@ -1127,6 +1145,7 @@ export class AgentRooms {
         const upd = this.#db().prepare("UPDATE agent_room_tasks SET state='RUNNING', progress_pct=10, progress_stage=?, started=?, updated=? WHERE id=? AND state='PENDING'")
           .run(`BRIDGE_CLAIMED_${row.p_provider.toUpperCase()}`, now, now, row.id);
         if (upd.changes !== 1) continue;
+        this.#db().prepare('INSERT INTO agent_room_bridge_claims(task_id,room_id,worker_id,tenant,owner,participant_id,claimed_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET worker_id=excluded.worker_id,participant_id=excluded.participant_id,claimed_at=excluded.claimed_at').run(row.id,row.room_id,workerId,actor.tenantId,actor.id,row.assignee_id,now);
         this.#db().prepare("UPDATE agent_rooms SET state='RUNNING', updated=? WHERE id=?").run(now, row.room_id);
         this.#db().prepare("UPDATE agent_room_participants SET invite_state='ACTIVE', health_code='OK', health_message=?, last_seen=? WHERE id=?")
           .run(`로컬 브리지(${workerId}) 실행 중: ${row.title}`.slice(0, 200), now, row.assignee_id);
@@ -1151,6 +1170,12 @@ export class AgentRooms {
     return {room, task, participant};
   }
 
+  #assertBridgeClaim(actor,roomId,taskId,participantId,workerId){
+    const claim=this.#db().prepare('SELECT * FROM agent_room_bridge_claims WHERE task_id=? AND room_id=? AND tenant=? AND owner=?').get(taskId,roomId,actor.tenantId,actor.id);
+    check(claim&&claim.worker_id===workerId&&claim.participant_id===participantId,'BRIDGE_CLAIM_MISMATCH');
+    this.#db().prepare('UPDATE agent_room_bridges SET last_seen=? WHERE worker_id=? AND tenant=? AND owner=?').run(this.#now(),workerId,actor.tenantId,actor.id);
+  }
+
   bridgeProgress(actor, roomId, taskId, {workerId, progressPct = null, progressStage = null}) {
     const room = this.#assertRoom(actor, roomId);
     check(typeof taskId === 'string' && UUID.test(taskId), 'TASK_NOT_FOUND');
@@ -1158,7 +1183,9 @@ export class AgentRooms {
     check(row, 'TASK_NOT_FOUND');
     const cancelled = row.state === 'CANCELLED' || room.state === 'STOPPED';
     if (cancelled) return {cancel: true, state: row.state, room_state: room.state};
-    if (row.state === 'RUNNING' && (progressPct !== null || progressStage !== null)) {
+    if(row.state!=='RUNNING')return {cancel:true,state:row.state,room_state:room.state};
+    this.#assertBridgeClaim(actor,roomId,taskId,row.assignee_id,workerId);
+    if (progressPct !== null || progressStage !== null) {
       this.updateTaskProgress(actor, roomId, taskId, {
         progressPct: progressPct ?? row.progress_pct,
         progressStage: progressStage ?? row.progress_stage,
@@ -1179,6 +1206,9 @@ export class AgentRooms {
       return {task, skipped_cancelled: true};
     }
 
+    if(['COMPLETED','FAILED'].includes(task.state))return {task,duplicate_terminal:true};
+    check(task.state==='RUNNING','BRIDGE_TASK_NOT_RUNNING');
+    this.#assertBridgeClaim(actor,roomId,taskId,task.assignee_id,workerId);
     if (!ok) {
       const code = errorCode || 'EXECUTION_FAILED';
       const detail = errorDetail || '로컬 AI 브리지 실행 실패';
@@ -1188,7 +1218,7 @@ export class AgentRooms {
       }
       const failed = this.updateTaskProgress(actor, roomId, taskId, {
         state: 'FAILED',
-        progressPct: 100,
+        progressPct: Math.min(99,Math.max(0,task.progress_pct||0)),
         progressStage: `FAILED_${code}`,
         errorCode: code,
         errorDetail: detail,
@@ -1258,10 +1288,10 @@ export class AgentRooms {
   #refreshRoomCompletionState(actor, roomId) {
     const room = this.getRoom(actor, roomId, {includeArtifactContent: false});
     if (['PAUSED', 'STOPPED'].includes(room.state)) return;
-    const activeCount = room.tasks.filter(t => ['PENDING', 'DISPATCHED', 'RUNNING'].includes(t.state)).length;
+    const activeCount = room.tasks.filter(t => ['PENDING','DISPATCHED','RUNNING','HANDED_OFF','PAUSED'].includes(t.state)).length;
     if (activeCount === 0 && room.tasks.length > 0) {
-      const anyCompleted = room.tasks.some(t => t.state === 'COMPLETED');
-      this.setRoomState(actor, roomId, anyCompleted ? 'COMPLETED' : 'FAILED');
+      const allCompleted = room.tasks.every(t => t.state === 'COMPLETED');
+      this.setRoomState(actor, roomId, allCompleted ? 'COMPLETED' : 'FAILED');
     }
   }
 }

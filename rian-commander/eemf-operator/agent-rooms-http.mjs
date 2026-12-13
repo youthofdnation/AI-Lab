@@ -320,30 +320,39 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
       // The browser composer queues an actual local-worker task, not a fake chat reply.
       // No permission widening: reuse the room's existing participant and sandbox.
       if (method === 'POST' && sub === 'ask') {
-        const body = await readJson(request);
-        const room = rooms.getRoom(actor, roomId, {includeArtifactContent: false});
-        if (['PAUSED','STOPPED'].includes(room.state)) return fail('ROOM_NOT_ACCEPTING_TASKS', 409);
-        const p = room.participants.find(x => x.participant_id === body.participant_id);
-        if (!p || !['claude-code','codex','antigravity'].includes(p.provider) ||
-            !['JOINED','ACTIVE'].includes(p.invite_state)) return fail('AI_NOT_AVAILABLE', 409);
-        const online = rooms.listBridgeWorkers(actor).some(b => b.online && b.providers?.[p.provider]?.authOk === true);
-        if (!online) return fail('AI_NOT_CONNECTED', 409);
-        const prompt = typeof body.body === 'string' ? body.body.trim() : '';
-        if (!prompt || prompt.length > 10000) return fail('INVALID_MESSAGE_BODY', 400);
-        const task = rooms.createTask(actor, roomId, {
-          title: '[질문 응답] '+prompt.slice(0,80), kind: 'research', prompt,
-          assigneeId: p.participant_id, wave: 1,
+        const body=await readJson(request),room=rooms.getRoom(actor,roomId,{includeArtifactContent:false});
+        if(['PAUSED','STOPPED'].includes(room.state))return fail('ROOM_NOT_ACCEPTING_TASKS',409);
+        const prompt=typeof body.body==='string'?body.body.trim():'';
+        if(!prompt||prompt.length>10000)return fail('INVALID_MESSAGE_BODY',400);
+        const local=room.participants.filter(p=>['claude-code','codex','antigravity'].includes(p.provider));
+        const eligible=p=>['JOINED','ACTIVE'].includes(p.invite_state)||(p.invite_state==='ERROR'&&p.health_code==='TIMEOUT'&&!p.capabilities?.includes('continuity-v1'));
+        const workers=rooms.listBridgeWorkers(actor).filter(b=>b.online);
+        const connected=p=>workers.some(b=>{
+          const info=b.providers?.[p.provider];
+          if(info?.authOk!==true)return false;
+          return !p.capabilities?.includes('continuity-v1')||info.continuity_bindings?.some(x=>x.room_id===roomId&&x.participant_id===p.participant_id);
         });
-        try {
-          const message = rooms.postMessage(actor, roomId, {
-            fromId: `owner:${actor.id}`, toId: p.participant_id, kind: 'question',
-            body: prompt, taskId: task.task_id, recordMemory: true,
-          });
-          return json({task, message}, 201);
-        } catch {
-          // Task already exists. Do not encourage a duplicate dispatch.
-          return json({task, message: null, warning: 'TASK_QUEUED_MESSAGE_UNAVAILABLE'}, 202);
+        let selected;
+        if(body.participant_id==='all'){
+          const seen=new Set();
+          selected=local.filter(p=>p.sandbox==='read-only'&&eligible(p)&&connected(p)).filter(p=>{if(seen.has(p.provider))return false;seen.add(p.provider);return true;});
+          if(!selected.length)return fail('AI_NOT_AVAILABLE',409);
+        }else{
+          const p=local.find(x=>x.participant_id===body.participant_id);
+          if(!p||!eligible(p))return fail('AI_NOT_AVAILABLE',409);
+          if(!connected(p))return fail('AI_NOT_CONNECTED',409);
+          selected=[p];
         }
+        const queued=[];let warning=null;
+        for(const p of selected){
+          try{
+            const task=rooms.createTask(actor,roomId,{title:'[질문 응답] '+prompt.slice(0,80),kind:'research',prompt,assigneeId:p.participant_id,wave:1});
+            const item={task,participant_id:p.participant_id,message:null};queued.push(item);
+            try{item.message=rooms.postMessage(actor,roomId,{fromId:`owner:${actor.id}`,toId:p.participant_id,kind:'question',body:prompt,taskId:task.task_id,recordMemory:true});}
+            catch{warning='TASK_QUEUED_MESSAGE_UNAVAILABLE';}
+          }catch(e){if(!queued.length)throw e;warning='PARTIAL_DISPATCH';break;}
+        }
+        return json({task:queued[0]?.task,message:queued[0]?.message,queued,warning},warning?202:201);
       }
 
       if (method === 'POST' && sub === 'messages') {
