@@ -144,7 +144,7 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     if(config.agentRoomsEnabled){
       agentRooms=new AgentRooms({store,directory,memory,clock});
       agentRoomRunner=new AgentRoomRunner({rooms:agentRooms,adapters:roomAdapters});
-      agentRoomsHandler=createAgentRoomsHandler({store,directory,rooms:agentRooms,runner:agentRoomRunner,memory,publicOrigin:config.publicOrigin,clock});
+      agentRoomsHandler=createAgentRoomsHandler({store,directory,rooms:agentRooms,runner:agentRoomRunner,memory,approvers:config.approvers,publicOrigin:config.publicOrigin,clock});
     }
   }
   collaboration=memory ? memoryHandler(memory,config.publicOrigin,memoryOAuth,agentRooms ? {rooms:agentRooms,runner:agentRoomRunner,clock} : null) : null;

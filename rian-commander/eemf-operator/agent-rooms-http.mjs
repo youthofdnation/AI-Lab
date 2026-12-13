@@ -113,20 +113,27 @@ function uiHtml() {
   });
 }
 
-export function createAgentRoomsHandler({store, directory, rooms, runner, memory = null, publicOrigin, clock = () => Date.now()}) {
+export function createAgentRoomsHandler({store, directory, rooms, runner, memory = null, approvers = [], publicOrigin, clock = () => Date.now()}) {
   const rpID = new URL(publicOrigin).hostname;
   const authStore = new OwnerCenterStore({store, clock, rpID});
   const sameOrigin = req => req.headers.get('origin') === publicOrigin
     || (req.headers.get('origin') === 'null' && req.headers.get('sec-fetch-site') === 'same-origin');
 
-  function authenticate(request, {allowMemoryClient = false} = {}) {
+  function authenticate(request, {allowBridgeAgent = false} = {}) {
     const authHeader = request.headers.get('authorization');
     if (authHeader) {
       try {
         const actor = directory.authenticate(authHeader);
         if (actor.kind === 'owner') return {actor, via: 'bearer', scopedProjectId: null};
+        if (allowBridgeAgent && actor.kind === 'agent') {
+          const tenantOwners = (approvers || []).filter(a => a.tenantId === actor.tenantId);
+          if (tenantOwners.length === 1) {
+            const ownerActor = directory.ownerFromVerifiedSession(actor.tenantId, tenantOwners[0].ownerId);
+            return {actor: ownerActor, via: 'bridge-agent', deviceId: actor.deviceId, scopedProjectId: null};
+          }
+        }
       } catch { /* fall through */ }
-      if (allowMemoryClient && memory) {
+      if (allowBridgeAgent && memory) {
         try {
           const client = memory.authenticateClient(authHeader);
           if (client.permissions.includes('append')) {
@@ -158,7 +165,7 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
     }
 
     const isBridgePath = path.startsWith('/v2/rooms/api/bridge/');
-    const auth = authenticate(request, {allowMemoryClient: isBridgePath});
+    const auth = authenticate(request, {allowBridgeAgent: isBridgePath});
     if (method === 'GET' && path === '/v2/rooms') {
       if (!auth) {
         return new Response(null, {status: 303, headers: {location: '/v2/permissions', 'cache-control': 'no-store'}});
