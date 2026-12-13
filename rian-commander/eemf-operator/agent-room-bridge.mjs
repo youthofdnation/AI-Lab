@@ -156,6 +156,7 @@ export class AgentRoomBridge {
 
   async sendHeartbeat(forceProbe = false) {
     if (forceProbe || !Object.keys(this.#lastProbe).length) this.probeLocalProviders();
+    for(const [provider,info] of Object.entries(this.#lastProbe))info.continuity_bindings=this.#sessions?.readyBindings(provider,info.version)||[];
     const out = await this.#post('/v2/rooms/api/bridge/heartbeat', {
       worker_id: this.#workerId,
       hostname: hostname(),

@@ -25,12 +25,13 @@ test('persistent native session is explicitly bound, encrypted, and serialized a
   const {registry,params,id,args}=fixture(t);
   const l=registry.acquire(args);
   assert.equal(l.mode,'resume');assert.equal(l.sessionId,id);
-  const second=new LocalSessionRegistry(params);t.after(()=>second.close());
+  const second=new LocalSessionRegistry(params);
   assert.throws(()=>second.acquire({...args,task:{task_id:randomUUID()}}),/SESSION_BUSY_OR_BLOCKED/);
   assert.equal(registry.settle(l,{ok:true,sessionId:id}),true);
   const next=second.acquire({...args,task:{task_id:randomUUID()}});
   assert.equal(next.sessionId,id);
   assert.equal(second.settle(next,{ok:true,sessionId:id}),true);
+  second.close();
   assert.equal(readFileSync(params.statePath).includes(Buffer.from(id)),false);
 });
 test('new approved session persists its returned ID, failure blocks rather than starts a fresh session',t=>{
@@ -59,4 +60,12 @@ test('native command construction preserves explicit ID and read-only restrictio
   assert.throws(()=>validateSessionSpec(s,'workspace-write'),/SESSION_WRITE_NOT_QUALIFIED/);
   assert.throws(()=>sessionArgs('antigravity',s,{cwd:'/synthetic'}),/SESSION_PROVIDER_NOT_QUALIFIED/);
   assert.throws(()=>validateSessionSpec({mode:'resume',sessionId:'latest'},'read-only'),/SESSION_ID_INVALID/);
+});
+
+test('local owner revocation invalidates a cached binding immediately',t=>{
+  const {registry,args,params}=fixture(t);
+  assert.equal(registry.readyBindings('codex',args.version).length,1);
+  writeFileSync(params.manifestPath,JSON.stringify({version:1,bindings:[]}),{mode:0o600});
+  assert.equal(registry.readyBindings('codex',args.version).length,0);
+  assert.throws(()=>registry.acquire(args),/SESSION_APPROVAL_CHANGED/);
 });

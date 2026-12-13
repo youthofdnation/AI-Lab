@@ -146,6 +146,26 @@ test('Agent Rooms readable workspace exposes a real composer and preserves auth 
   assert.equal((await fetch(path,{method:'POST',headers:{cookie,origin:'https://other.example.test','content-type':'application/json'},body:'{}'})).status,403);
   const detail=await (await fetch(env.origin+'/v2/rooms/api/rooms/'+room.room_id,{headers:{cookie}})).json();
   assert.equal(detail.room.tasks.length,0);
+  const headers={authorization:'Bearer '+env.ownerAToken,'content-type':'application/json'};
+  const base=env.origin+'/v2/rooms/api';
+  const invited=await (await fetch(base+'/rooms/'+room.room_id+'/participants',{method:'POST',headers,body:JSON.stringify({provider:'codex',display_name:'Synthetic Codex',role:'researcher',sandbox:'read-only'})})).json();
+  const participant=invited.participant;
+  const offline=await fetch(path,{method:'POST',headers,body:JSON.stringify({participant_id:participant.participant_id,body:'Synthetic question'})});
+  assert.equal(offline.status,409);
+  await fetch(base+'/bridge/heartbeat',{method:'POST',headers,body:JSON.stringify({worker_id:'synthetic-bridge',hostname:'SYNTHETIC',providers:{codex:{authOk:true,installed:true}}})});
+  const sent=await fetch(path,{method:'POST',headers,body:JSON.stringify({participant_id:participant.participant_id,body:'Synthetic question'})});
+  assert.equal(sent.status,201);
+  const queued=await sent.json();
+  assert.equal(queued.task.state,'PENDING');
+  assert.equal(queued.message.kind,'question');
+  const claim=await (await fetch(base+'/bridge/claim',{method:'POST',headers,body:JSON.stringify({worker_id:'synthetic-bridge',providers:['codex']})})).json();
+  assert.equal(claim.claimed.task.task_id,queued.task.task_id);
+  assert.equal(claim.claimed.participant.sandbox,'read-only');
+  const done=await fetch(base+'/bridge/complete',{method:'POST',headers,body:JSON.stringify({worker_id:'synthetic-bridge',room_id:room.room_id,task_id:queued.task.task_id,ok:true,text:'Synthetic answer'})});
+  assert.equal(done.status,200);
+  const after=await (await fetch(base+'/rooms/'+room.room_id,{headers})).json();
+  assert.equal(after.room.tasks[0].state,'COMPLETED');
+  assert.ok(after.room.messages.some(m=>m.kind==='answer'&&m.body.includes('Synthetic answer')));
 });
 
 test('classifyProviderError distinguishes quota, rate_limit, auth, timeout, cancel and Claude StopFailure', () => {

@@ -63,7 +63,7 @@ export function sessionArgs(provider,session,{cwd,model='',effort='',outFile}={}
 
 /** The manifest is installed only by the local owner. Never read room-provided paths. */
 export class LocalSessionRegistry{
-  #db;#key;#bindings;#root;#worker;#clock;
+  #db;#key;#bindings;#root;#worker;#clock;#manifestPath;#manifestDigest;
   constructor({manifestPath,statePath,secret,workerId,approvedRoot,clock=()=>Date.now()}){
     assert(typeof secret==='string'&&secret.length>=24,'SESSION_LOCAL_KEY_REQUIRED');
     this.#root=realpathSync(approvedRoot);
@@ -71,6 +71,8 @@ export class LocalSessionRegistry{
     this.#clock=clock;
     const manifestFile=privateFile(manifestPath,this.#root);
     const raw=readFileSync(manifestFile,'utf8');
+    this.#manifestPath=manifestFile;
+    this.#manifestDigest=sha(raw);
     assert(Buffer.byteLength(raw)<=64000,'SESSION_MANIFEST_TOO_LARGE');
     const manifest=JSON.parse(raw);
     assert(manifest.version===1&&Array.isArray(manifest.bindings)&&manifest.bindings.length<=50,'SESSION_MANIFEST_INVALID');
@@ -99,11 +101,11 @@ export class LocalSessionRegistry{
   }
   close(){this.#db.close();}
   #seal(id,key){
-    if(!id)return [null,null,null,null];
+    if(!id)return [null,null,null];
     const nonce=randomBytes(12),c=createCipheriv('aes-256-gcm',this.#key,nonce);
     c.setAAD(Buffer.from(key));
     const cipher=Buffer.concat([c.update(id,'utf8'),c.final()]);
-    return [nonce,null,cipher,c.getAuthTag()];
+    return [nonce,c.getAuthTag(),cipher];
   }
   #open(row,key){
     if(!row.cipher)return null;
@@ -111,13 +113,18 @@ export class LocalSessionRegistry{
     catch{throw Error('SESSION_STATE_UNREADABLE');}
   }
   #tx(fn){this.#db.exec('BEGIN IMMEDIATE');try{const r=fn();this.#db.exec('COMMIT');return r;}catch(e){this.#db.exec('ROLLBACK');throw e;}}
+  #manifestCurrent(){
+    try{return sha(readFileSync(privateFile(this.#manifestPath,this.#root),'utf8'))===this.#manifestDigest;}catch{return false;}
+  }
   readyBindings(provider,version){
+    if(!this.#manifestCurrent())return [];
     return this.#bindings.filter(b=>b.provider===provider&&b.cli_version===version&&b.approved_until>Math.floor(this.#clock()/1000)).filter(b=>{
       const r=this.#db.prepare('SELECT state FROM bindings WHERE k=?').get(b.key);
       return !r||r.state==='READY';
     }).map(b=>({room_id:b.room_id,participant_id:b.participant_id}));
   }
   acquire({room,participant,task,cwd,version}){
+    assert(this.#manifestCurrent(),'SESSION_APPROVAL_CHANGED');
     const b=this.#bindings.find(x=>x.room_id===room.room_id&&x.participant_id===participant.participant_id);
     assert(b,'SESSION_OWNER_BINDING_REQUIRED');
     assert(b.tenant_id===room.tenant_id&&b.owner_id===room.owner_id&&b.project_id===room.project_id&&b.provider===participant.provider&&b.worker_id===this.#worker&&b.sandbox===participant.sandbox&&b.cli_version===version,'SESSION_SCOPE_MISMATCH');
@@ -135,7 +142,7 @@ export class LocalSessionRegistry{
         this.#db.prepare("UPDATE bindings SET state='LOCKED',task=? WHERE k=?").run(task.task_id,b.key);
       }else{
         let nonce=null,tag=null,cipher=null;
-        if(id){const a=this.#seal(id,b.key);nonce=a[0];cipher=a[2];tag=a[3];}
+        if(id){const a=this.#seal(id,b.key);nonce=a[0];tag=a[1];cipher=a[2];}
         this.#db.prepare("INSERT INTO bindings(k,approval,state,task,nonce,tag,cipher) VALUES(?,?,'LOCKED',?,?,?,?)").run(b.key,b.approvalFingerprint,task.task_id,nonce,tag,cipher);
       }
       return {bindingKey:b.key,taskId:task.task_id,mode:id?'resume':'new',sessionId:id};
@@ -145,10 +152,10 @@ export class LocalSessionRegistry{
     return this.#tx(()=>{
       const row=this.#db.prepare('SELECT * FROM bindings WHERE k=?').get(lease.bindingKey);
       assert(row&&row.state==='LOCKED'&&row.task===lease.taskId,'SESSION_LEASE_MISMATCH');
-      const valid=ok===true&&UUID.test(sessionId||'')&&(!lease.sessionId||lease.sessionId.toLowerCase()===sessionId.toLowerCase());
+      const valid=this.#manifestCurrent()&&ok===true&&UUID.test(sessionId||'')&&(!lease.sessionId||lease.sessionId.toLowerCase()===sessionId.toLowerCase());
       if(!valid){this.#db.prepare("UPDATE bindings SET state='BLOCKED',task=NULL WHERE k=?").run(lease.bindingKey);return false;}
       const a=this.#seal(sessionId,lease.bindingKey);
-      this.#db.prepare("UPDATE bindings SET state='READY',task=NULL,nonce=?,tag=?,cipher=? WHERE k=?").run(a[0],a[3],a[2],lease.bindingKey);
+      this.#db.prepare("UPDATE bindings SET state='READY',task=NULL,nonce=?,tag=?,cipher=? WHERE k=?").run(a[0],a[1],a[2],lease.bindingKey);
       return true;
     });
   }

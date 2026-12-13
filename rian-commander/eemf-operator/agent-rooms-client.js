@@ -3,6 +3,7 @@
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const $ = id => document.getElementById(id);
   const LOCAL = new Set(['codex','claude-code','antigravity']);
+  const drafts=new Map();
   const NAMES = {'chatgpt-web':'ChatGPT (웹)','claude-web':'Claude (웹)','codex':'Codex','claude-code':'Claude Code','antigravity':'Gemini · Antigravity','mcp-external':'외부 AI'};
   const LABEL = {IDLE:'대기',PENDING:'대기',DISPATCHED:'전달됨',RUNNING:'진행 중',ACTIVE:'실행 중',JOINED:'참여 중',INVITED:'초대됨',AGGREGATING:'취합 중',COMPLETED:'완료',PAUSED:'일시 정지',STOPPED:'중단',FAILED:'실패',CANCELLED:'취소',HANDED_OFF:'인계됨',AUTH_ERROR:'인증 필요',RATE_LIMITED:'사용량 제한',QUOTA_LIMITED:'사용량 제한',QUOTA_EXCEEDED:'사용량 제한',ERROR:'오류',OK:'정상'};
   const ROLES = {coordinator:'총괄',researcher:'조사',implementer:'개발',reviewer:'검토',specialist:'전문가'};
@@ -47,6 +48,8 @@
     $('room-detail').innerHTML='<div id="room-heading" class="room-heading"></div><div class="room-layout"><section class="chat" aria-label="AI 대화"><div class="chat-header"><h3>대화</h3><small id="message-count">0개 메시지</small></div><div id="room-timeline" class="timeline" role="log" aria-label="대화 기록"></div><form id="ask-form" class="composer"><div class="row"><label class="sr-only" for="ask-target">받는 AI</label><select id="ask-target" name="participant_id" required></select><small id="ask-hint">연결된 AI에게 바로 전달</small></div><label class="sr-only" for="ask-body">메시지 입력</label><textarea id="ask-body" name="body" required maxlength="10000" placeholder="AI에게 질문하거나 업무를 요청하세요."></textarea><div class="row"><small>선택한 AI의 기존 실행 권한을 사용합니다.</small><button id="ask-send" type="submit">보내기</button></div></form></section><aside class="side-panels" aria-label="협업 관리"><details class="panel" id="panel-tasks" open><summary>작업 <small id="task-count"></small></summary><div class="panel-body" id="task-items"></div></details><details class="panel" id="panel-ai"><summary>참여 AI <small id="ai-count"></small></summary><div class="panel-body"><div id="participant-items"></div><details><summary>+ AI 초대</summary><form id="invite-form"><label>AI 선택<select name="provider"><option value="claude-code">Claude Code</option><option value="codex">Codex</option><option value="antigravity">Gemini · Antigravity</option><option value="chatgpt-web">ChatGPT 웹 (별도 연결)</option><option value="claude-web">Claude 웹 (별도 연결)</option><option value="mcp-external">기타 외부 AI (별도 연결)</option></select></label><label>표시 이름<input name="display_name" placeholder="자동 지정 가능"></label><label>역할<select name="role"><option value="researcher">조사</option><option value="reviewer">검토</option><option value="implementer">개발</option><option value="coordinator">총괄</option></select></label><details><summary>고급 설정</summary><label>모델<input name="model" placeholder="기본 모델"></label><label>실행 권한<select name="sandbox"><option value="read-only">읽기 전용</option><option value="workspace-write">작업공간 쓰기</option></select></label></details><button type="submit">초대</button></form></details></div></details><details class="panel" id="panel-artifacts"><summary>결과물 <small id="artifact-count"></small></summary><div id="artifact-items" class="panel-body"></div></details><details class="panel" id="panel-controls"><summary>고급 작업 관리</summary><div class="panel-body advanced"><button data-command="auto-dist" class="secondary">업무 자동 분배</button><button data-command="run-all">실행 및 자동 취합</button><button data-command="aggregate" class="secondary">결과 취합</button><button data-command="pause" class="warn">일시 정지</button><button data-command="resume" class="secondary">다시 시작</button><button data-command="stop" class="danger">작업방 중단</button><form id="intervene-form"><label>중간 지시<input name="note" required placeholder="진행 중인 업무에 반영"></label><button class="secondary" type="submit">지시 전달</button></form></div></details></aside></div>';
   }
   async function openRoom(roomId){
+    if(selected===roomId&&rendered===roomId)return;
+    if(selected&&$('ask-body'))drafts.set(selected,{body:$('ask-body').value,target:$('ask-target').value});
     selected=roomId;
     current=null;
     rendered=null;
@@ -56,6 +59,8 @@
       const {room}=await api('/v2/rooms/api/rooms/'+roomId+'?include_content=1');
       if(selected!==roomId)return;
       renderRoom(room);
+      const draft=drafts.get(roomId);
+      if(draft){$('ask-body').value=draft.body;if([...$('ask-target').options].some(o=>o.value===draft.target&&!o.disabled))$('ask-target').value=draft.target;}
       es=new EventSource('/v2/rooms/api/rooms/'+roomId+'/events?stream=1');
       const onEvent=()=>{if(selected===roomId)refresh();};
       es.onmessage=onEvent;
@@ -147,7 +152,7 @@
     ev.preventDefault();if(!current||busy)return;const form=ev.target,id=current.room_id,path='/v2/rooms/api/rooms/'+id,body=Object.fromEntries(new FormData(form).entries());
     if(form.id==='ask-form'){
       const send=$('ask-send');send.disabled=true;
-      const ok=await action(async()=>{const result=await api(path+'/ask',{method:'POST',body});if(selected===id&&$('ask-body'))$('ask-body').value='';notice(result.warning?'작업 전달 완료. 대화 기록 표시를 확인하세요.':'AI에게 메시지를 전달했습니다.');});
+      const ok=await action(async()=>{const result=await api(path+'/ask',{method:'POST',body});drafts.delete(id);if(selected===id&&$('ask-body'))$('ask-body').value='';notice(result.warning?'작업 전달 완료. 대화 기록 표시를 확인하세요.':'AI에게 메시지를 전달했습니다.');});
       if(selected===id&&current)updateTargets(current);
       if(!ok&&selected===id&&$('ask-body'))$('ask-body').focus();
     }else if(form.id==='invite-form'){
