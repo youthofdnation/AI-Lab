@@ -20,6 +20,9 @@ import {createMemoryOAuth} from './project-memory-oauth.mjs';
 import {TransferIntents} from './transfer-intents.mjs';
 import {createTransferHandler} from './transfer-http.mjs';
 import {DirectTransferControl,combinedTransferIntents,validateDirectRoute} from './direct-transfer-control.mjs';
+import {AgentRooms} from './agent-rooms.mjs';
+import {AgentRoomRunner} from './agent-room-runner.mjs';
+import {createAgentRoomsHandler} from './agent-rooms-http.mjs';
 
 const LIMIT=110000;
 function parseJson(text,label){
@@ -38,7 +41,7 @@ export function stagingConfigFromEnv(env){
   if(env.RIAN_STAGE_TRANSFER_LARGE_FILES!==undefined&&!['0','1'].includes(env.RIAN_STAGE_TRANSFER_LARGE_FILES))throw Error('INVALID_TRANSFER_SIZE_CONFIG');
   if(env.RIAN_STAGE_TRANSFER_LARGE_FILES==='1'&&!transferEnabled)throw Error('LARGE_FILES_REQUIRE_TRANSFER_MODE');
   if(transferEnabled&&(!artifactsEnabled||!jobsEnabled))throw Error('TRANSFER_REQUIRES_OWNER_CENTER_AND_ARTIFACTS');
-  const cfg={allowStorageInventory:env.RIAN_STAGE_STORAGE_INVENTORY==="1",artifactsEnabled,jobsEnabled,transferEnabled,directEnabled,transferMaxBytes:env.RIAN_STAGE_TRANSFER_LARGE_FILES==='1'?ARTIFACT_LARGE_MAX_BYTES:ARTIFACT_MAX_BYTES,allowDiagnostics:env.RIAN_STAGE_ALLOW_DIAGNOSTICS==='1',allowMailReviewTools:env.RIAN_STAGE_MAIL_REVIEW_TOOLS==='1'};
+  const cfg={allowStorageInventory:env.RIAN_STAGE_STORAGE_INVENTORY==="1",artifactsEnabled,jobsEnabled,transferEnabled,directEnabled,agentRoomsEnabled:env.RIAN_STAGE_AGENT_ROOMS_ENABLED==='1',transferMaxBytes:env.RIAN_STAGE_TRANSFER_LARGE_FILES==='1'?ARTIFACT_LARGE_MAX_BYTES:ARTIFACT_MAX_BYTES,allowDiagnostics:env.RIAN_STAGE_ALLOW_DIAGNOSTICS==='1',allowMailReviewTools:env.RIAN_STAGE_MAIL_REVIEW_TOOLS==='1'};
   if(artifactsEnabled||jobsEnabled){
     cfg.principals=parseJson(env.RIAN_STAGE_PRINCIPALS_JSON,'TENANT_CONFIGURATION');
     cfg.devices=parseJson(env.RIAN_STAGE_DEVICES_JSON,'TENANT_CONFIGURATION');
@@ -109,11 +112,11 @@ export function stagingConfigFromEnv(env){
   return cfg;
 }
 
-export function createStagingService({store,config,clock=()=>Date.now(),log=()=>{}}){
+export function createStagingService({store,config,clock=()=>Date.now(),log=()=>{},roomAdapters=null}){
   if(!(store instanceof StagingSqlite))throw Error('INVALID_STORE');
-  let artifactHandler=null,jobHandler=null,ownerCenter=null,jobs=null,directory=null,transferHandler=null,intents=null,direct=null;
+  let artifactHandler=null,jobHandler=null,ownerCenter=null,jobs=null,directory=null,transferHandler=null,intents=null,direct=null,agentRooms=null,agentRoomRunner=null,agentRoomsHandler=null;
   if(config.artifactsEnabled||config.jobsEnabled)directory=new TenantDirectory({principals:config.principals,devices:config.devices});
-  const memory=config.collaboration ? new ProjectMemory({store,directory,config,clock}) : null;
+  const memory=(config.collaboration||config.agentRoomsEnabled) ? new ProjectMemory({store,directory,config,clock,allowEmpty:config.agentRoomsEnabled===true}) : null;
   const memoryOAuth=memory?.hasWebClients ? createMemoryOAuth({memory,store,clock,publicOrigin:config.publicOrigin}) : null;
   const collaboration=memory ? memoryHandler(memory,config.publicOrigin,memoryOAuth) : null;
   if(config.artifactsEnabled){
@@ -138,6 +141,11 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     ownerCenter=createOwnerCenter({store,queue:jobs,directory,memory,memoryOAuth,approvers:config.approvers,publicOrigin:config.publicOrigin,
       formSecret:config.formSecret,googleOwner:config.googleOwner,directIssuer:config.directIssuer,
       transferIntents:intents&&direct?combinedTransferIntents(intents,direct):(direct||intents),clock});
+    if(config.agentRoomsEnabled){
+      agentRooms=new AgentRooms({store,directory,memory,clock});
+      agentRoomRunner=new AgentRoomRunner({rooms:agentRooms,adapters:roomAdapters});
+      agentRoomsHandler=createAgentRoomsHandler({store,directory,rooms:agentRooms,runner:agentRoomRunner,publicOrigin:config.publicOrigin,clock});
+    }
   }
   const reaper=jobs?setInterval(()=>{try{jobs.reap();store.sweep(Math.floor(clock()/1000));}catch{log('RIAN_STAGING_REAP_FAILED');}},5000):null;
   reaper?.unref?.();
@@ -146,7 +154,7 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     res.setHeader('x-content-type-options','nosniff');
     if(req.method==='GET'&&req.url==='/health'){
       res.writeHead(200,{'content-type':'application/json'});
-      res.end(JSON.stringify({ok:true,app:'rian-commander-staging',durable:true,apiEnabled:!!artifactHandler,jobsEnabled:!!jobHandler}));
+      res.end(JSON.stringify({ok:true,app:'rian-commander-staging',durable:true,apiEnabled:!!artifactHandler,jobsEnabled:!!jobHandler,agentRoomsEnabled:!!agentRoomsHandler}));
       return;
     }
     if(direct&&req.method==='GET'&&req.url==='/v2/direct-grant-public-key'){
@@ -156,6 +164,7 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     }
     const url=req.url||'';
     const target=url==='/v2/permissions'||url.startsWith('/v2/permissions/')?ownerCenter:
+      agentRoomsHandler&&(url==='/v2/rooms'||url.startsWith('/v2/rooms/'))?agentRoomsHandler:
       url==='/v2/collaboration/mcp'?collaboration:
       memoryOAuth?.matches(url)?memoryOAuth.handle:
       transferHandler&&(url==='/v2/mcp'||url==='/v2/registry/mcp'||url.startsWith('/v2/transfer-requests/')||url.startsWith('/v2/direct-requests/'))?transferHandler:
@@ -172,12 +181,25 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
       const setCookies=response.headers.getSetCookie?.()||[];
       if(setCookies.length)responseHeaders['set-cookie']=setCookies;
       res.writeHead(response.status,responseHeaders);
-      res.end(Buffer.from(await response.arrayBuffer()));
+      if((response.headers.get('content-type')||'').includes('text/event-stream')&&response.body){
+        const reader=response.body.getReader();
+        req.on('close',()=>{reader.cancel().catch(()=>{});});
+        try{
+          for(;;){
+            const {done,value}=await reader.read();
+            if(done)break;
+            res.write(Buffer.from(value));
+          }
+        }catch{} finally{if(!res.writableEnded)res.end();}
+      }else{
+        res.end(Buffer.from(await response.arrayBuffer()));
+      }
     }catch{
       if(!res.headersSent){res.writeHead(400,{'content-type':'application/json'});res.end('{"error":"INVALID_REQUEST"}');}
     }
   });
   server.on('close',()=>{if(reaper)clearInterval(reaper);});
   return {server,jobs,recovery,transferIntents:intents,directTransferControl:direct,transferDirectory:transferHandler?directory:null,
-    artifactsEnabled:!!artifactHandler,jobsEnabled:!!jobHandler,transferEnabled:!!transferHandler};
+    agentRooms,agentRoomRunner,memory,
+    artifactsEnabled:!!artifactHandler,jobsEnabled:!!jobHandler,transferEnabled:!!transferHandler,agentRoomsEnabled:!!agentRoomsHandler};
 }

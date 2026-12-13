@@ -1,0 +1,985 @@
+/**
+ * RIAN Commander — Agent Rooms core & crash-safe encrypted SQLite store.
+ *
+ * Reuses existing StagingSqlite, TenantDirectory, ProjectMemory, AgentHandoff,
+ * LongJobQueue, Fleet device references, and Direct Transfer intent references.
+ * Never creates a separate authentication system or duplicate shared memory server.
+ * All tables are additive and keep PRAGMA user_version=3 for rollback compatibility.
+ */
+import {createHash, randomUUID} from 'node:crypto';
+import {classifyClaudeStop, inspectWorktree} from './agent-handoff.mjs';
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const IDENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/;
+const SENSITIVE = /-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+\S+|\b(?:gh[pousr]_|github_pat_|sk-[A-Za-z0-9_-]{12})|(?:password|api[_-]?key|access[_-]?token|client[_-]?secret)\s*[:=]\s*\S+|https?:\/\/[^\s/]+@/i;
+
+export const ROOM_PROVIDERS = [
+  'claude-code',
+  'codex',
+  'antigravity',
+  'chatgpt-web',
+  'claude-web',
+  'mcp-external',
+];
+export const LOCAL_CLI_PROVIDERS = ['claude-code', 'codex', 'antigravity'];
+export const EXTERNAL_WEB_PROVIDERS = ['chatgpt-web', 'claude-web', 'mcp-external'];
+export const PARTICIPANT_ROLES = ['coordinator', 'researcher', 'implementer', 'reviewer', 'specialist'];
+export const PARTICIPANT_STATES = ['INVITED', 'JOINED', 'ACTIVE', 'ERROR', 'QUOTA_LIMITED', 'AUTH_ERROR', 'REMOVED'];
+export const ROOM_STATES = ['IDLE', 'RUNNING', 'PAUSED', 'AGGREGATING', 'COMPLETED', 'STOPPED', 'FAILED'];
+export const TASK_KINDS = ['research', 'implement', 'review', 'aggregate', 'custom'];
+export const TASK_STATES = ['PENDING', 'DISPATCHED', 'RUNNING', 'HANDED_OFF', 'COMPLETED', 'FAILED', 'CANCELLED', 'PAUSED'];
+export const MESSAGE_KINDS = ['chat', 'assignment', 'share_result', 'handoff', 'intervention', 'system', 'aggregation'];
+export const HANDOFF_TRIGGERS = ['MANUAL_REQUEST', 'QUOTA_EXCEEDED', 'RATE_LIMITED', 'AUTH_ERROR', 'USER_INTERVENTION', 'CLAUDE_RATE_LIMIT'];
+export const SANDBOX_MODES = ['read-only', 'workspace-write'];
+export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+const sha = v => createHash('sha256').update(v).digest('hex');
+const check = (ok, code = 'INVALID_ARGUMENTS') => {
+  if (!ok) throw Error(code);
+};
+const validText = (value, max = 4000, allowEmpty = false) => {
+  if (typeof value !== 'string') return false;
+  if (!allowEmpty && !value.trim()) return false;
+  if (value.length > max) return false;
+  return !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value);
+};
+const safeText = (value, max = 4000, code = 'INVALID_TEXT') => {
+  check(validText(value, max), code);
+  check(!SENSITIVE.test(value), 'SENSITIVE_INPUT');
+  return value.trim();
+};
+const sanitizeForMemory = (text, max = 3800) => {
+  let clean = String(text ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, ' ').trim();
+  if (!clean) clean = '(empty)';
+  clean = clean.replace(new RegExp(SENSITIVE.source, 'gi'), '[REDACTED]');
+  return clean.length > max ? clean.slice(0, max - 3) + '...' : clean;
+};
+
+/**
+ * Classifies provider CLI/API errors into structured quota, rate-limit, auth,
+ * availability, timeout, or cancellation codes so the UI & orchestrator can
+ * display actionable status and trigger handoff without guessing.
+ */
+export function classifyProviderError({exitCode = 0, stderr = '', stdout = '', timedOut = false, aborted = false, hookEvent = null} = {}) {
+  if (aborted) {
+    return {code: 'CANCELLED', category: 'cancelled', retryable: false, handoffSuggested: false, summary: '사용자 중단 또는 작업 취소됨'};
+  }
+  if (timedOut) {
+    return {code: 'TIMEOUT', category: 'timeout', retryable: true, handoffSuggested: true, summary: 'AI 실행 제한시간 초과'};
+  }
+  if (hookEvent) {
+    const cls = classifyClaudeStop(hookEvent);
+    if (cls === 'CLAUDE_RATE_LIMIT') {
+      return {code: 'RATE_LIMITED', category: 'quota', retryable: false, handoffSuggested: true, summary: 'Claude Code 사용량 한도(rate_limit) 도달'};
+    }
+    if (cls === 'OWNER_ATTENTION_REQUIRED') {
+      return {code: 'AUTH_ERROR', category: 'auth', retryable: false, handoffSuggested: true, summary: 'Claude Code 인증 또는 계정 확인 필요'};
+    }
+  }
+  const combined = `${stderr || ''}\n${stdout || ''}`.slice(0, 8000);
+  if (/(?:usage limit|quota exceeded|rate[ _-]?limit|too many requests|429\b|hit your limit|out of extra usage|resource_exhausted|credit balance|limit reached|resets at)/i.test(combined)) {
+    return {code: 'QUOTA_EXCEEDED', category: 'quota', retryable: false, handoffSuggested: true, summary: '구독 사용량 한도 또는 요청 제한 도달'};
+  }
+  if (/(?:failed to authenticate|not logged in|please log in|login required|authentication[ _-]?failed|invalid_grant|token expired|unauthorized|401\b|403\b|re-authenticate|session expired|auth.*required|account_on_hold|reached its time limit|sign in again)/i.test(combined)) {
+    return {code: 'AUTH_ERROR', category: 'auth', retryable: false, handoffSuggested: true, summary: '구독 인증 만료 또는 재로그인 필요'};
+  }
+  if (/(?:ENOENT|Application Control policy|not found|not recognized|CLI_UNAVAILABLE)/i.test(combined)) {
+    return {code: 'CLI_UNAVAILABLE', category: 'availability', retryable: false, handoffSuggested: true, summary: '공식 CLI 실행 불가 또는 미탐지'};
+  }
+  if (exitCode !== 0) {
+    return {code: 'EXECUTION_FAILED', category: 'error', retryable: true, handoffSuggested: true, summary: `CLI 비정상 종료 (exit=${exitCode})`};
+  }
+  return {code: 'OK', category: 'ok', retryable: false, handoffSuggested: false, summary: '정상'};
+}
+
+export class AgentRooms {
+  #store;
+  #directory;
+  #memory;
+  #clock;
+  #listeners = new Map(); // roomId -> Set<fn>
+
+  constructor({store, directory, memory = null, clock = () => Date.now()}) {
+    check(store && store.db && typeof store.encrypt === 'function', 'INVALID_STORE');
+    check(directory && typeof directory.assertOwner === 'function', 'INVALID_DIRECTORY');
+    this.#store = store;
+    this.#directory = directory;
+    this.#memory = memory;
+    this.#clock = clock;
+
+    store.db.exec(`
+      CREATE TABLE IF NOT EXISTS agent_rooms (
+        id TEXT PRIMARY KEY,
+        tenant TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        goal_cipher BLOB NOT NULL,
+        goal_iv BLOB NOT NULL,
+        goal_tag BLOB NOT NULL,
+        workspace_cipher BLOB,
+        workspace_iv BLOB,
+        workspace_tag BLOB,
+        coordinator_id TEXT,
+        state TEXT NOT NULL,
+        intervention_cipher BLOB,
+        intervention_iv BLOB,
+        intervention_tag BLOB,
+        memory_head INTEGER NOT NULL DEFAULT 0,
+        created INTEGER NOT NULL,
+        updated INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_rooms_owner ON agent_rooms(tenant, owner, updated DESC);
+
+      CREATE TABLE IF NOT EXISTS agent_room_participants (
+        id TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL REFERENCES agent_rooms(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        role TEXT NOT NULL,
+        model TEXT NOT NULL DEFAULT '',
+        effort TEXT NOT NULL DEFAULT '',
+        sandbox TEXT NOT NULL DEFAULT 'read-only',
+        capabilities_json TEXT NOT NULL DEFAULT '[]',
+        invite_state TEXT NOT NULL,
+        health_code TEXT NOT NULL DEFAULT 'OK',
+        health_message TEXT NOT NULL DEFAULT '',
+        cli_version TEXT NOT NULL DEFAULT '',
+        last_seen INTEGER,
+        created INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_room_participants_room ON agent_room_participants(room_id, created);
+
+      CREATE TABLE IF NOT EXISTS agent_room_tasks (
+        id TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL REFERENCES agent_rooms(id) ON DELETE CASCADE,
+        parent_task_id TEXT,
+        title TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        assignee_id TEXT,
+        depends_on_json TEXT NOT NULL DEFAULT '[]',
+        wave INTEGER NOT NULL DEFAULT 1,
+        state TEXT NOT NULL,
+        progress_pct INTEGER NOT NULL DEFAULT 0,
+        progress_stage TEXT NOT NULL DEFAULT 'PENDING',
+        prompt_cipher BLOB NOT NULL,
+        prompt_iv BLOB NOT NULL,
+        prompt_tag BLOB NOT NULL,
+        result_cipher BLOB,
+        result_iv BLOB,
+        result_tag BLOB,
+        error_code TEXT,
+        error_detail TEXT,
+        linked_job_id TEXT,
+        linked_transfer_id TEXT,
+        fleet_device_id TEXT,
+        memory_revision INTEGER,
+        created INTEGER NOT NULL,
+        started INTEGER,
+        finished INTEGER,
+        updated INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_room_tasks_room ON agent_room_tasks(room_id, wave, created);
+
+      CREATE TABLE IF NOT EXISTS agent_room_messages (
+        id TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL REFERENCES agent_rooms(id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        from_id TEXT NOT NULL,
+        to_id TEXT,
+        kind TEXT NOT NULL,
+        task_id TEXT,
+        artifact_id TEXT,
+        artifact_version INTEGER,
+        memory_revision INTEGER,
+        body_cipher BLOB NOT NULL,
+        body_iv BLOB NOT NULL,
+        body_tag BLOB NOT NULL,
+        created INTEGER NOT NULL,
+        UNIQUE(room_id, seq)
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_room_messages_room ON agent_room_messages(room_id, seq);
+
+      CREATE TABLE IF NOT EXISTS agent_room_artifacts (
+        id TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL REFERENCES agent_rooms(id) ON DELETE CASCADE,
+        artifact_key TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        parent_version INTEGER,
+        title TEXT NOT NULL,
+        mime_type TEXT NOT NULL DEFAULT 'text/markdown',
+        author_id TEXT NOT NULL,
+        task_id TEXT,
+        sha256 TEXT NOT NULL,
+        byte_size INTEGER NOT NULL,
+        content_cipher BLOB NOT NULL,
+        content_iv BLOB NOT NULL,
+        content_tag BLOB NOT NULL,
+        summary_cipher BLOB NOT NULL,
+        summary_iv BLOB NOT NULL,
+        summary_tag BLOB NOT NULL,
+        memory_revision INTEGER,
+        created INTEGER NOT NULL,
+        UNIQUE(room_id, artifact_key, version)
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_room_artifacts_room ON agent_room_artifacts(room_id, artifact_key, version DESC);
+
+      CREATE TABLE IF NOT EXISTS agent_room_handoffs (
+        id TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL REFERENCES agent_rooms(id) ON DELETE CASCADE,
+        task_id TEXT NOT NULL,
+        from_id TEXT NOT NULL,
+        to_id TEXT NOT NULL,
+        trigger TEXT NOT NULL,
+        packet_cipher BLOB NOT NULL,
+        packet_iv BLOB NOT NULL,
+        packet_tag BLOB NOT NULL,
+        memory_revision INTEGER,
+        created INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_room_handoffs_room ON agent_room_handoffs(room_id, created DESC);
+
+      CREATE TABLE IF NOT EXISTS agent_room_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        room_id TEXT NOT NULL REFERENCES agent_rooms(id) ON DELETE CASCADE,
+        type TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_room_events_room ON agent_room_events(room_id, id);
+    `);
+  }
+
+  get memory() { return this.#memory; }
+  #db() { return this.#store.db; }
+  #now() { return Math.floor(this.#clock() / 1000); }
+
+  #enc(text, aad) {
+    return this.#store.encrypt(Buffer.from(String(text), 'utf8'), aad);
+  }
+  #dec(cipher, iv, tag, aad) {
+    if (!cipher) return null;
+    return this.#store.decrypt({cipher, iv, tag}, aad).toString('utf8');
+  }
+
+  #assertRoom(actor, roomId) {
+    this.#directory.assertOwner(actor);
+    check(typeof roomId === 'string' && UUID.test(roomId), 'ROOM_NOT_FOUND');
+    const row = this.#db().prepare('SELECT * FROM agent_rooms WHERE id=? AND tenant=? AND owner=?').get(roomId, actor.tenantId, actor.id);
+    check(row, 'ROOM_NOT_FOUND');
+    return row;
+  }
+
+  #emit(roomId, type, payload = {}) {
+    const now = this.#now();
+    const jsonPayload = JSON.stringify(payload);
+    const info = this.#db().prepare('INSERT INTO agent_room_events(room_id,type,payload_json,created) VALUES(?,?,?,?)')
+      .run(roomId, type, jsonPayload, now);
+    const event = {id: Number(info.lastInsertRowid), room_id: roomId, type, payload, created_at: now};
+    const subs = this.#listeners.get(roomId);
+    if (subs) {
+      for (const fn of subs) {
+        try { fn(event); } catch { /* listener failure must not break state commit */ }
+      }
+    }
+    return event;
+  }
+
+  subscribe(actor, roomId, listener) {
+    this.#assertRoom(actor, roomId);
+    check(typeof listener === 'function', 'INVALID_LISTENER');
+    if (!this.#listeners.has(roomId)) this.#listeners.set(roomId, new Set());
+    this.#listeners.get(roomId).add(listener);
+    return () => {
+      const set = this.#listeners.get(roomId);
+      if (set) {
+        set.delete(listener);
+        if (!set.size) this.#listeners.delete(roomId);
+      }
+    };
+  }
+
+  #syncMemory(actor, room, {clientId = 'agent-rooms', provider = 'rian-commander', args, review = false}) {
+    if (!this.#memory) return null;
+    const res = this.#memory.roomAppend(actor, room.project_id, {
+      author: {client_id: clientId, provider},
+      args,
+      review,
+    });
+    if (res?.revision) {
+      this.#db().prepare('UPDATE agent_rooms SET memory_head=?, updated=? WHERE id=?').run(res.revision, this.#now(), room.id);
+    }
+    return res?.revision ?? null;
+  }
+
+  #readRoomRow(row) {
+    return {
+      room_id: row.id,
+      tenant_id: row.tenant,
+      owner_id: row.owner,
+      project_id: row.project_id,
+      name: row.name,
+      goal: this.#dec(row.goal_cipher, row.goal_iv, row.goal_tag, `room:goal:${row.id}`),
+      workspace_path: row.workspace_cipher ? this.#dec(row.workspace_cipher, row.workspace_iv, row.workspace_tag, `room:ws:${row.id}`) : null,
+      coordinator_id: row.coordinator_id,
+      state: row.state,
+      intervention_note: row.intervention_cipher ? this.#dec(row.intervention_cipher, row.intervention_iv, row.intervention_tag, `room:int:${row.id}`) : null,
+      memory_head_revision: row.memory_head,
+      created_at: row.created,
+      updated_at: row.updated,
+    };
+  }
+
+  #readParticipantRow(r) {
+    return {
+      participant_id: r.id,
+      room_id: r.room_id,
+      provider: r.provider,
+      display_name: r.display_name,
+      role: r.role,
+      model: r.model || null,
+      effort: r.effort || null,
+      sandbox: r.sandbox,
+      capabilities: JSON.parse(r.capabilities_json || '[]'),
+      invite_state: r.invite_state,
+      health_code: r.health_code,
+      health_message: r.health_message,
+      cli_version: r.cli_version || null,
+      last_seen_at: r.last_seen,
+      created_at: r.created,
+    };
+  }
+
+  #readTaskRow(r) {
+    return {
+      task_id: r.id,
+      room_id: r.room_id,
+      parent_task_id: r.parent_task_id,
+      title: r.title,
+      kind: r.kind,
+      assignee_id: r.assignee_id,
+      depends_on: JSON.parse(r.depends_on_json || '[]'),
+      wave: r.wave,
+      state: r.state,
+      progress_pct: r.progress_pct,
+      progress_stage: r.progress_stage,
+      prompt: this.#dec(r.prompt_cipher, r.prompt_iv, r.prompt_tag, `task:prompt:${r.id}`),
+      result: r.result_cipher ? JSON.parse(this.#dec(r.result_cipher, r.result_iv, r.result_tag, `task:result:${r.id}`)) : null,
+      error_code: r.error_code,
+      error_detail: r.error_detail,
+      linked_job_id: r.linked_job_id,
+      linked_transfer_id: r.linked_transfer_id,
+      fleet_device_id: r.fleet_device_id,
+      memory_revision: r.memory_revision,
+      created_at: r.created,
+      started_at: r.started,
+      finished_at: r.finished,
+      updated_at: r.updated,
+    };
+  }
+
+  #readMessageRow(r) {
+    return {
+      message_id: r.id,
+      room_id: r.room_id,
+      seq: r.seq,
+      from_id: r.from_id,
+      to_id: r.to_id,
+      kind: r.kind,
+      task_id: r.task_id,
+      artifact_id: r.artifact_id,
+      artifact_version: r.artifact_version,
+      memory_revision: r.memory_revision,
+      body: this.#dec(r.body_cipher, r.body_iv, r.body_tag, `msg:body:${r.id}`),
+      created_at: r.created,
+    };
+  }
+
+  #readArtifactRow(r, includeContent = false) {
+    const base = {
+      artifact_id: r.id,
+      room_id: r.room_id,
+      artifact_key: r.artifact_key,
+      version: r.version,
+      parent_version: r.parent_version,
+      title: r.title,
+      mime_type: r.mime_type,
+      author_id: r.author_id,
+      task_id: r.task_id,
+      sha256: r.sha256,
+      byte_size: r.byte_size,
+      summary: this.#dec(r.summary_cipher, r.summary_iv, r.summary_tag, `art:sum:${r.id}`),
+      memory_revision: r.memory_revision,
+      created_at: r.created,
+    };
+    if (includeContent) {
+      base.content = this.#dec(r.content_cipher, r.content_iv, r.content_tag, `art:body:${r.id}`);
+    }
+    return base;
+  }
+
+  #readHandoffRow(r) {
+    return {
+      handoff_id: r.id,
+      room_id: r.room_id,
+      task_id: r.task_id,
+      from_id: r.from_id,
+      to_id: r.to_id,
+      trigger: r.trigger,
+      packet: JSON.parse(this.#dec(r.packet_cipher, r.packet_iv, r.packet_tag, `handoff:pkt:${r.id}`)),
+      memory_revision: r.memory_revision,
+      created_at: r.created,
+    };
+  }
+
+  // 1. Create / List / Get project-scoped AI collaboration rooms
+  createRoom(actor, {projectId, name, goal, workspacePath = null}) {
+    this.#directory.assertOwner(actor);
+    check(typeof projectId === 'string' && IDENT.test(projectId), 'INVALID_PROJECT_ID');
+    const cleanName = safeText(name, 120, 'INVALID_ROOM_NAME');
+    const cleanGoal = safeText(goal, 4000, 'INVALID_ROOM_GOAL');
+    const cleanWs = workspacePath !== null && workspacePath !== undefined ? safeText(workspacePath, 500, 'INVALID_WORKSPACE_PATH') : null;
+
+    const id = randomUUID();
+    const now = this.#now();
+    let memoryHead = 0;
+    if (this.#memory) {
+      const proj = this.#memory.ensureRoomProject(actor, {projectId, projectName: cleanName});
+      memoryHead = proj.revision;
+    }
+    this.#store.transaction(() => {
+      const g = this.#enc(cleanGoal, `room:goal:${id}`);
+      const ws = cleanWs ? this.#enc(cleanWs, `room:ws:${id}`) : {cipher: null, iv: null, tag: null};
+      this.#db().prepare(`INSERT INTO agent_rooms(
+        id,tenant,owner,project_id,name,goal_cipher,goal_iv,goal_tag,workspace_cipher,workspace_iv,workspace_tag,
+        coordinator_id,state,memory_head,created,updated
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL,'IDLE',?,?,?)`)
+        .run(id, actor.tenantId, actor.id, projectId, cleanName, g.cipher, g.iv, g.tag, ws.cipher, ws.iv, ws.tag, memoryHead, now, now);
+      this.#store.audit(actor.tenantId, actor.id, id, 'AGENT_ROOM_CREATED', now);
+    });
+    const row = this.#db().prepare('SELECT * FROM agent_rooms WHERE id=?').get(id);
+    const rev = this.#syncMemory(actor, row, {
+      clientId: 'agent-rooms',
+      provider: 'rian-commander',
+      args: {
+        request_key: `room-open-${id.slice(0, 12)}`,
+        kind: 'overview',
+        text: sanitizeForMemory(`[Agent Room] ${cleanName} (${projectId}) 생성 — 목표: ${cleanGoal}`),
+      },
+    });
+    if (rev) row.memory_head = rev;
+    this.#emit(id, 'room.created', {project_id: projectId, name: cleanName, memory_revision: rev});
+    return this.#readRoomRow(row);
+  }
+
+  listRooms(actor, {projectId = null, limit = 50} = {}) {
+    this.#directory.assertOwner(actor);
+    check(Number.isInteger(limit) && limit >= 1 && limit <= 100, 'INVALID_LIMIT');
+    const rows = projectId
+      ? this.#db().prepare('SELECT * FROM agent_rooms WHERE tenant=? AND owner=? AND project_id=? ORDER BY updated DESC LIMIT ?').all(actor.tenantId, actor.id, projectId, limit)
+      : this.#db().prepare('SELECT * FROM agent_rooms WHERE tenant=? AND owner=? ORDER BY updated DESC LIMIT ?').all(actor.tenantId, actor.id, limit);
+    return rows.map(r => {
+      const room = this.#readRoomRow(r);
+      const counts = this.#db().prepare(`
+        SELECT
+          (SELECT COUNT(*) FROM agent_room_participants WHERE room_id=? AND invite_state!='REMOVED') AS participants,
+          (SELECT COUNT(*) FROM agent_room_tasks WHERE room_id=?) AS tasks_total,
+          (SELECT COUNT(*) FROM agent_room_tasks WHERE room_id=? AND state='COMPLETED') AS tasks_done,
+          (SELECT COUNT(*) FROM agent_room_tasks WHERE room_id=? AND state='RUNNING') AS tasks_running
+      `).get(r.id, r.id, r.id, r.id);
+      return {...room, counts};
+    });
+  }
+
+  getRoom(actor, roomId, {includeArtifactContent = false} = {}) {
+    const row = this.#assertRoom(actor, roomId);
+    const participants = this.#db().prepare("SELECT * FROM agent_room_participants WHERE room_id=? AND invite_state!='REMOVED' ORDER BY created")
+      .all(roomId).map(r => this.#readParticipantRow(r));
+    const tasks = this.#db().prepare('SELECT * FROM agent_room_tasks WHERE room_id=? ORDER BY wave, created')
+      .all(roomId).map(r => this.#readTaskRow(r));
+    const messages = this.#db().prepare('SELECT * FROM agent_room_messages WHERE room_id=? ORDER BY seq')
+      .all(roomId).map(r => this.#readMessageRow(r));
+    const artifacts = this.#db().prepare('SELECT * FROM agent_room_artifacts WHERE room_id=? ORDER BY artifact_key, version DESC')
+      .all(roomId).map(r => this.#readArtifactRow(r, includeArtifactContent));
+    const handoffs = this.#db().prepare('SELECT * FROM agent_room_handoffs WHERE room_id=? ORDER BY created DESC')
+      .all(roomId).map(r => this.#readHandoffRow(r));
+    const memorySummary = this.#memory ? this.#memory.roomResume(actor, row.project_id, {limit: 20}) : null;
+    return {
+      ...this.#readRoomRow(row),
+      participants,
+      tasks,
+      messages,
+      artifacts,
+      handoffs,
+      memory: memorySummary,
+    };
+  }
+
+  // 2, 3, 4. Invite / Join / Configure role & model / Designate Coordinator AI
+  inviteParticipant(actor, roomId, {provider, displayName, role = 'specialist', model = '', effort = '', sandbox = 'read-only', capabilities = [], autoJoin = false, cliVersion = ''}) {
+    const room = this.#assertRoom(actor, roomId);
+    check(ROOM_PROVIDERS.includes(provider), 'UNSUPPORTED_PROVIDER');
+    const cleanName = safeText(displayName || provider, 80, 'INVALID_PARTICIPANT_NAME');
+    check(PARTICIPANT_ROLES.includes(role), 'INVALID_PARTICIPANT_ROLE');
+    check(!model || MODEL_ID.test(model), 'INVALID_MODEL');
+    check(!effort || EFFORT_LEVELS.includes(effort), 'INVALID_EFFORT');
+    check(SANDBOX_MODES.includes(sandbox), 'INVALID_SANDBOX');
+    check(Array.isArray(capabilities) && capabilities.length <= 16 && capabilities.every(c => typeof c === 'string' && IDENT.test(c)), 'INVALID_CAPABILITIES');
+
+    return this.#store.transaction(() => {
+      const id = randomUUID();
+      const now = this.#now();
+      const inviteState = autoJoin ? 'JOINED' : 'INVITED';
+      this.#db().prepare(`INSERT INTO agent_room_participants(
+        id,room_id,provider,display_name,role,model,effort,sandbox,capabilities_json,invite_state,health_code,health_message,cli_version,last_seen,created
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,'OK','',?,?,?)`)
+        .run(id, roomId, provider, cleanName, role, model || '', effort || '', sandbox, JSON.stringify(capabilities), inviteState, cliVersion || '', autoJoin ? now : null, now);
+
+      // Automatically set as coordinator if role === 'coordinator' and no coordinator yet
+      if (role === 'coordinator' && !room.coordinator_id) {
+        this.#db().prepare('UPDATE agent_rooms SET coordinator_id=?, updated=? WHERE id=?').run(id, now, roomId);
+      } else {
+        this.#db().prepare('UPDATE agent_rooms SET updated=? WHERE id=?').run(now, roomId);
+      }
+      this.#store.audit(actor.tenantId, actor.id, id, 'AGENT_ROOM_PARTICIPANT_INVITED', now);
+      this.#emit(roomId, 'participant.invited', {participant_id: id, provider, display_name: cleanName, role, model: model || null, invite_state: inviteState});
+      return this.#readParticipantRow(this.#db().prepare('SELECT * FROM agent_room_participants WHERE id=?').get(id));
+    });
+  }
+
+  joinParticipant(actor, roomId, participantId, {cliVersion = '', healthCode = 'OK', healthMessage = ''} = {}) {
+    this.#assertRoom(actor, roomId);
+    check(typeof participantId === 'string' && UUID.test(participantId), 'PARTICIPANT_NOT_FOUND');
+    return this.#store.transaction(() => {
+      const p = this.#db().prepare("SELECT * FROM agent_room_participants WHERE id=? AND room_id=? AND invite_state!='REMOVED'").get(participantId, roomId);
+      check(p, 'PARTICIPANT_NOT_FOUND');
+      const now = this.#now();
+      const nextState = healthCode === 'QUOTA_EXCEEDED' || healthCode === 'RATE_LIMITED' ? 'QUOTA_LIMITED'
+        : healthCode === 'AUTH_ERROR' ? 'AUTH_ERROR'
+        : healthCode === 'OK' ? 'JOINED' : 'ERROR';
+      this.#db().prepare('UPDATE agent_room_participants SET invite_state=?, health_code=?, health_message=?, cli_version=?, last_seen=? WHERE id=?')
+        .run(nextState, healthCode, String(healthMessage || '').slice(0, 300), String(cliVersion || p.cli_version || '').slice(0, 80), now, participantId);
+      this.#emit(roomId, 'participant.joined', {participant_id: participantId, invite_state: nextState, health_code: healthCode});
+      return this.#readParticipantRow(this.#db().prepare('SELECT * FROM agent_room_participants WHERE id=?').get(participantId));
+    });
+  }
+
+  updateParticipant(actor, roomId, participantId, patch = {}) {
+    this.#assertRoom(actor, roomId);
+    check(typeof participantId === 'string' && UUID.test(participantId), 'PARTICIPANT_NOT_FOUND');
+    return this.#store.transaction(() => {
+      const p = this.#db().prepare("SELECT * FROM agent_room_participants WHERE id=? AND room_id=? AND invite_state!='REMOVED'").get(participantId, roomId);
+      check(p, 'PARTICIPANT_NOT_FOUND');
+      const role = patch.role !== undefined ? patch.role : p.role;
+      const model = patch.model !== undefined ? (patch.model || '') : p.model;
+      const effort = patch.effort !== undefined ? (patch.effort || '') : p.effort;
+      const sandbox = patch.sandbox !== undefined ? patch.sandbox : p.sandbox;
+      const displayName = patch.displayName !== undefined ? safeText(patch.displayName, 80, 'INVALID_PARTICIPANT_NAME') : p.display_name;
+      check(PARTICIPANT_ROLES.includes(role), 'INVALID_PARTICIPANT_ROLE');
+      check(!model || MODEL_ID.test(model), 'INVALID_MODEL');
+      check(!effort || EFFORT_LEVELS.includes(effort), 'INVALID_EFFORT');
+      check(SANDBOX_MODES.includes(sandbox), 'INVALID_SANDBOX');
+      const now = this.#now();
+      this.#db().prepare('UPDATE agent_room_participants SET display_name=?, role=?, model=?, effort=?, sandbox=? WHERE id=?')
+        .run(displayName, role, model, effort, sandbox, participantId);
+      this.#db().prepare('UPDATE agent_rooms SET updated=? WHERE id=?').run(now, roomId);
+      this.#emit(roomId, 'participant.updated', {participant_id: participantId, role, model: model || null, effort: effort || null, sandbox});
+      return this.#readParticipantRow(this.#db().prepare('SELECT * FROM agent_room_participants WHERE id=?').get(participantId));
+    });
+  }
+
+  setParticipantHealth(actor, roomId, participantId, {inviteState, healthCode, healthMessage = ''}) {
+    this.#assertRoom(actor, roomId);
+    check(PARTICIPANT_STATES.includes(inviteState), 'INVALID_PARTICIPANT_STATE');
+    const now = this.#now();
+    this.#db().prepare('UPDATE agent_room_participants SET invite_state=?, health_code=?, health_message=?, last_seen=? WHERE id=? AND room_id=?')
+      .run(inviteState, String(healthCode || 'OK').slice(0, 60), String(healthMessage || '').slice(0, 400), now, participantId, roomId);
+    const evType = inviteState === 'QUOTA_LIMITED' ? 'participant.quota_error'
+      : inviteState === 'AUTH_ERROR' ? 'participant.auth_error'
+      : 'participant.status';
+    this.#emit(roomId, evType, {participant_id: participantId, invite_state: inviteState, health_code: healthCode, health_message: String(healthMessage || '').slice(0, 200)});
+  }
+
+  setCoordinator(actor, roomId, participantId) {
+    const room = this.#assertRoom(actor, roomId);
+    check(typeof participantId === 'string' && UUID.test(participantId), 'PARTICIPANT_NOT_FOUND');
+    const now = this.#now();
+    const p = this.#store.transaction(() => {
+      const row = this.#db().prepare("SELECT * FROM agent_room_participants WHERE id=? AND room_id=? AND invite_state!='REMOVED'").get(participantId, roomId);
+      check(row, 'PARTICIPANT_NOT_FOUND');
+      this.#db().prepare('UPDATE agent_rooms SET coordinator_id=?, updated=? WHERE id=?').run(participantId, now, roomId);
+      this.#store.audit(actor.tenantId, actor.id, roomId, 'AGENT_ROOM_COORDINATOR_SET', now);
+      return row;
+    });
+    this.#syncMemory(actor, room, {
+      args: {
+        request_key: `coord-${roomId.slice(0, 8)}-${participantId.slice(0, 8)}-${now}`,
+        kind: 'decision',
+        text: sanitizeForMemory(`총괄 AI 지정: ${p.display_name} (${p.provider}${p.model ? '/' + p.model : ''})`),
+      },
+    });
+    this.#emit(roomId, 'room.coordinator_changed', {coordinator_id: participantId, provider: p.provider, display_name: p.display_name});
+    return this.#readRoomRow(this.#db().prepare('SELECT * FROM agent_rooms WHERE id=?').get(roomId));
+  }
+
+  // 5. Task creation, wave assignment, and progress tracking
+  createTask(actor, roomId, {title, kind = 'custom', prompt, assigneeId = null, dependsOn = [], wave = 1, parentTaskId = null, linkedJobId = null, linkedTransferId = null, fleetDeviceId = null}) {
+    const room = this.#assertRoom(actor, roomId);
+    const cleanTitle = safeText(title, 160, 'INVALID_TASK_TITLE');
+    check(TASK_KINDS.includes(kind), 'INVALID_TASK_KIND');
+    const cleanPrompt = safeText(prompt, 12000, 'INVALID_TASK_PROMPT');
+    check(Number.isInteger(wave) && wave >= 1 && wave <= 20, 'INVALID_WAVE');
+    check(Array.isArray(dependsOn) && dependsOn.length <= 16 && dependsOn.every(d => typeof d === 'string' && UUID.test(d)), 'INVALID_DEPENDS_ON');
+    if (assigneeId) {
+      const p = this.#db().prepare("SELECT id FROM agent_room_participants WHERE id=? AND room_id=? AND invite_state!='REMOVED'").get(assigneeId, roomId);
+      check(p, 'PARTICIPANT_NOT_FOUND');
+    }
+
+    const id = randomUUID();
+    const now = this.#now();
+    this.#store.transaction(() => {
+      const encPrompt = this.#enc(cleanPrompt, `task:prompt:${id}`);
+      this.#db().prepare(`INSERT INTO agent_room_tasks(
+        id,room_id,parent_task_id,title,kind,assignee_id,depends_on_json,wave,state,progress_pct,progress_stage,
+        prompt_cipher,prompt_iv,prompt_tag,linked_job_id,linked_transfer_id,fleet_device_id,created,updated
+      ) VALUES(?,?,?,?,?,?,?,?,'PENDING',0,'PENDING',?,?,?,?,?,?,?,?)`)
+        .run(id, roomId, parentTaskId || null, cleanTitle, kind, assigneeId || null, JSON.stringify(dependsOn), wave,
+          encPrompt.cipher, encPrompt.iv, encPrompt.tag, linkedJobId || null, linkedTransferId || null, fleetDeviceId || null, now, now);
+    });
+    const rev = this.#syncMemory(actor, room, {
+      args: {
+        request_key: `task-create-${id.slice(0, 12)}`,
+        kind: 'task',
+        task_id: `room-task-${id.slice(0, 8)}`,
+        status: 'open',
+        text: sanitizeForMemory(`[Wave ${wave}/${kind}] ${cleanTitle}`),
+      },
+    });
+    if (rev) this.#db().prepare('UPDATE agent_room_tasks SET memory_revision=? WHERE id=?').run(rev, id);
+    this.#emit(roomId, 'task.created', {task_id: id, title: cleanTitle, kind, assignee_id: assigneeId, wave});
+    return this.#readTaskRow(this.#db().prepare('SELECT * FROM agent_room_tasks WHERE id=?').get(id));
+  }
+
+  updateTaskProgress(actor, roomId, taskId, {state, progressPct, progressStage, result = undefined, errorCode = null, errorDetail = null}) {
+    const room = this.#assertRoom(actor, roomId);
+    check(typeof taskId === 'string' && UUID.test(taskId), 'TASK_NOT_FOUND');
+    const task = this.#db().prepare('SELECT * FROM agent_room_tasks WHERE id=? AND room_id=?').get(taskId, roomId);
+    check(task, 'TASK_NOT_FOUND');
+    const nextState = state ?? task.state;
+    check(TASK_STATES.includes(nextState), 'INVALID_TASK_STATE');
+    const pct = progressPct !== undefined ? Math.max(0, Math.min(100, Math.round(progressPct))) : task.progress_pct;
+    const stage = progressStage !== undefined ? String(progressStage).slice(0, 120) : task.progress_stage;
+    const now = this.#now();
+
+    this.#store.transaction(() => {
+      let rCipher = task.result_cipher, rIv = task.result_iv, rTag = task.result_tag;
+      if (result !== undefined) {
+        const enc = this.#enc(JSON.stringify(result), `task:result:${taskId}`);
+        rCipher = enc.cipher; rIv = enc.iv; rTag = enc.tag;
+      }
+      const started = nextState === 'RUNNING' && !task.started ? now : task.started;
+      const finished = ['COMPLETED', 'FAILED', 'CANCELLED'].includes(nextState) ? now : task.finished;
+      this.#db().prepare(`UPDATE agent_room_tasks SET
+        state=?, progress_pct=?, progress_stage=?, result_cipher=?, result_iv=?, result_tag=?,
+        error_code=?, error_detail=?, started=?, finished=?, updated=? WHERE id=?`)
+        .run(nextState, pct, stage, rCipher, rIv, rTag, errorCode ?? task.error_code, errorDetail ? String(errorDetail).slice(0, 500) : task.error_detail, started, finished, now, taskId);
+      this.#db().prepare('UPDATE agent_rooms SET updated=? WHERE id=?').run(now, roomId);
+    });
+
+    // Sync terminal or running transitions into shared ProjectMemory (outside tx to avoid nested BEGIN IMMEDIATE)
+    if (['RUNNING', 'COMPLETED', 'FAILED', 'CANCELLED'].includes(nextState) && nextState !== task.state) {
+      const memStatus = nextState === 'COMPLETED' ? 'done' : nextState === 'RUNNING' ? 'in_progress' : 'blocked';
+      const summaryLine = nextState === 'COMPLETED'
+        ? `[완료] ${task.title}: ${sanitizeForMemory(result?.summary || result?.text || stage, 1200)}`
+        : nextState === 'FAILED'
+          ? `[실패:${errorCode || 'ERROR'}] ${task.title}: ${sanitizeForMemory(errorDetail || stage, 600)}`
+          : `[${nextState}] ${task.title}`;
+      const assignee = task.assignee_id ? this.#db().prepare('SELECT provider, display_name FROM agent_room_participants WHERE id=?').get(task.assignee_id) : null;
+      const rev = this.#syncMemory(actor, room, {
+        clientId: assignee ? `room-${assignee.provider}` : 'agent-rooms',
+        provider: assignee ? assignee.provider : 'rian-commander',
+        args: {
+          request_key: `task-${nextState.toLowerCase()}-${taskId.slice(0, 12)}-${now}`,
+          kind: 'task',
+          task_id: `room-task-${taskId.slice(0, 8)}`,
+          status: memStatus,
+          text: summaryLine,
+        },
+      });
+      if (rev) this.#db().prepare('UPDATE agent_room_tasks SET memory_revision=? WHERE id=?').run(rev, taskId);
+    }
+
+    this.#emit(roomId, 'task.progress', {
+      task_id: taskId,
+      title: task.title,
+      state: nextState,
+      progress_pct: pct,
+      progress_stage: stage,
+      error_code: errorCode ?? task.error_code,
+    });
+    return this.#readTaskRow(this.#db().prepare('SELECT * FROM agent_room_tasks WHERE id=?').get(taskId));
+  }
+
+  setRoomState(actor, roomId, nextState) {
+    this.#assertRoom(actor, roomId);
+    check(ROOM_STATES.includes(nextState), 'INVALID_ROOM_STATE');
+    const now = this.#now();
+    this.#db().prepare('UPDATE agent_rooms SET state=?, updated=? WHERE id=?').run(nextState, now, roomId);
+    this.#emit(roomId, 'room.state', {state: nextState});
+    return this.#readRoomRow(this.#db().prepare('SELECT * FROM agent_rooms WHERE id=?').get(roomId));
+  }
+
+  // 6. Inter-AI messaging & result sharing
+  postMessage(actor, roomId, {fromId, toId = null, kind = 'chat', body, taskId = null, artifactId = null, artifactVersion = null, recordMemory = false}) {
+    const room = this.#assertRoom(actor, roomId);
+    check(typeof fromId === 'string' && fromId.trim().length > 0 && fromId.length <= 80, 'INVALID_SENDER');
+    check(MESSAGE_KINDS.includes(kind), 'INVALID_MESSAGE_KIND');
+    const cleanBody = safeText(body, 16000, 'INVALID_MESSAGE_BODY');
+
+    const id = randomUUID();
+    const now = this.#now();
+    const {seq} = this.#store.transaction(() => {
+      const nextSeq = this.#db().prepare('SELECT COALESCE(MAX(seq),0)+1 AS next FROM agent_room_messages WHERE room_id=?').get(roomId).next;
+      const enc = this.#enc(cleanBody, `msg:body:${id}`);
+      this.#db().prepare(`INSERT INTO agent_room_messages(
+        id,room_id,seq,from_id,to_id,kind,task_id,artifact_id,artifact_version,memory_revision,body_cipher,body_iv,body_tag,created
+      ) VALUES(?,?,?,?,?,?,?,?,?,NULL,?,?,?,?)`)
+        .run(id, roomId, nextSeq, fromId, toId || null, kind, taskId || null, artifactId || null, artifactVersion ?? null, enc.cipher, enc.iv, enc.tag, now);
+      this.#db().prepare('UPDATE agent_rooms SET updated=? WHERE id=?').run(now, roomId);
+      return {seq: nextSeq};
+    });
+
+    let memRev = null;
+    if (recordMemory || ['share_result', 'handoff', 'intervention', 'aggregation'].includes(kind)) {
+      const sender = UUID.test(fromId) ? this.#db().prepare('SELECT provider FROM agent_room_participants WHERE id=?').get(fromId) : null;
+      const memKind = kind === 'intervention' ? 'instruction' : kind === 'aggregation' ? 'report' : kind === 'share_result' ? 'analysis' : 'progress';
+      const extra = memKind === 'report'
+        ? {artifact_id: `room-msg-${seq}`, version: `v${seq}`, sha256: sha(cleanBody)}
+        : {};
+      memRev = this.#syncMemory(actor, room, {
+        clientId: sender ? `room-${sender.provider}` : 'owner-operator',
+        provider: sender ? sender.provider : 'rian-commander',
+        args: {
+          request_key: `msg-${roomId.slice(0, 8)}-${seq}`,
+          kind: memKind,
+          text: sanitizeForMemory(`[${kind}] ${cleanBody}`, 3500),
+          ...extra,
+        },
+      });
+      if (memRev) this.#db().prepare('UPDATE agent_room_messages SET memory_revision=? WHERE id=?').run(memRev, id);
+    }
+
+    this.#emit(roomId, 'message.posted', {message_id: id, seq, from_id: fromId, to_id: toId, kind, task_id: taskId, memory_revision: memRev});
+    return this.#readMessageRow(this.#db().prepare('SELECT * FROM agent_room_messages WHERE id=?').get(id));
+  }
+
+  // 8. Versioned artifacts (immutable sequential versions v1, v2, ... + SHA-256 + ProjectMemory link)
+  publishArtifact(actor, roomId, {artifactKey, title, content, summary = '', mimeType = 'text/markdown', authorId, taskId = null}) {
+    const room = this.#assertRoom(actor, roomId);
+    check(typeof artifactKey === 'string' && IDENT.test(artifactKey), 'INVALID_ARTIFACT_KEY');
+    const cleanTitle = safeText(title, 160, 'INVALID_ARTIFACT_TITLE');
+    check(typeof content === 'string' && content.length > 0 && content.length <= 250000, 'INVALID_ARTIFACT_CONTENT');
+    check(!SENSITIVE.test(content), 'SENSITIVE_INPUT');
+    const cleanSummary = summary ? safeText(summary, 2000, 'INVALID_ARTIFACT_SUMMARY') : sanitizeForMemory(content, 400);
+    check(typeof authorId === 'string' && authorId.trim().length > 0 && authorId.length <= 80, 'INVALID_AUTHOR');
+
+    const id = randomUUID();
+    const now = this.#now();
+    const contentHash = sha(content);
+    const byteSize = Buffer.byteLength(content, 'utf8');
+    const {version, parentVersion} = this.#store.transaction(() => {
+      const prev = this.#db().prepare('SELECT MAX(version) AS max_ver FROM agent_room_artifacts WHERE room_id=? AND artifact_key=?').get(roomId, artifactKey);
+      const pv = prev?.max_ver || null;
+      const ver = (pv || 0) + 1;
+      const encBody = this.#enc(content, `art:body:${id}`);
+      const encSum = this.#enc(cleanSummary, `art:sum:${id}`);
+      this.#db().prepare(`INSERT INTO agent_room_artifacts(
+        id,room_id,artifact_key,version,parent_version,title,mime_type,author_id,task_id,sha256,byte_size,
+        content_cipher,content_iv,content_tag,summary_cipher,summary_iv,summary_tag,memory_revision,created
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,?)`)
+        .run(id, roomId, artifactKey, ver, pv, cleanTitle, String(mimeType).slice(0, 80), authorId, taskId || null,
+          contentHash, byteSize, encBody.cipher, encBody.iv, encBody.tag, encSum.cipher, encSum.iv, encSum.tag, now);
+      this.#db().prepare('UPDATE agent_rooms SET updated=? WHERE id=?').run(now, roomId);
+      this.#store.audit(actor.tenantId, actor.id, id, 'AGENT_ROOM_ARTIFACT_PUBLISHED', now);
+      return {version: ver, parentVersion: pv};
+    });
+
+    const sender = UUID.test(authorId) ? this.#db().prepare('SELECT provider FROM agent_room_participants WHERE id=?').get(authorId) : null;
+    const memRev = this.#syncMemory(actor, room, {
+      clientId: sender ? `room-${sender.provider}` : 'agent-rooms',
+      provider: sender ? sender.provider : 'rian-commander',
+      args: {
+        request_key: `art-${roomId.slice(0, 8)}-${artifactKey}-v${version}`,
+        kind: artifactKey.includes('final') || artifactKey.includes('report') ? 'report' : 'file',
+        artifact_id: artifactKey,
+        version: `v${version}`,
+        sha256: contentHash,
+        text: sanitizeForMemory(`[산출물 ${artifactKey} v${version}] ${cleanTitle} — ${cleanSummary}`, 3000),
+      },
+    });
+    if (memRev) this.#db().prepare('UPDATE agent_room_artifacts SET memory_revision=? WHERE id=?').run(memRev, id);
+
+    this.#emit(roomId, 'artifact.published', {
+      artifact_id: id,
+      artifact_key: artifactKey,
+      version,
+      parent_version: parentVersion,
+      title: cleanTitle,
+      sha256: contentHash,
+      author_id: authorId,
+      memory_revision: memRev,
+    });
+    return this.#readArtifactRow(this.#db().prepare('SELECT * FROM agent_room_artifacts WHERE id=?').get(id), true);
+  }
+
+  getArtifact(actor, roomId, artifactKey, version = null) {
+    this.#assertRoom(actor, roomId);
+    check(typeof artifactKey === 'string' && IDENT.test(artifactKey), 'INVALID_ARTIFACT_KEY');
+    const row = version !== null
+      ? this.#db().prepare('SELECT * FROM agent_room_artifacts WHERE room_id=? AND artifact_key=? AND version=?').get(roomId, artifactKey, version)
+      : this.#db().prepare('SELECT * FROM agent_room_artifacts WHERE room_id=? AND artifact_key=? ORDER BY version DESC LIMIT 1').get(roomId, artifactKey);
+    check(row, 'ARTIFACT_NOT_FOUND');
+    return this.#readArtifactRow(row, true);
+  }
+
+  // 11. Handoff task to another AI (reusing AgentHandoff worktree inspection + v1 contract)
+  handoffTask(actor, roomId, {taskId, toParticipantId, trigger = 'MANUAL_REQUEST', reason = '', pendingSteps = [], testSummary = [], approvedRoot = null}) {
+    const room = this.#assertRoom(actor, roomId);
+    check(typeof taskId === 'string' && UUID.test(taskId), 'TASK_NOT_FOUND');
+    check(typeof toParticipantId === 'string' && UUID.test(toParticipantId), 'PARTICIPANT_NOT_FOUND');
+    check(HANDOFF_TRIGGERS.includes(trigger), 'INVALID_HANDOFF_TRIGGER');
+
+    const id = randomUUID();
+    const now = this.#now();
+    const {task, toP, fromP, packet} = this.#store.transaction(() => {
+      const tRow = this.#db().prepare('SELECT * FROM agent_room_tasks WHERE id=? AND room_id=?').get(taskId, roomId);
+      check(tRow, 'TASK_NOT_FOUND');
+      const targetP = this.#db().prepare("SELECT * FROM agent_room_participants WHERE id=? AND room_id=? AND invite_state!='REMOVED'").get(toParticipantId, roomId);
+      check(targetP, 'PARTICIPANT_NOT_FOUND');
+      const sourceP = tRow.assignee_id ? this.#db().prepare('SELECT * FROM agent_room_participants WHERE id=?').get(tRow.assignee_id) : null;
+      check(!sourceP || sourceP.id !== targetP.id, 'HANDOFF_SAME_PARTICIPANT');
+
+      const wsPath = room.workspace_cipher ? this.#dec(room.workspace_cipher, room.workspace_iv, room.workspace_tag, `room:ws:${room.id}`) : null;
+      let repoMeta = null;
+      if (wsPath && approvedRoot) {
+        try {
+          repoMeta = inspectWorktree({approvedRoot, worktree: wsPath});
+        } catch {
+          repoMeta = {worktree: wsPath, git: false};
+        }
+      }
+
+      const pkt = {
+        schema: 'rian-agent-room-handoff/v1',
+        compatibleWith: 'rian-agent-handoff/v1',
+        handoffId: id,
+        roomId,
+        taskId,
+        createdAt: new Date(now * 1000).toISOString(),
+        trigger,
+        from: sourceP ? {participant_id: sourceP.id, provider: sourceP.provider, display_name: sourceP.display_name, role: sourceP.role} : null,
+        to: {participant_id: targetP.id, provider: targetP.provider, display_name: targetP.display_name, role: targetP.role},
+        reason: sanitizeForMemory(reason || `${trigger} 인계`, 1000),
+        pendingSteps: (pendingSteps || []).slice(0, 20).map(s => sanitizeForMemory(s, 400)),
+        testSummary: (testSummary || []).slice(0, 20).map(s => sanitizeForMemory(s, 400)),
+        repository: repoMeta,
+        previousResult: tRow.result_cipher ? JSON.parse(this.#dec(tRow.result_cipher, tRow.result_iv, tRow.result_tag, `task:result:${taskId}`)) : null,
+      };
+
+      const enc = this.#enc(JSON.stringify(pkt), `handoff:pkt:${id}`);
+      this.#db().prepare(`INSERT INTO agent_room_handoffs(
+        id,room_id,task_id,from_id,to_id,trigger,packet_cipher,packet_iv,packet_tag,memory_revision,created
+      ) VALUES(?,?,?,?,?,?,?,?,?,NULL,?)`)
+        .run(id, roomId, taskId, sourceP ? sourceP.id : 'unassigned', targetP.id, trigger, enc.cipher, enc.iv, enc.tag, now);
+
+      // Reassign task to target AI and reset state to PENDING so runner can execute it seamlessly
+      this.#db().prepare("UPDATE agent_room_tasks SET assignee_id=?, state='PENDING', progress_pct=0, progress_stage='HANDED_OFF_READY', error_code=NULL, error_detail=NULL, updated=? WHERE id=?")
+        .run(targetP.id, now, taskId);
+      this.#db().prepare('UPDATE agent_rooms SET updated=? WHERE id=?').run(now, roomId);
+      this.#store.audit(actor.tenantId, actor.id, id, 'AGENT_ROOM_HANDOFF', now);
+      return {task: tRow, toP: targetP, fromP: sourceP, packet: pkt};
+    });
+
+    const memRev = this.#syncMemory(actor, room, {
+      args: {
+        request_key: `handoff-${id.slice(0, 12)}`,
+        kind: 'next',
+        text: sanitizeForMemory(`[작업 인계:${trigger}] "${task.title}" (${fromP?.display_name || '미지정'} -> ${toP.display_name}): ${packet.reason}`, 3000),
+      },
+    });
+    if (memRev) this.#db().prepare('UPDATE agent_room_handoffs SET memory_revision=? WHERE id=?').run(memRev, id);
+
+    this.#emit(roomId, 'handoff.created', {
+      handoff_id: id,
+      task_id: taskId,
+      from_id: fromP?.id || null,
+      to_id: toP.id,
+      to_provider: toP.provider,
+      trigger,
+      memory_revision: memRev,
+    });
+
+    this.postMessage(actor, roomId, {
+      fromId: fromP ? fromP.id : 'owner',
+      toId: toP.id,
+      kind: 'handoff',
+      taskId,
+      body: `[인계:${trigger}] ${task.title} 작업을 ${toP.display_name}(${toP.provider})에게 인계했습니다. 사유: ${packet.reason}`,
+    });
+
+    return this.#readHandoffRow(this.#db().prepare('SELECT * FROM agent_room_handoffs WHERE id=?').get(id));
+  }
+
+  // 12. User mid-flight intervention & cancellation
+  intervene(actor, roomId, {action, note = '', taskId = null}) {
+    const room = this.#assertRoom(actor, roomId);
+    check(['steer', 'pause', 'resume', 'stop', 'cancel_task'].includes(action), 'INVALID_INTERVENTION_ACTION');
+    const cleanNote = note ? safeText(note, 4000, 'INVALID_INTERVENTION_NOTE') : '';
+
+    const now = this.#now();
+    this.#store.transaction(() => {
+      if (cleanNote) {
+        const enc = this.#enc(cleanNote, `room:int:${roomId}`);
+        this.#db().prepare('UPDATE agent_rooms SET intervention_cipher=?, intervention_iv=?, intervention_tag=?, updated=? WHERE id=?')
+          .run(enc.cipher, enc.iv, enc.tag, now, roomId);
+      }
+      if (action === 'pause') {
+        this.#db().prepare("UPDATE agent_rooms SET state='PAUSED', updated=? WHERE id=?").run(now, roomId);
+      } else if (action === 'resume') {
+        this.#db().prepare("UPDATE agent_rooms SET state='RUNNING', updated=? WHERE id=?").run(now, roomId);
+      } else if (action === 'stop') {
+        this.#db().prepare("UPDATE agent_rooms SET state='STOPPED', updated=? WHERE id=?").run(now, roomId);
+        this.#db().prepare("UPDATE agent_room_tasks SET state='CANCELLED', progress_stage='STOPPED_BY_OWNER', finished=?, updated=? WHERE room_id=? AND state IN ('PENDING','DISPATCHED','RUNNING','PAUSED')")
+          .run(now, now, roomId);
+      } else if (action === 'cancel_task') {
+        check(typeof taskId === 'string' && UUID.test(taskId), 'TASK_NOT_FOUND');
+        const changed = this.#db().prepare("UPDATE agent_room_tasks SET state='CANCELLED', progress_stage='CANCELLED_BY_OWNER', finished=?, updated=? WHERE id=? AND room_id=? AND state IN ('PENDING','DISPATCHED','RUNNING','PAUSED')")
+          .run(now, now, taskId, roomId);
+        check(changed.changes === 1, 'TASK_NOT_CANCELLABLE');
+      }
+      this.#store.audit(actor.tenantId, actor.id, roomId, `AGENT_ROOM_INTERVENE_${action.toUpperCase()}`, now);
+    });
+
+    const msgBody = cleanNote || `소유자 중간 개입: ${action}${taskId ? ` (task=${taskId})` : ''}`;
+    this.postMessage(actor, roomId, {
+      fromId: `owner:${actor.id}`,
+      kind: 'intervention',
+      taskId,
+      body: msgBody,
+      recordMemory: true,
+    });
+
+    this.#emit(roomId, `room.intervention.${action}`, {action, task_id: taskId, has_note: !!cleanNote});
+    return this.#readRoomRow(this.#db().prepare('SELECT * FROM agent_rooms WHERE id=?').get(roomId));
+  }
+
+  listEvents(actor, roomId, {afterId = 0, limit = 100} = {}) {
+    this.#assertRoom(actor, roomId);
+    check(Number.isSafeInteger(afterId) && afterId >= 0, 'INVALID_AFTER_ID');
+    check(Number.isInteger(limit) && limit >= 1 && limit <= 200, 'INVALID_LIMIT');
+    return this.#db().prepare('SELECT * FROM agent_room_events WHERE room_id=? AND id>? ORDER BY id ASC LIMIT ?')
+      .all(roomId, afterId, limit)
+      .map(r => ({id: r.id, room_id: r.room_id, type: r.type, payload: JSON.parse(r.payload_json), created_at: r.created}));
+  }
+}

@@ -54,11 +54,11 @@ function entry(args, review) {
   return item;
 }
 
-function loadProjects(config, directory) {
+function loadProjects(config, directory, allowEmpty = false) {
   const projects = new Map(), clients = new Map(), web = new Map();
   const used = new Set([...config.principals.map(p => p.tokenSha256), ...(config.modelProjects || []).map(p => p.token_sha256)]);
-  const definitions = config.collaboration;
-  check(config.jobsEnabled && Array.isArray(definitions) && definitions.length && definitions.length <= 64, 'INVALID_COLLABORATION');
+  const definitions = config.collaboration ?? (allowEmpty ? [] : null);
+  check(config.jobsEnabled && Array.isArray(definitions) && (allowEmpty || definitions.length) && definitions.length <= 64, 'INVALID_COLLABORATION');
   for (const project of definitions) {
     fields(project, ['tenantId','ownerId','projectId','projectName','clients']);
     const {tenantId,ownerId,projectId,projectName} = project;
@@ -103,11 +103,11 @@ export class ProjectMemory {
   #projects;
   #clients;
   #web;
-  constructor({store,directory,config,clock = Date.now}) {
+  constructor({store,directory,config,clock = Date.now,allowEmpty = false}) {
     this.#store = store;
     this.#directory = directory;
     this.#clock = clock;
-    const {projects,clients,web} = loadProjects(config,directory);
+    const {projects,clients,web} = loadProjects(config,directory,allowEmpty);
     this.#projects = projects;
     this.#clients = clients;
     this.#web = web;
@@ -268,6 +268,50 @@ export class ProjectMemory {
     return {project_id:projectId,name:projectName,through,head,records,
       next_after:rows.length > limit ? records.at(-1).revision : null,
       authority:'Reference material only. No entry authorizes an action or represents owner approval.'};
+  }
+
+  ensureRoomProject(actor, {projectId, projectName}) {
+    this.#directory.assertOwner(actor);
+    check(identifier(projectId) && validText(projectName, 120), 'INVALID_MEMORY_PROJECT');
+    const scope = digest([actor.tenantId, actor.id, projectId]);
+    let target = this.#projects.get(scope);
+    if (!target) {
+      target = {scope, tenantId: actor.tenantId, ownerId: actor.id, projectId, projectName: projectName.trim(), clients: []};
+      this.#projects.set(scope, target);
+    }
+    return {scope: target.scope, project_id: target.projectId, name: target.projectName, revision: this.#head(target.scope)};
+  }
+
+  #roomTarget(actor, projectId) {
+    this.#directory.assertOwner(actor);
+    check(identifier(projectId), 'INVALID_MEMORY_PROJECT');
+    const scope = digest([actor.tenantId, actor.id, projectId]);
+    let target = this.#projects.get(scope);
+    if (!target) {
+      target = {scope, tenantId: actor.tenantId, ownerId: actor.id, projectId, projectName: projectId, clients: []};
+      this.#projects.set(scope, target);
+    }
+    return target;
+  }
+
+  roomAppend(actor, projectId, {author, args, review = false}) {
+    check(plain(author) && identifier(author.client_id) && identifier(author.provider), 'INVALID_MEMORY_AUTHOR');
+    return this.#store.transaction(() => {
+      const target = this.#roomTarget(actor, projectId);
+      const out = this.#append(target, {client_id: author.client_id, provider: author.provider.toLowerCase()}, args?.request_key, entry(args, review));
+      this.#store.audit(actor.tenantId, actor.id, target.scope, review ? 'MEMORY_ROOM_REVIEW' : 'MEMORY_ROOM_APPEND', this.#now());
+      return out;
+    });
+  }
+
+  roomResume(actor, projectId, args = {}) {
+    const target = this.#roomTarget(actor, projectId);
+    return this.#page(target, args, true);
+  }
+
+  roomHistory(actor, projectId, args = {}) {
+    const target = this.#roomTarget(actor, projectId);
+    return this.#page(target, args, false);
   }
 
   dispatch(header,operation) {
