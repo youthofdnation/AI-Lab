@@ -554,7 +554,7 @@ export class AntigravityAdapter {
     const args = [
       '--output-format', 'json',
       '--print-timeout', `${timeoutSec}s`,
-      '--mode', sandbox === 'workspace-write' ? 'accept-edits' : 'plan',
+      '--mode', sandbox === 'workspace-write' ? 'accept-edits' : 'auto',
     ];
     if (sandbox !== 'workspace-write') args.push('--sandbox');
     if (model) args.push('--model', model);
