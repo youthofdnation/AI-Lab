@@ -45,7 +45,7 @@ function html(content,status=200){
       'referrer-policy':'no-referrer','content-security-policy':"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}});
 }
 
-export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,formSecret,googleOwner=null,googleClient=null,transferIntents=null,directIssuer=null,memory=null,memoryOAuth=null,clock=()=>Date.now()}){
+export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,formSecret,googleOwner=null,googleClient=null,transferIntents=null,directIssuer=null,memory=null,memoryOAuth=null,agentRoomsEnabled=false,clock=()=>Date.now()}){
   const rpID=new URL(publicOrigin).hostname;
   if(!/^https:\/\//.test(publicOrigin)&&!/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(publicOrigin))throw Error('HTTPS_ORIGIN_REQUIRED');
   if(typeof formSecret!=='string'||Buffer.byteLength(formSecret)<48)throw Error('INVALID_FORM_SECRET');
@@ -549,7 +549,8 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       }
       if(memory&&s){
         const method=({password:'복구 암호',passkey:'패스키',google:'Google'})[s.method];
-        return html('<main><h1>공동 기억 권한센터</h1><p id="passkey-receipt" role="status" aria-atomic="true">로그인 완료 · '+escapeHtml(method)+' · '+escapeHtml(s.owner)+'</p>'+
+        const roomsBanner=agentRoomsEnabled?'<section><h2>AI 협업 작업방 (Agent Rooms)</h2><p>ChatGPT · Claude Code · Codex · Antigravity(Gemini)가 직접 소통하고 공동 기억을 공유하는 작업방입니다.</p><p><a href="/v2/rooms" style="display:inline-block;background:#367afa;color:#fff;padding:10px 16px;border-radius:8px;text-decoration:none;font-weight:600">Agent Rooms 열기</a></p></section>':'';
+        return html('<main><h1>공동 기억 권한센터</h1><p id="passkey-receipt" role="status" aria-atomic="true">로그인 완료 · '+escapeHtml(method)+' · '+escapeHtml(s.owner)+'</p>'+roomsBanner+
           '<details><summary>패스키 인증 방식 및 휴대전화 연결</summary>'+devicePicker+'</details>'+
           '<div id="notice" role="status" aria-atomic="true"></div><div id="center" data-memory="1"></div></main>');
       }

@@ -29,7 +29,28 @@ export const PARTICIPANT_STATES = ['INVITED', 'JOINED', 'ACTIVE', 'ERROR', 'QUOT
 export const ROOM_STATES = ['IDLE', 'RUNNING', 'PAUSED', 'AGGREGATING', 'COMPLETED', 'STOPPED', 'FAILED'];
 export const TASK_KINDS = ['research', 'implement', 'review', 'aggregate', 'custom'];
 export const TASK_STATES = ['PENDING', 'DISPATCHED', 'RUNNING', 'HANDED_OFF', 'COMPLETED', 'FAILED', 'CANCELLED', 'PAUSED'];
-export const MESSAGE_KINDS = ['chat', 'assignment', 'share_result', 'handoff', 'intervention', 'system', 'aggregation'];
+export const MESSAGE_KINDS = ['chat', 'assignment', 'question', 'answer', 'share_result', 'handoff', 'intervention', 'system', 'aggregation'];
+export const PROVIDER_ALIASES = Object.freeze({
+  'claude': 'claude-code',
+  'claude-code': 'claude-code',
+  'claude_code': 'claude-code',
+  'codex': 'codex',
+  'codex-cli': 'codex',
+  'antigravity': 'antigravity',
+  'antigravity-local': 'antigravity',
+  'agy': 'antigravity',
+  'gemini': 'antigravity',
+  'gemini-cli': 'antigravity',
+  'chatgpt': 'chatgpt-web',
+  'chatgpt-web': 'chatgpt-web',
+  'astra': 'chatgpt-web',
+  'claude-web': 'claude-web',
+  'mcp-external': 'mcp-external',
+});
+export function normalizeProvider(provider) {
+  if (typeof provider !== 'string') return '';
+  return PROVIDER_ALIASES[provider.trim().toLowerCase()] || provider.trim().toLowerCase();
+}
 export const HANDOFF_TRIGGERS = ['MANUAL_REQUEST', 'QUOTA_EXCEEDED', 'RATE_LIMITED', 'AUTH_ERROR', 'USER_INTERVENTION', 'CLAUDE_RATE_LIMIT'];
 export const SANDBOX_MODES = ['read-only', 'workspace-write'];
 export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -248,6 +269,17 @@ export class AgentRooms {
         created INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_agent_room_events_room ON agent_room_events(room_id, id);
+
+      CREATE TABLE IF NOT EXISTS agent_room_bridges (
+        worker_id TEXT PRIMARY KEY,
+        tenant TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        hostname TEXT NOT NULL,
+        providers_json TEXT NOT NULL DEFAULT '{}',
+        workspace_hints_json TEXT NOT NULL DEFAULT '[]',
+        last_seen INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_room_bridges_owner ON agent_room_bridges(tenant, owner, last_seen DESC);
     `);
   }
 
@@ -751,9 +783,9 @@ export class AgentRooms {
     });
 
     let memRev = null;
-    if (recordMemory || ['share_result', 'handoff', 'intervention', 'aggregation'].includes(kind)) {
+    if (recordMemory || ['question', 'answer', 'share_result', 'handoff', 'intervention', 'aggregation'].includes(kind)) {
       const sender = UUID.test(fromId) ? this.#db().prepare('SELECT provider FROM agent_room_participants WHERE id=?').get(fromId) : null;
-      const memKind = kind === 'intervention' ? 'instruction' : kind === 'aggregation' ? 'report' : kind === 'share_result' ? 'analysis' : 'progress';
+      const memKind = kind === 'intervention' ? 'instruction' : kind === 'aggregation' ? 'report' : ['share_result', 'answer'].includes(kind) ? 'analysis' : 'progress';
       const extra = memKind === 'report'
         ? {artifact_id: `room-msg-${seq}`, version: `v${seq}`, sha256: sha(cleanBody)}
         : {};
@@ -981,5 +1013,247 @@ export class AgentRooms {
     return this.#db().prepare('SELECT * FROM agent_room_events WHERE room_id=? AND id>? ORDER BY id ASC LIMIT ?')
       .all(roomId, afterId, limit)
       .map(r => ({id: r.id, room_id: r.room_id, type: r.type, payload: JSON.parse(r.payload_json), created_at: r.created}));
+  }
+
+  // --- Direct AI-to-AI Bridge & MCP helpers ---
+  findOrCreateProjectRoom(actor, {projectId, name = null, goal = null, workspacePath = null}) {
+    this.#directory.assertOwner(actor);
+    check(typeof projectId === 'string' && IDENT.test(projectId), 'INVALID_PROJECT_ID');
+    const existing = this.#db().prepare("SELECT * FROM agent_rooms WHERE tenant=? AND owner=? AND project_id=? AND state!='STOPPED' ORDER BY updated DESC LIMIT 1")
+      .get(actor.tenantId, actor.id, projectId);
+    if (existing) return this.#readRoomRow(existing);
+    return this.createRoom(actor, {
+      projectId,
+      name: name || `${projectId} AI 협업방`,
+      goal: goal || `${projectId} 프로젝트 AI 간 직접 지시·실행·질의응답 및 결과 공유`,
+      workspacePath,
+    });
+  }
+
+  findOrInviteParticipant(actor, roomId, {provider, displayName = null, role = 'specialist', model = '', sandbox = 'read-only'}) {
+    const norm = normalizeProvider(provider);
+    check(ROOM_PROVIDERS.includes(norm), 'UNSUPPORTED_PROVIDER');
+    this.#assertRoom(actor, roomId);
+    const existing = this.#db().prepare("SELECT * FROM agent_room_participants WHERE room_id=? AND provider=? AND invite_state!='REMOVED' ORDER BY created LIMIT 1")
+      .get(roomId, norm);
+    if (existing) return this.#readParticipantRow(existing);
+    const defaultNames = {
+      'claude-code': 'Claude Code',
+      'codex': 'Codex',
+      'antigravity': 'Antigravity (Gemini)',
+      'chatgpt-web': 'ChatGPT',
+      'claude-web': 'Claude Web',
+      'mcp-external': 'MCP External AI',
+    };
+    return this.inviteParticipant(actor, roomId, {
+      provider: norm,
+      displayName: displayName || defaultNames[norm] || norm,
+      role,
+      model,
+      sandbox,
+      autoJoin: true,
+    });
+  }
+
+  registerBridgeHeartbeat(actor, {workerId, hostname, providers = {}, workspaceHints = []}) {
+    this.#directory.assertOwner(actor);
+    check(typeof workerId === 'string' && IDENT.test(workerId), 'INVALID_WORKER_ID');
+    const cleanHost = safeText(hostname || workerId, 120, 'INVALID_HOSTNAME');
+    const now = this.#now();
+    this.#db().prepare(`INSERT INTO agent_room_bridges(worker_id,tenant,owner,hostname,providers_json,workspace_hints_json,last_seen)
+      VALUES(?,?,?,?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET
+      hostname=excluded.hostname, providers_json=excluded.providers_json,
+      workspace_hints_json=excluded.workspace_hints_json, last_seen=excluded.last_seen`)
+      .run(workerId, actor.tenantId, actor.id, cleanHost, JSON.stringify(providers || {}), JSON.stringify((workspaceHints || []).slice(0, 20)), now);
+    return {worker_id: workerId, hostname: cleanHost, last_seen: now};
+  }
+
+  listBridgeWorkers(actor, {maxAgeSeconds = 60} = {}) {
+    this.#directory.assertOwner(actor);
+    const now = this.#now();
+    const rows = this.#db().prepare('SELECT * FROM agent_room_bridges WHERE tenant=? AND owner=? ORDER BY last_seen DESC LIMIT 20')
+      .all(actor.tenantId, actor.id);
+    return rows.map(r => ({
+      worker_id: r.worker_id,
+      hostname: r.hostname,
+      online: (now - r.last_seen) <= maxAgeSeconds,
+      age_seconds: Math.max(0, now - r.last_seen),
+      last_seen: r.last_seen,
+      providers: JSON.parse(r.providers_json || '{}'),
+      workspace_hints: JSON.parse(r.workspace_hints_json || '[]'),
+    }));
+  }
+
+  /**
+   * Atomically claims the oldest eligible PENDING task assigned to one of `providers`
+   * for execution by a connected local PC CLI bridge daemon (outbound-only).
+   */
+  claimNextPendingTask(actor, {workerId, providers = [], projectId = null}) {
+    this.#directory.assertOwner(actor);
+    check(typeof workerId === 'string' && IDENT.test(workerId), 'INVALID_WORKER_ID');
+    const allowed = new Set((providers || []).map(normalizeProvider).filter(p => ROOM_PROVIDERS.includes(p)));
+    if (!allowed.size) return null;
+
+    const claimed = this.#store.transaction(() => {
+      const now = this.#now();
+      const rows = this.#db().prepare(`
+        SELECT t.*, p.provider AS p_provider, p.display_name AS p_name, p.role AS p_role,
+               p.model AS p_model, p.effort AS p_effort, p.sandbox AS p_sandbox,
+               r.project_id AS r_project_id, r.state AS r_state
+        FROM agent_room_tasks t
+        JOIN agent_rooms r ON r.id = t.room_id
+        JOIN agent_room_participants p ON p.id = t.assignee_id
+        WHERE r.tenant = ? AND r.owner = ? AND r.state NOT IN ('PAUSED', 'STOPPED')
+          AND t.state = 'PENDING' AND (? IS NULL OR r.project_id = ?)
+        ORDER BY t.wave ASC, t.created ASC LIMIT 40
+      `).all(actor.tenantId, actor.id, projectId || null, projectId || null);
+
+      for (const row of rows) {
+        if (!allowed.has(row.p_provider)) continue;
+        const deps = JSON.parse(row.depends_on_json || '[]');
+        if (deps.length) {
+          const doneCount = this.#db().prepare(`SELECT COUNT(*) AS n FROM agent_room_tasks WHERE room_id=? AND state='COMPLETED' AND id IN (${deps.map(() => '?').join(',')})`)
+            .get(row.room_id, ...deps).n;
+          if (doneCount < deps.length) continue;
+        }
+        const upd = this.#db().prepare("UPDATE agent_room_tasks SET state='RUNNING', progress_pct=10, progress_stage=?, started=?, updated=? WHERE id=? AND state='PENDING'")
+          .run(`BRIDGE_CLAIMED_${row.p_provider.toUpperCase()}`, now, now, row.id);
+        if (upd.changes !== 1) continue;
+        this.#db().prepare("UPDATE agent_rooms SET state='RUNNING', updated=? WHERE id=?").run(now, row.room_id);
+        this.#db().prepare("UPDATE agent_room_participants SET invite_state='ACTIVE', health_code='OK', health_message=?, last_seen=? WHERE id=?")
+          .run(`로컬 브리지(${workerId}) 실행 중: ${row.title}`.slice(0, 200), now, row.assignee_id);
+        this.#store.audit(actor.tenantId, actor.id, row.id, 'AGENT_ROOM_BRIDGE_CLAIMED', now);
+        return {roomId: row.room_id, taskId: row.id, participantId: row.assignee_id};
+      }
+      return null;
+    });
+
+    if (!claimed) return null;
+    const room = this.getRoom(actor, claimed.roomId, {includeArtifactContent: false});
+    const task = room.tasks.find(t => t.task_id === claimed.taskId);
+    const participant = room.participants.find(p => p.participant_id === claimed.participantId);
+    this.#emit(claimed.roomId, 'task.progress', {
+      task_id: task.task_id,
+      title: task.title,
+      state: 'RUNNING',
+      progress_pct: 10,
+      progress_stage: task.progress_stage,
+      worker_id: workerId,
+    });
+    return {room, task, participant};
+  }
+
+  bridgeProgress(actor, roomId, taskId, {workerId, progressPct = null, progressStage = null}) {
+    const room = this.#assertRoom(actor, roomId);
+    check(typeof taskId === 'string' && UUID.test(taskId), 'TASK_NOT_FOUND');
+    const row = this.#db().prepare('SELECT * FROM agent_room_tasks WHERE id=? AND room_id=?').get(taskId, roomId);
+    check(row, 'TASK_NOT_FOUND');
+    const cancelled = row.state === 'CANCELLED' || room.state === 'STOPPED';
+    if (cancelled) return {cancel: true, state: row.state, room_state: room.state};
+    if (row.state === 'RUNNING' && (progressPct !== null || progressStage !== null)) {
+      this.updateTaskProgress(actor, roomId, taskId, {
+        progressPct: progressPct ?? row.progress_pct,
+        progressStage: progressStage ?? row.progress_stage,
+      });
+    }
+    return {cancel: false, state: row.state, room_state: room.state, worker_id: workerId};
+  }
+
+  bridgeComplete(actor, roomId, taskId, {workerId, ok, text = '', summary = '', modelUsed = '', durationMs = 0, errorCode = null, errorDetail = null, artifactKey = null, artifactTitle = null}) {
+    const room = this.getRoom(actor, roomId, {includeArtifactContent: false});
+    const task = room.tasks.find(t => t.task_id === taskId);
+    check(task, 'TASK_NOT_FOUND');
+    const participant = room.participants.find(p => p.participant_id === task.assignee_id);
+    if (task.state === 'CANCELLED' || room.state === 'STOPPED') {
+      if (participant) {
+        this.setParticipantHealth(actor, roomId, participant.participant_id, {inviteState: 'JOINED', healthCode: 'OK', healthMessage: '작업 중단됨'});
+      }
+      return {task, skipped_cancelled: true};
+    }
+
+    if (!ok) {
+      const code = errorCode || 'EXECUTION_FAILED';
+      const detail = errorDetail || '로컬 AI 브리지 실행 실패';
+      const pState = (code === 'QUOTA_EXCEEDED' || code === 'RATE_LIMITED') ? 'QUOTA_LIMITED' : code === 'AUTH_ERROR' ? 'AUTH_ERROR' : 'ERROR';
+      if (participant) {
+        this.setParticipantHealth(actor, roomId, participant.participant_id, {inviteState: pState, healthCode: code, healthMessage: detail});
+      }
+      const failed = this.updateTaskProgress(actor, roomId, taskId, {
+        state: 'FAILED',
+        progressPct: 100,
+        progressStage: `FAILED_${code}`,
+        errorCode: code,
+        errorDetail: detail,
+        result: {ok: false, errorCode: code, errorDetail: detail, workerId, durationMs},
+      });
+      this.postMessage(actor, roomId, {
+        fromId: participant?.participant_id || `bridge:${workerId}`,
+        kind: 'system',
+        taskId,
+        body: `[${participant?.display_name || 'AI'} 오류: ${code}] ${task.title} — ${detail}`,
+        recordMemory: true,
+      });
+      this.#refreshRoomCompletionState(actor, roomId);
+      return {task: failed, artifact: null};
+    }
+
+    const cleanOut = String(text || summary || '(응답 없음)').replace(new RegExp(SENSITIVE.source, 'gi'), '[REDACTED]');
+    const cleanSummary = String(summary || cleanOut).replace(new RegExp(SENSITIVE.source, 'gi'), '[REDACTED]').slice(0, 1200);
+    const key = artifactKey || `${task.kind}-${(participant?.provider || 'ai').replace(/[^a-z0-9-]/gi, '')}-${taskId.slice(0, 6)}`;
+    const art = this.publishArtifact(actor, roomId, {
+      artifactKey: key,
+      title: artifactTitle || `${task.title} (${participant?.display_name || 'AI'})`,
+      content: cleanOut.slice(0, 240000),
+      summary: cleanSummary,
+      mimeType: 'text/markdown',
+      authorId: participant?.participant_id || `bridge:${workerId}`,
+      taskId,
+    });
+    const completed = this.updateTaskProgress(actor, roomId, taskId, {
+      state: 'COMPLETED',
+      progressPct: 100,
+      progressStage: 'COMPLETED',
+      result: {
+        ok: true,
+        summary: cleanSummary,
+        text: cleanOut.slice(0, 32000),
+        modelUsed: modelUsed || participant?.model || '',
+        durationMs,
+        workerId,
+        artifactKey: art.artifact_key,
+        artifactVersion: art.version,
+        artifactSha256: art.sha256,
+      },
+    });
+    if (participant) {
+      this.setParticipantHealth(actor, roomId, participant.participant_id, {
+        inviteState: 'JOINED',
+        healthCode: 'OK',
+        healthMessage: `완료 (${art.artifact_key} v${art.version})`,
+      });
+    }
+    const isAnswer = task.title.startsWith('[질문 응답]') || task.title.startsWith('[Q&A]');
+    const msgKind = task.kind === 'aggregate' ? 'aggregation' : isAnswer ? 'answer' : 'share_result';
+    this.postMessage(actor, roomId, {
+      fromId: participant?.participant_id || `bridge:${workerId}`,
+      kind: msgKind,
+      taskId,
+      artifactId: art.artifact_id,
+      artifactVersion: art.version,
+      body: `[${participant?.display_name || 'AI'} · ${art.artifact_key} v${art.version}] ${cleanSummary}`,
+      recordMemory: true,
+    });
+    this.#refreshRoomCompletionState(actor, roomId);
+    return {task: completed, artifact: art};
+  }
+
+  #refreshRoomCompletionState(actor, roomId) {
+    const room = this.getRoom(actor, roomId, {includeArtifactContent: false});
+    if (['PAUSED', 'STOPPED'].includes(room.state)) return;
+    const activeCount = room.tasks.filter(t => ['PENDING', 'DISPATCHED', 'RUNNING'].includes(t.state)).length;
+    if (activeCount === 0 && room.tasks.length > 0) {
+      const anyCompleted = room.tasks.some(t => t.state === 'COMPLETED');
+      this.setRoomState(actor, roomId, anyCompleted ? 'COMPLETED' : 'FAILED');
+    }
   }
 }

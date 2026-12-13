@@ -314,6 +314,23 @@ export class ProjectMemory {
     return this.#page(target, args, false);
   }
 
+  authenticateClient(header) {
+    const token = /^Bearer ([A-Za-z0-9_-]{40,256})$/.exec(header || '');
+    check(token, 'ACCESS_DENIED');
+    const key = sha(token[1]);
+    let client = this.#clients.get(key);
+    if (!client && this.hasWebClients) {
+      const row = this.#store.db.prepare(`SELECT t.client FROM memory_tokens t JOIN memory_grants g
+        ON g.id=t.client AND g.generation=t.generation WHERE t.sha=? AND t.type='access' AND t.expires>?`).get(key, this.#now());
+      if (row) client = [...this.#web.values()].find(c => c.id === row.client);
+    }
+    check(client, 'ACCESS_DENIED');
+    check(this.#grant(client.id).expires > this.#now(), 'ACCESS_DENIED');
+    const {target, clientId, provider, permissions} = client;
+    const actor = this.#directory.ownerFromVerifiedSession(target.tenantId, target.ownerId);
+    return {actor, target, clientId, provider, permissions};
+  }
+
   dispatch(header,operation) {
     const token = /^Bearer ([A-Za-z0-9_-]{40,256})$/.exec(header || '');
     check(token,'ACCESS_DENIED');

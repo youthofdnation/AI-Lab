@@ -113,25 +113,33 @@ function uiHtml() {
   });
 }
 
-export function createAgentRoomsHandler({store, directory, rooms, runner, publicOrigin, clock = () => Date.now()}) {
+export function createAgentRoomsHandler({store, directory, rooms, runner, memory = null, publicOrigin, clock = () => Date.now()}) {
   const rpID = new URL(publicOrigin).hostname;
   const authStore = new OwnerCenterStore({store, clock, rpID});
   const sameOrigin = req => req.headers.get('origin') === publicOrigin
     || (req.headers.get('origin') === 'null' && req.headers.get('sec-fetch-site') === 'same-origin');
 
-  function authenticate(request) {
+  function authenticate(request, {allowMemoryClient = false} = {}) {
     const authHeader = request.headers.get('authorization');
     if (authHeader) {
       try {
         const actor = directory.authenticate(authHeader);
-        if (actor.kind === 'owner') return {actor, via: 'bearer'};
+        if (actor.kind === 'owner') return {actor, via: 'bearer', scopedProjectId: null};
       } catch { /* fall through */ }
+      if (allowMemoryClient && memory) {
+        try {
+          const client = memory.authenticateClient(authHeader);
+          if (client.permissions.includes('append')) {
+            return {actor: client.actor, via: 'memory-bearer', scopedProjectId: client.target.projectId, client};
+          }
+        } catch { /* fall through */ }
+      }
       return null;
     }
     const s = authStore.session(cookie(request, '__Host-rian_owner'));
     if (!s) return null;
     try {
-      return {actor: directory.ownerFromVerifiedSession(s.tenant, s.owner), via: 'cookie', session: s};
+      return {actor: directory.ownerFromVerifiedSession(s.tenant, s.owner), via: 'cookie', session: s, scopedProjectId: null};
     } catch {
       return null;
     }
@@ -149,7 +157,8 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, public
       });
     }
 
-    const auth = authenticate(request);
+    const isBridgePath = path.startsWith('/v2/rooms/api/bridge/');
+    const auth = authenticate(request, {allowMemoryClient: isBridgePath});
     if (method === 'GET' && path === '/v2/rooms') {
       if (!auth) {
         return new Response(null, {status: 303, headers: {location: '/v2/permissions', 'cache-control': 'no-store'}});
@@ -164,8 +173,67 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, public
 
     const {actor} = auth;
     try {
+      if (method === 'POST' && path === '/v2/rooms/api/bridge/heartbeat') {
+        const body = await readJson(request);
+        const hb = rooms.registerBridgeHeartbeat(actor, {
+          workerId: body.worker_id,
+          hostname: body.hostname,
+          providers: body.providers || {},
+          workspaceHints: body.workspace_hints || [],
+        });
+        return json({ok: true, bridge: hb});
+      }
+      if (method === 'POST' && path === '/v2/rooms/api/bridge/claim') {
+        const body = await readJson(request);
+        const claimed = rooms.claimNextPendingTask(actor, {
+          workerId: body.worker_id,
+          providers: body.providers || [],
+          projectId: auth.scopedProjectId || body.project_id || null,
+        });
+        return json({claimed});
+      }
+      if (method === 'POST' && path === '/v2/rooms/api/bridge/progress') {
+        const body = await readJson(request);
+        const out = rooms.bridgeProgress(actor, body.room_id, body.task_id, {
+          workerId: body.worker_id,
+          progressPct: body.progress_pct ?? null,
+          progressStage: body.progress_stage ?? null,
+        });
+        return json(out);
+      }
+      if (method === 'POST' && path === '/v2/rooms/api/bridge/complete') {
+        const body = await readJson(request);
+        const out = rooms.bridgeComplete(actor, body.room_id, body.task_id, {
+          workerId: body.worker_id,
+          ok: body.ok === true,
+          text: body.text || '',
+          summary: body.summary || '',
+          modelUsed: body.model_used || '',
+          durationMs: Number(body.duration_ms || 0),
+          errorCode: body.error_code || null,
+          errorDetail: body.error_detail || null,
+          artifactKey: body.artifact_key || null,
+          artifactTitle: body.artifact_title || null,
+        });
+        return json(out);
+      }
       if (method === 'GET' && path === '/v2/rooms/api/providers') {
-        return json({providers: probeAllAdapters(runner.adapters)});
+        const providers = probeAllAdapters(runner.adapters);
+        const bridges = rooms.listBridgeWorkers(actor);
+        for (const b of bridges.filter(x => x.online)) {
+          for (const [k, info] of Object.entries(b.providers || {})) {
+            if (info && info.authOk) {
+              providers[k] = {
+                ...(providers[k] || {provider: k}),
+                ...info,
+                viaBridge: b.hostname,
+                healthCode: 'OK',
+                message: `${info.message || k} (로컬 브리지: ${b.hostname})`,
+              };
+            }
+          }
+        }
+        return json({providers, bridges});
       }
       if (method === 'GET' && path === '/v2/rooms/api/rooms') {
         const projectId = url.searchParams.get('project_id') || null;

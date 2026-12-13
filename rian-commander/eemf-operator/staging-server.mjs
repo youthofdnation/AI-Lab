@@ -118,7 +118,7 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
   if(config.artifactsEnabled||config.jobsEnabled)directory=new TenantDirectory({principals:config.principals,devices:config.devices});
   const memory=(config.collaboration||config.agentRoomsEnabled) ? new ProjectMemory({store,directory,config,clock,allowEmpty:config.agentRoomsEnabled===true}) : null;
   const memoryOAuth=memory?.hasWebClients ? createMemoryOAuth({memory,store,clock,publicOrigin:config.publicOrigin}) : null;
-  const collaboration=memory ? memoryHandler(memory,config.publicOrigin,memoryOAuth) : null;
+  let collaboration=null;
   if(config.artifactsEnabled){
     const maxBytes=config.transferEnabled?(config.transferMaxBytes??ARTIFACT_MAX_BYTES):ARTIFACT_MAX_BYTES;
     const approval=new OwnerTransferApproval(config.artifactApprovalSecret,{maxBytes});
@@ -138,15 +138,16 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     jobs=new LongJobQueue({directory,store,kinds:new LongJobKinds({allowStorageInventory:config.allowStorageInventory===true,allowDiagnostics:config.allowDiagnostics===true,allowMailReviewTools:config.allowMailReviewTools===true}),clock,deviceKinds});
     recovery=jobs.recoverAfterRestart();
     jobHandler=createLongJobHandler({directory,queue:jobs,approvers:config.approvers,publicOrigin:config.publicOrigin,formSecret:config.formSecret,clock});
-    ownerCenter=createOwnerCenter({store,queue:jobs,directory,memory,memoryOAuth,approvers:config.approvers,publicOrigin:config.publicOrigin,
+    ownerCenter=createOwnerCenter({store,queue:jobs,directory,memory,memoryOAuth,agentRoomsEnabled:config.agentRoomsEnabled===true,approvers:config.approvers,publicOrigin:config.publicOrigin,
       formSecret:config.formSecret,googleOwner:config.googleOwner,directIssuer:config.directIssuer,
       transferIntents:intents&&direct?combinedTransferIntents(intents,direct):(direct||intents),clock});
     if(config.agentRoomsEnabled){
       agentRooms=new AgentRooms({store,directory,memory,clock});
       agentRoomRunner=new AgentRoomRunner({rooms:agentRooms,adapters:roomAdapters});
-      agentRoomsHandler=createAgentRoomsHandler({store,directory,rooms:agentRooms,runner:agentRoomRunner,publicOrigin:config.publicOrigin,clock});
+      agentRoomsHandler=createAgentRoomsHandler({store,directory,rooms:agentRooms,runner:agentRoomRunner,memory,publicOrigin:config.publicOrigin,clock});
     }
   }
+  collaboration=memory ? memoryHandler(memory,config.publicOrigin,memoryOAuth,agentRooms ? {rooms:agentRooms,runner:agentRoomRunner,clock} : null) : null;
   const reaper=jobs?setInterval(()=>{try{jobs.reap();store.sweep(Math.floor(clock()/1000));}catch{log('RIAN_STAGING_REAP_FAILED');}},5000):null;
   reaper?.unref?.();
   const server=createServer(async(req,res)=>{
@@ -200,6 +201,6 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
   });
   server.on('close',()=>{if(reaper)clearInterval(reaper);});
   return {server,jobs,recovery,transferIntents:intents,directTransferControl:direct,transferDirectory:transferHandler?directory:null,
-    agentRooms,agentRoomRunner,memory,
+    agentRooms,agentRoomRunner,memory,directory,
     artifactsEnabled:!!artifactHandler,jobsEnabled:!!jobHandler,transferEnabled:!!transferHandler,agentRoomsEnabled:!!agentRoomsHandler};
 }

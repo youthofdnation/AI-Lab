@@ -379,3 +379,103 @@ test('Quota/auth errors surface clearly and automatically hand off task to anoth
     await env.close();
   }
 });
+
+test('Direct AI-to-AI MCP (/v2/collaboration/mcp) dispatches to local bridge and returns result without copy-paste', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rian-rooms-mcp-'));
+  const ownerAToken = randomBytes(40).toString('base64url');
+  const ownerBToken = randomBytes(40).toString('base64url');
+  const chatgptToken = randomBytes(40).toString('base64url');
+  const store = new StagingSqlite({filename: join(dir, 'stage.db'), encryptionKeyHex: randomBytes(32).toString('hex')});
+  const config = {
+    jobsEnabled: true,
+    artifactsEnabled: false,
+    agentRoomsEnabled: true,
+    publicOrigin: 'https://rooms-mcp.example.test',
+    formSecret: randomBytes(48).toString('hex'),
+    principals: [
+      {id: 'oa', tenantId: 'A', kind: 'owner', tokenSha256: sha(ownerAToken)},
+      {id: 'ob', tenantId: 'B', kind: 'owner', tokenSha256: sha(ownerBToken)},
+    ],
+    devices: [{id: 'pcA', tenantId: 'A'}, {id: 'pcB', tenantId: 'B'}],
+    approvers: [
+      {tenantId: 'A', ownerId: 'oa', ...hashApprovalPassword('owner-A-passphrase-123456')},
+      {tenantId: 'B', ownerId: 'ob', ...hashApprovalPassword('owner-B-passphrase-123456')},
+    ],
+    collaboration: [{
+      tenantId: 'A', ownerId: 'oa', projectId: 'proj-direct', projectName: 'Direct AI Comm',
+      clients: [{clientId: 'chatgpt-bridge', provider: 'chatgpt', tokenSha256: sha(chatgptToken), permissions: ['read', 'append', 'review'], minutes: 60}],
+    }],
+  };
+  const svc = createStagingService({store, config});
+  // Approve collaboration client grant using verified directory actor
+  const actorA = svc.directory.authenticate(`Bearer ${ownerAToken}`);
+  const clientId = svc.memory.summary(actorA)[0].clients[0].id;
+  svc.memory.setGrant(actorA, clientId, svc.memory.approvalHash(actorA, clientId));
+
+  await new Promise(resolve => svc.server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${svc.server.address().port}`;
+  const mcp = async (method, params = {}) => {
+    const r = await fetch(`${base}/v2/collaboration/mcp`, {
+      method: 'POST',
+      headers: {authorization: `Bearer ${chatgptToken}`, 'content-type': 'application/json'},
+      body: JSON.stringify({jsonrpc: '2.0', id: 1, method, params}),
+    });
+    return r.json();
+  };
+  try {
+    const listed = await mcp('tools/list');
+    const names = listed.result.tools.map(t => t.name);
+    for (const reqTool of ['rian_v2_memory_resume', 'rian_v2_room_status', 'rian_v2_room_dispatch', 'rian_v2_room_message', 'rian_v2_room_handoff', 'rian_v2_room_artifact']) {
+      assert.ok(names.includes(reqTool), `missing tool ${reqTool}`);
+    }
+    // 1. Local bridge registers heartbeat
+    const hb = await fetch(`${base}/v2/rooms/api/bridge/heartbeat`, {
+      method: 'POST',
+      headers: {authorization: `Bearer ${ownerAToken}`, 'content-type': 'application/json'},
+      body: JSON.stringify({worker_id: 'pc-eem', hostname: 'DESKTOP-EEMFO3L', providers: {'claude-code': {installed: true, authOk: true, version: '2.1.325'}}}),
+    });
+    assert.equal(hb.status, 200);
+
+    // 2. ChatGPT directly dispatches task to Claude Code via MCP
+    const dispatched = (await mcp('tools/call', {
+      name: 'rian_v2_room_dispatch',
+      arguments: {target_provider: 'claude-code', title: '직접 통신 테스트', prompt: '모듈 상태를 점검해 보고하세요', kind: 'research'},
+    })).result.structuredContent;
+    assert.equal(dispatched.target_provider, 'claude-code');
+    assert.equal(dispatched.local_bridge_online, true);
+    assert.equal(dispatched.state, 'PENDING');
+
+    // 3. Local bridge claims & completes task
+    const claimed = (await (await fetch(`${base}/v2/rooms/api/bridge/claim`, {
+      method: 'POST',
+      headers: {authorization: `Bearer ${ownerAToken}`, 'content-type': 'application/json'},
+      body: JSON.stringify({worker_id: 'pc-eem', providers: ['claude-code']}),
+    })).json()).claimed;
+    assert.equal(claimed.task.task_id, dispatched.task_id);
+    const done = await fetch(`${base}/v2/rooms/api/bridge/complete`, {
+      method: 'POST',
+      headers: {authorization: `Bearer ${ownerAToken}`, 'content-type': 'application/json'},
+      body: JSON.stringify({
+        worker_id: 'pc-eem', room_id: dispatched.room_id, task_id: dispatched.task_id,
+        ok: true, text: 'Claude Code 실제 점검 완료: 모든 경계 정상.', summary: '점검 완료',
+      }),
+    });
+    assert.equal(done.status, 200);
+
+    // 4. ChatGPT reads result + ProjectMemory directly via MCP without any copy-paste!
+    const status = (await mcp('tools/call', {
+      name: 'rian_v2_room_status',
+      arguments: {room_id: dispatched.room_id},
+    })).result.structuredContent;
+    assert.equal(status.state, 'COMPLETED');
+    assert.match(status.tasks[0].result_text, /Claude Code 실제 점검 완료/);
+    assert.ok(status.memory_head_revision >= 3, 'ProjectMemory automatically updated');
+
+    const mem = (await mcp('tools/call', {name: 'rian_v2_memory_resume', arguments: {}})).result.structuredContent;
+    assert.ok(mem.records.length >= 2, 'Shared ProjectMemory carries room updates');
+  } finally {
+    await new Promise(resolve => svc.server.close(resolve));
+    store.close();
+    rmSync(dir, {recursive: true, force: true});
+  }
+});
