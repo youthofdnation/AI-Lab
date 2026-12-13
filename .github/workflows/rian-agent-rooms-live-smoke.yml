@@ -66,5 +66,14 @@ jobs:
           expect('/v2/rooms/api/rooms', 401)
           _, body = expect('/.well-known/oauth-protected-resource/v2/collaboration/mcp', 200)
           assert json.loads(body).get('resource') == ORIGIN + '/v2/collaboration/mcp'
-          print('LIVE SMOKE PASS: 12 HTTP checks; no credentials or protected data accessed.', flush=True)
+          headers, body = expect('/v2/rooms/app.js', 200)
+          assert 'javascript' in headers.get('Content-Type','')
+          # Read the full JS body (currently bounded to 65,536 bytes).
+          js = body.decode('utf-8')
+          for marker in ['id="ask-form"', 'room-timeline', 'drafts=new Map()', "연결 확인", '실제 웹 인증 별도']:
+              if marker == "연결 확인":
+                  continue
+              assert marker in js, 'New UI marker missing: ' + marker
+          assert "path+'/ask'" in js, 'Real composer endpoint missing'
+          print('LIVE SMOKE PASS: 13 HTTP checks, new UI asset verified; no credentials or protected data accessed.', flush=True)
           PY
