@@ -41,62 +41,34 @@ function uiHtml() {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>RIAN Commander — Agent Rooms</title>
+<title>RIAN — AI 협업</title>
 <style>
-  body{margin:0;background:#0b1423;color:#edf3ff;font:15px/1.5 system-ui,-apple-system,sans-serif}
-  header{background:#122036;border-bottom:1px solid #2b4160;padding:16px 24px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
-  header h1{margin:0;font-size:19px}
-  header a{color:#8cc4ff;text-decoration:none;font-size:14px}
-  main{max-width:1240px;margin:20px auto;padding:0 20px 48px}
-  .grid{display:grid;grid-template-columns:320px 1fr;gap:18px;align-items:start}
-  @media(max-width:900px){.grid{grid-template-columns:1fr}}
-  section,article{background:#15253c;border:1px solid #2d4464;border-radius:12px;padding:16px;margin-bottom:16px}
-  h2,h3{margin:0 0 10px;font-size:16px}
-  input,select,textarea,button{font:inherit;border-radius:8px;padding:8px 10px}
-  input,select,textarea{background:#0b1423;color:#edf3ff;border:1px solid #355072;width:100%;box-sizing:border-box;margin:4px 0 10px}
-  button{background:#2d6ef6;color:#fff;border:0;cursor:pointer;font-weight:600;margin:3px 4px 3px 0}
-  button.secondary{background:#283c58}
-  button.danger{background:#c53b4a}
-  button.warn{background:#b86b14}
-  .badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600;background:#243855;color:#cfe0ff;margin-right:4px}
-  .badge.ok{background:#154234;color:#8ff2c0}
-  .badge.quota{background:#523414;color:#ffd08a}
-  .badge.auth{background:#561d29;color:#ff9dad}
-  .badge.running{background:#1b3b6f;color:#8cc4ff}
-  .list-item{border:1px solid #2a405e;border-radius:8px;padding:10px;margin:8px 0;background:#101d31}
-  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-  .progress{height:7px;background:#0b1423;border-radius:999px;overflow:hidden;margin:6px 0}
-  .progress>div{height:100%;background:#3b82f6;transition:width .25s}
-  pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0b1423;border:1px solid #273c58;border-radius:8px;padding:10px;max-height:280px;overflow:auto;font-size:13px}
-  .muted{color:#9ab0cb;font-size:13px}
-  #notice{min-height:20px;margin-bottom:10px;color:#8ff2c0}
+:root{color-scheme:light;--ink:#17212e;--muted:#596778;--line:#e3e8ed;--surface:#fff;--bg:#f6f8fa;--accent:#216657;--focus:#258d79;--radius:12px;font:15px/1.6 "Pretendard","Noto Sans KR","Malgun Gothic",system-ui,sans-serif}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink)}button,input,select,textarea{font:inherit}button,a,summary,input,select,textarea{touch-action:manipulation}button:focus-visible,a:focus-visible,summary:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{outline:3px solid #4da995;outline-offset:2px}a{color:var(--accent);text-decoration:none}button{border:1px solid transparent;border-radius:8px;padding:9px 13px;background:var(--accent);color:#fff;cursor:pointer;font-weight:600}button:hover{filter:brightness(.95)}button:disabled{opacity:.52;cursor:not-allowed}button.secondary{background:#fff;color:var(--ink);border-color:#d8e0e7}button.danger{background:#fff;color:#a52535;border-color:#e7b5bb}button.warn{background:#fff;color:#805115;border-color:#e3cfad}input,select,textarea{width:100%;border:1px solid #d2dae1;border-radius:8px;background:#fff;color:var(--ink);padding:10px 11px}textarea{resize:vertical;min-height:74px}label{display:block;font-size:13px;font-weight:600;color:var(--muted);margin:12px 0 4px}label input,label select,label textarea{display:block;margin-top:5px;font-weight:400;color:var(--ink)}h1,h2,h3,p{margin:0}h1{font-size:18px;letter-spacing:-.4px}h2{font-size:23px;line-height:1.4;letter-spacing:-.6px}h3{font-size:14px}small,.muted{font-size:12px;color:var(--muted)}.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.stack{display:grid;gap:10px}.app-header{height:66px;padding:0 26px;display:flex;align-items:center;justify-content:space-between;background:#fff;border-bottom:1px solid var(--line)}.brand{display:flex;align-items:center;gap:11px}.mark{display:grid;place-items:center;width:34px;height:34px;background:#183f35;color:white;font-size:17px;font-weight:700;border-radius:10px}.app-header nav{font-size:13px}.layout{max-width:1800px;margin:auto;display:grid;grid-template-columns:254px minmax(0,1fr);min-height:calc(100dvh - 66px)}.sidebar{padding:22px 14px;border-right:1px solid var(--line);background:#f8fafb}.side-title{display:flex;justify-content:space-between;align-items:center;margin:0 5px 14px}.side-title h2{font-size:15px}.create-box{margin-bottom:18px;padding:0 3px}.create-box summary{list-style:none;cursor:pointer;text-align:center;color:#fff;background:var(--accent);border-radius:8px;font-weight:600;padding:10px}.create-box[open] summary{background:#e3ece9;color:var(--accent)}.create-box form{padding:12px 4px}.create-box form button{width:100%;margin-top:8px}.room-link{width:100%;text-align:left;background:transparent;color:var(--ink);font-weight:400;display:block;padding:12px 10px;margin:3px 0;border:1px solid transparent;overflow-wrap:anywhere}.room-link strong{font-size:14px;display:block;margin-bottom:5px}.room-link:hover{background:#edf1f3}.room-link[aria-current=true]{background:#e7f1ee;border-color:#c5ddd6;color:#174c3f}.room-link small{display:block;font-size:12px}.workspace{min-width:0;padding:24px 28px 32px}.connection-bar{padding:12px 14px;border:1px solid var(--line);background:#fff;border-radius:10px;margin-bottom:18px}.connection-bar summary{display:flex;justify-content:space-between;align-items:center;cursor:pointer;gap:12px;font-weight:600;font-size:13px}.provider-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:8px;margin-top:12px}.provider{border:1px solid var(--line);border-radius:9px;padding:9px;min-width:0}.provider strong{font-size:13px;display:block;overflow-wrap:anywhere}.provider small{display:block}.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#95a1ad;margin-right:5px;vertical-align:1px}.dot.ready{background:#28836b}.badge{display:inline-flex;align-items:center;border-radius:6px;padding:2px 7px;background:#edf0f3;color:#4d5968;font-size:11px;font-weight:600;white-space:nowrap}.badge.ok{background:#e7f3ed;color:#17654d}.badge.running{background:#e7effb;color:#275b9c}.badge.auth{background:#fcecef;color:#a52535}.badge.quota{background:#fff1d9;color:#825914}.room-layout{display:grid;grid-template-columns:minmax(0,1fr) 284px;gap:20px;align-items:start}.room-heading{padding:3px 0 16px;overflow-wrap:anywhere}.room-heading .row{justify-content:space-between;align-items:flex-start}.room-heading .muted{margin-top:4px}.room-heading details{font-size:13px;color:var(--muted);margin-top:8px}.room-heading details summary{cursor:pointer}.chat{background:#fff;border:1px solid var(--line);border-radius:var(--radius);min-width:0;overflow:hidden;display:flex;flex-direction:column;min-height:500px}.chat-header{padding:14px 18px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between}.chat-header h3{font-size:14px}.timeline{min-height:280px;max-height:60vh;overflow:auto;padding:20px 22px;scrollbar-gutter:stable;display:flex;flex-direction:column;gap:24px}.message{display:flex;gap:10px;align-items:flex-start;min-width:0}.avatar{width:32px;height:32px;flex:none;display:grid;place-items:center;background:#e7ecef;color:#344a59;border-radius:9px;font-size:12px;font-weight:700}.message.own .avatar{background:#dcece7;color:#235d4d}.message-main{min-width:0;flex:1}.message-meta{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:5px}.message-meta strong{font-size:13px}.message-meta small{font-size:11px}.message-body{font-size:14px;line-height:1.76;overflow-wrap:anywhere;white-space:pre-wrap}.message.own .message-body{background:#edf5f1;padding:10px 13px;border-radius:0 10px 10px 10px}.message-body p{margin:0 0 .6em;white-space:pre-wrap}.message-body h4{font-size:14px;margin:12px 0 5px}.message-body ul{padding-left:21px;margin:5px 0 10px}.message-body li{margin:3px 0}.message-body code{background:#eef1f4;border-radius:4px;padding:1px 4px;font-size:12px}.message-body pre,.artifact pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;background:#f4f6f8;border:1px solid var(--line);border-radius:8px;font-size:12px;max-height:300px;overflow:auto}.composer{padding:15px 18px;border-top:1px solid var(--line);background:#fff;display:grid;gap:8px}.composer .row{justify-content:space-between}.composer select{width:auto;max-width:100%;font-size:13px}.composer textarea{min-height:82px;line-height:1.6}.composer button{min-width:90px}.panel{border:1px solid var(--line);background:#fff;border-radius:10px;margin-bottom:10px;min-width:0}.panel>summary{list-style:none;cursor:pointer;display:flex;justify-content:space-between;align-items:center;font-size:13px;font-weight:700;padding:13px 14px}.panel>summary::after{content:'+';font-size:17px;color:var(--muted)}.panel[open]>summary::after{content:'−'}.panel-body{padding:0 13px 13px}.panel-body form{margin-top:12px}.list-item{border-bottom:1px solid var(--line);padding:12px 0;overflow-wrap:anywhere}.list-item:last-child{border-bottom:none}.list-item strong{font-size:13px;display:block;margin:4px 0}.list-item button{font-size:12px;padding:6px 8px}.list-item select{font-size:12px;margin-top:6px}.task-title{line-height:1.5}.task-meta{font-size:11px;color:var(--muted);margin:4px 0}.progress{height:5px;background:#e9edf0;border-radius:4px;overflow:hidden;margin:7px 0}.progress>div{height:100%;background:#2f806b}.artifact summary{cursor:pointer;font-size:12px;font-weight:600}.artifact pre{max-height:240px}.empty{color:var(--muted);font-size:14px;padding:25px 8px;text-align:center}.notice{min-height:0;color:#225c4f;font-size:13px;margin-bottom:9px}.notice:empty{display:none}.notice.error{color:#a52535}.advanced{display:grid;gap:7px}.advanced button{text-align:left}.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}@media(max-width:1150px){.layout{grid-template-columns:212px minmax(0,1fr)}.workspace{padding:20px 20px 28px}.room-layout{grid-template-columns:minmax(0,1fr) 246px;gap:12px}}@media(max-width:950px){.room-layout{grid-template-columns:minmax(0,1fr)}.side-panels{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.panel{margin:0}.timeline{max-height:56vh}}@media(max-width:680px){.app-header{padding:0 15px;height:58px}.app-header .muted{display:none}.layout{display:block}.sidebar{padding:12px 12px 5px;border-right:0;border-bottom:1px solid var(--line)}.side-title{margin:0 4px 8px}.create-box{margin-bottom:6px}.rooms-list{display:flex;overflow:auto;gap:7px}.room-link{width:210px;flex:none;padding:9px}.workspace{padding:15px 12px 22px}.side-panels{display:block}.panel{margin-bottom:9px}.timeline{padding:14px 12px;min-height:230px;max-height:55vh}.chat-header,.composer{padding:12px}.room-heading h2{font-size:20px}.connection-bar{margin-bottom:12px}.message-body{font-size:14px}.avatar{width:29px;height:29px}.chat{min-height:410px}}
 </style>
 </head>
 <body>
-<header>
-  <div><h1>RIAN Commander — Agent Rooms</h1><div class="muted">기존 통합 인증 · ProjectMemory · Agent Handoff 연계 AI 협업 작업방</div></div>
-  <nav class="row"><a href="/v2/permissions">권한센터로 이동</a></nav>
+<header class="app-header">
+  <div class="brand"><span class="mark" aria-hidden="true">R</span><div><h1>RIAN AI 협업</h1><div class="muted">하나의 대화, 여러 AI</div></div></div>
+  <nav aria-label="설정"><a href="/v2/permissions">연결 및 권한 설정</a></nav>
 </header>
-<main>
-  <div id="notice" role="status"></div>
-  <section id="providers-panel"><h2>연결 가능한 AI 공급자 상태</h2><div id="providers" class="row muted">확인 중...</div></section>
-  <div class="grid">
-    <div>
-      <section>
-        <h2>새 AI 협업 작업방</h2>
-        <form id="create-room-form">
-          <label>프로젝트 ID <input name="project_id" required placeholder="demo-project-01"></label>
-          <label>작업방 이름 <input name="name" required placeholder="합성 기능 병렬 개발방"></label>
-          <label>협업 목표 <textarea name="goal" rows="3" required placeholder="조사·구현·검수 목표 입력"></textarea></label>
-          <button type="submit">작업방 생성</button>
-        </form>
-      </section>
-      <section>
-        <h2>작업방 목록</h2>
-        <div id="rooms-list" class="muted">로딩 중...</div>
-      </section>
-    </div>
-    <div id="room-detail" class="muted">좌측에서 작업방을 선택하거나 새로 생성하세요.</div>
+<main class="layout">
+  <aside class="sidebar" aria-label="작업방 목록">
+    <div class="side-title"><h2>작업방</h2></div>
+    <details class="create-box" id="create-room-panel"><summary>+ 새 작업방</summary>
+      <form id="create-room-form">
+        <label>작업방 이름 <input name="name" required maxlength="120" placeholder="예: 리안 커맨더"></label>
+        <label>목표 <textarea name="goal" rows="3" required placeholder="함께 해결할 일을 입력하세요"></textarea></label>
+        <details><summary>프로젝트 설정</summary><label>프로젝트 ID <input name="project_id" required placeholder="lab-sample" value="lab-sample"></label></details>
+        <button type="submit">작업방 만들기</button>
+      </form>
+    </details>
+    <div id="rooms-list" class="rooms-list">작업방 불러오는 중...</div>
+  </aside>
+  <div class="workspace">
+    <div id="notice" class="notice" role="status" aria-live="polite"></div>
+    <details class="connection-bar" id="providers-panel"><summary><span id="connection-summary">AI 연결 확인 중</span><span class="muted">상세 보기</span></summary><div id="providers" class="provider-list"></div></details>
+    <div id="room-detail"><div class="empty">작업방을 선택하면 AI들과 대화할 수 있습니다.</div></div>
   </div>
 </main>
 <script src="/v2/rooms/app.js" defer></script>
@@ -343,6 +315,35 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
         // Start asynchronously and return 202 immediately so live SSE clients observe progress
         runner.runAllWaves(actor, roomId, opts).catch(() => {});
         return json({started: true, room_id: roomId}, 202);
+      }
+
+      // The browser composer queues an actual local-worker task, not a fake chat reply.
+      // No permission widening: reuse the room's existing participant and sandbox.
+      if (method === 'POST' && sub === 'ask') {
+        const body = await readJson(request);
+        const room = rooms.getRoom(actor, roomId, {includeArtifactContent: false});
+        if (['PAUSED','STOPPED'].includes(room.state)) return fail('ROOM_NOT_ACCEPTING_TASKS', 409);
+        const p = room.participants.find(x => x.participant_id === body.participant_id);
+        if (!p || !['claude-code','codex','antigravity'].includes(p.provider) ||
+            !['JOINED','ACTIVE'].includes(p.invite_state)) return fail('AI_NOT_AVAILABLE', 409);
+        const online = rooms.listBridgeWorkers(actor).some(b => b.online && b.providers?.[p.provider]?.authOk === true);
+        if (!online) return fail('AI_NOT_CONNECTED', 409);
+        const prompt = typeof body.body === 'string' ? body.body.trim() : '';
+        if (!prompt || prompt.length > 10000) return fail('INVALID_MESSAGE_BODY', 400);
+        const task = rooms.createTask(actor, roomId, {
+          title: prompt.slice(0,80), kind: 'research', prompt,
+          assigneeId: p.participant_id, wave: 1,
+        });
+        try {
+          const message = rooms.postMessage(actor, roomId, {
+            fromId: `owner:${actor.id}`, toId: p.participant_id, kind: 'question',
+            body: prompt, taskId: task.task_id, recordMemory: true,
+          });
+          return json({task, message}, 201);
+        } catch {
+          // Task already exists. Do not encourage a duplicate dispatch.
+          return json({task, message: null, warning: 'TASK_QUEUED_MESSAGE_UNAVAILABLE'}, 202);
+        }
       }
 
       if (method === 'POST' && sub === 'messages') {

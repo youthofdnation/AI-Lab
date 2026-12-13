@@ -118,6 +118,35 @@ test('Agent Rooms browser entry canonicalizes navigation links without widening 
   assert.equal((await fetch(env.origin + '/v2/permissions/unknown')).status, 404);
 });
 
+test('Agent Rooms readable workspace exposes a real composer and preserves auth boundary', async t => {
+  const env=await startTestStaging();
+  t.after(()=>env.close());
+  const login=await fetch(env.origin+'/v2/permissions/login',{method:'POST',headers:{origin:env.origin,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({password:env.ownerPassword}),redirect:'manual'});
+  assert.equal(login.status,303);
+  const cookie=login.headers.get('set-cookie').split(';')[0];
+  const page=await fetch(env.origin+'/v2/rooms',{headers:{cookie}});
+  const html=await page.text();
+  assert.equal(page.status,200);
+  assert.match(html,/RIAN AI 협업/);
+  assert.match(html,/작업방 목록/);
+  assert.match(html,/연결 및 권한 설정/);
+  const js=await (await fetch(env.origin+'/v2/rooms/app.js')).text();
+  assert.doesNotThrow(()=>new Function(js));
+  assert.match(js,/실제 웹 인증 별도/);
+  assert.match(js,/id="ask-form"/);
+  assert.match(js,/room-timeline/);
+  const r=await fetch(env.origin+'/v2/rooms/api/rooms',{method:'POST',headers:{cookie,origin:env.origin,'content-type':'application/json'},body:JSON.stringify({project_id:'synth-alpha',name:'UI fixture',goal:'Synthetic read-only UI test'})});
+  assert.equal(r.status,201);
+  const {room}=await r.json();
+  const path=env.origin+'/v2/rooms/api/rooms/'+room.room_id+'/ask';
+  const bad=await fetch(path,{method:'POST',headers:{cookie,origin:env.origin,'content-type':'application/json'},body:JSON.stringify({participant_id:'unknown',body:'hello'})});
+  assert.equal(bad.status,409);
+  assert.equal((await fetch(path,{method:'POST',headers:{'content-type':'application/json'},body:'{}'})).status,401);
+  assert.equal((await fetch(path,{method:'POST',headers:{cookie,origin:'https://other.example.test','content-type':'application/json'},body:'{}'})).status,403);
+  const detail=await (await fetch(env.origin+'/v2/rooms/api/rooms/'+room.room_id,{headers:{cookie}})).json();
+  assert.equal(detail.room.tasks.length,0);
+});
+
 test('classifyProviderError distinguishes quota, rate_limit, auth, timeout, cancel and Claude StopFailure', () => {
   assert.equal(classifyProviderError({hookEvent: {hook_event_name: 'StopFailure', error: 'rate_limit'}}).code, 'RATE_LIMITED');
   assert.equal(classifyProviderError({hookEvent: {hook_event_name: 'StopFailure', error: 'authentication_failed'}}).code, 'AUTH_ERROR');
