@@ -8,6 +8,7 @@
  */
 import test from 'node:test';
 import './agent-room-sessions.test.mjs';
+import './agent-rooms-view.test.mjs';
 import assert from 'node:assert/strict';
 import {createHash, randomBytes} from 'node:crypto';
 import {mkdtempSync, rmSync} from 'node:fs';
