@@ -14,10 +14,11 @@
  *  - Workspace execution is strictly confined inside approvedRoot (default C:\DEV\AI).
  *  - Child CLI processes strip paid API key env vars so existing subscriptions are used.
  */
-import {readFileSync, existsSync, statSync} from 'node:fs';
+import {readFileSync, existsSync, statSync, realpathSync} from 'node:fs';
 import {hostname} from 'node:os';
 import {resolve, isAbsolute} from 'node:path';
 import {createDefaultAdapterRegistry, probeAllAdapters} from './agent-room-adapters.mjs';
+import {LocalSessionRegistry,SESSION_CAPABILITY} from './agent-room-sessions.mjs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -97,8 +98,9 @@ export class AgentRoomBridge {
   #stopping = false;
   #lastProbe = {};
   #lastHeartbeatAt = 0;
+  #sessions = null;
 
-  constructor({baseUrl, token, workerId = null, approvedRoot = process.cwd(), adapters = null, pollMs = 2000, heartbeatMs = 15000}) {
+  constructor({baseUrl, token, workerId = null, approvedRoot = process.cwd(), adapters = null, pollMs = 2000, heartbeatMs = 15000, sessionManifestPath = null, sessionStatePath = null}) {
     this.#baseUrl = String(baseUrl || '').replace(/\/+$/, '');
     this.#token = String(token || '').trim();
     if (!this.#baseUrl || !this.#token) throw Error('BRIDGE_URL_AND_TOKEN_REQUIRED');
@@ -107,6 +109,8 @@ export class AgentRoomBridge {
     this.#adapters = adapters || createDefaultAdapterRegistry();
     this.#pollMs = pollMs;
     this.#heartbeatMs = heartbeatMs;
+    if(sessionManifestPath&&sessionStatePath)this.#sessions=new LocalSessionRegistry({manifestPath:sessionManifestPath,statePath:sessionStatePath,secret:this.#token,workerId:this.#workerId,approvedRoot:this.#approvedRoot});
+    else if(sessionManifestPath||sessionStatePath)throw Error('SESSION_LOCAL_CONFIG_INCOMPLETE');
   }
 
   async #post(path, body) {
@@ -133,6 +137,7 @@ export class AgentRoomBridge {
     for (const k of ['claude-code', 'codex', 'antigravity']) {
       if (raw[k]) {
         local[k] = {
+          continuity_bindings: this.#sessions?.readyBindings(k,raw[k].version||'')||[],
           installed: !!raw[k].installed,
           authOk: !!raw[k].authOk,
           version: raw[k].version || '',
@@ -176,7 +181,21 @@ export class AgentRoomBridge {
       return {ok: false, errorCode: 'CLI_UNAVAILABLE'};
     }
 
-    const cwd = resolveWorkspace(room.workspace_path, this.#approvedRoot);
+    let cwd,session=null;
+    const continuity=participant.capabilities?.includes(SESSION_CAPABILITY)===true;
+    try{
+      cwd=resolveWorkspace(room.workspace_path,this.#approvedRoot);
+      if(continuity){
+        if(!this.#sessions)throw Error('SESSION_OWNER_BINDING_REQUIRED');
+        if(!room.workspace_path)throw Error('SESSION_WORKSPACE_REQUIRED');
+        const requested=isAbsolute(room.workspace_path)?resolve(room.workspace_path):resolve(this.#approvedRoot,room.workspace_path);
+        if(realpathSync(requested)!==realpathSync(cwd))throw Error('SESSION_WORKSPACE_SCOPE');
+        session=this.#sessions.acquire({room,participant,task,cwd,version:this.#lastProbe[participant.provider]?.version||''});
+      }
+    }catch(e){
+      await this.#post('/v2/rooms/api/bridge/complete',{worker_id:this.#workerId,room_id:room.room_id,task_id:task.task_id,ok:false,error_code:'SESSION_BINDING_BLOCKED',error_detail: /^SESSION_[A-Z_]+$/.test(e.message)?e.message:'SESSION_PREFLIGHT_FAILED'});
+      return {ok:false,errorCode:'SESSION_BINDING_BLOCKED'};
+    }
     const fullPrompt = buildBridgePrompt({room, task, participant});
     const controller = new AbortController();
     let pct = 15;
@@ -204,6 +223,7 @@ export class AgentRoomBridge {
         model: participant.model || '',
         effort: participant.effort || '',
         sandbox: participant.sandbox || 'read-only',
+        session:session?{mode:session.mode,sessionId:session.sessionId}:null,
         timeoutMs,
         signal: controller.signal,
         onProgress: ({pct: nextPct, stage: nextStage}) => {
@@ -211,8 +231,20 @@ export class AgentRoomBridge {
           if (nextStage) stage = nextStage;
         },
       });
+    } catch {
+      res={ok:false,error:{code:'EXECUTION_FAILED',summary:'로컬 AI 실행 실패'}};
     } finally {
       clearInterval(hbTimer);
+    }
+    if(session){
+      const returnedId=res?.rawMeta?.session_id||res?.rawMeta?.thread_id||null;
+      const accepted=this.#sessions.settle(session,{ok:res?.ok===true&&!controller.signal.aborted,sessionId:returnedId});
+      // Native identifiers stay local even if the provider happens to echo them.
+      if(!accepted)res={ok:false,error:{code:'SESSION_RESUME_UNVERIFIED',summary:'세션 재개 결과를 검증하지 못했습니다. 임의의 새 세션을 실행하지 않습니다.'}};
+      else{
+        const clean=v=>[session.sessionId,returnedId].filter(Boolean).reduce((s,id)=>s.split(id).join('[SESSION_ID_REDACTED]'),String(v||''));
+        res={...res,text:clean(res.text),summary:clean(res.summary),rawMeta:null};
+      }
     }
 
     if (controller.signal.aborted) {
@@ -312,7 +344,7 @@ if (import.meta.url === `file:///${process.argv[1]?.replace(/\\/g, '/')}` || pro
   const tokenFile = process.env.RIAN_ROOMS_BRIDGE_TOKEN_FILE || '';
   const token = (tokenFile && existsSync(tokenFile) ? readFileSync(tokenFile, 'utf8').trim() : '') || process.env.RIAN_ROOMS_BRIDGE_TOKEN || '';
   const approvedRoot = process.env.RIAN_ROOMS_WORKSPACE_ROOT || 'C:\\DEV\\AI';
-  const bridge = new AgentRoomBridge({baseUrl: url, token, approvedRoot});
+  const bridge = new AgentRoomBridge({baseUrl:url,token,approvedRoot,sessionManifestPath:process.env.RIAN_ROOMS_SESSION_BINDINGS_FILE||null,sessionStatePath:process.env.RIAN_ROOMS_SESSION_STATE_FILE||null});
   process.once('SIGINT', () => bridge.stop());
   process.once('SIGTERM', () => bridge.stop());
   bridge.runForever().catch(err => {

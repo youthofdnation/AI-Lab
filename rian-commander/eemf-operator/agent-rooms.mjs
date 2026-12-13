@@ -1098,7 +1098,7 @@ export class AgentRooms {
       const now = this.#now();
       const rows = this.#db().prepare(`
         SELECT t.*, p.provider AS p_provider, p.display_name AS p_name, p.role AS p_role,
-               p.model AS p_model, p.effort AS p_effort, p.sandbox AS p_sandbox,
+               p.model AS p_model, p.effort AS p_effort, p.sandbox AS p_sandbox, p.capabilities_json AS p_capabilities,
                r.project_id AS r_project_id, r.state AS r_state
         FROM agent_room_tasks t
         JOIN agent_rooms r ON r.id = t.room_id
@@ -1110,6 +1110,14 @@ export class AgentRooms {
 
       for (const row of rows) {
         if (!allowed.has(row.p_provider)) continue;
+        if(JSON.parse(row.p_capabilities||'[]').includes('continuity-v1')){
+          const bridge=this.#db().prepare('SELECT * FROM agent_room_bridges WHERE worker_id=? AND tenant=? AND owner=?').get(workerId,actor.tenantId,actor.id);
+          if(!bridge||now-bridge.last_seen>90)continue;
+          const refs=JSON.parse(bridge.providers_json||'{}')[row.p_provider]?.continuity_bindings||[];
+          if(!Array.isArray(refs)||!refs.some(x=>x.room_id===row.room_id&&x.participant_id===row.assignee_id))continue;
+          const active=this.#db().prepare("SELECT COUNT(*) AS n FROM agent_room_tasks WHERE room_id=? AND assignee_id=? AND state='RUNNING'").get(row.room_id,row.assignee_id);
+          if(active.n)continue;
+        }
         const deps = JSON.parse(row.depends_on_json || '[]');
         if (deps.length) {
           const doneCount = this.#db().prepare(`SELECT COUNT(*) AS n FROM agent_room_tasks WHERE room_id=? AND state='COMPLETED' AND id IN (${deps.map(() => '?').join(',')})`)

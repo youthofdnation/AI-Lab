@@ -187,6 +187,7 @@ export class AgentRoomRunner {
 
     const participant = room.participants.find(p => p.participant_id === task.assignee_id);
     if (!participant) throw Error('TASK_UNASSIGNED');
+    if(participant.capabilities?.includes('continuity-v1'))throw Error('SESSION_LOCAL_BRIDGE_REQUIRED');
     const adapter = this.#getAdapter(participant.provider);
 
     if (!this.#activeControllers.has(roomId)) this.#activeControllers.set(roomId, new Map());
@@ -407,6 +408,7 @@ export class AgentRoomRunner {
     if (!coordinator) throw Error('COORDINATOR_NOT_FOUND');
 
     this.#rooms.setRoomState(actor, roomId, 'AGGREGATING');
+    if(coordinator.capabilities?.includes('continuity-v1'))throw Error('SESSION_LOCAL_BRIDGE_REQUIRED');
     const adapter = this.#getAdapter(coordinator.provider);
 
     const taskSummaries = room.tasks.map(t => {

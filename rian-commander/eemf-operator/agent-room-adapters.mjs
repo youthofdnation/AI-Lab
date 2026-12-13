@@ -12,6 +12,7 @@ import {existsSync, readdirSync, readFileSync, rmSync, mkdtempSync} from 'node:f
 import {homedir, tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {classifyProviderError} from './agent-rooms.mjs';
+import {sessionArgs,validateSessionSpec} from './agent-room-sessions.mjs';
 
 const PAID_API_ENV_KEYS = [
   'ANTHROPIC_API_KEY',
@@ -25,6 +26,7 @@ function subscriptionEnv(baseEnv = process.env) {
   for (const key of PAID_API_ENV_KEYS) {
     delete env[key];
   }
+  for(const key of Object.keys(env))if(key.startsWith('RIAN_ROOMS_'))delete env[key];
   return env;
 }
 
@@ -271,12 +273,14 @@ export class ClaudeCodeAdapter {
     }
   }
 
-  async execute({prompt, cwd, model = '', effort = '', sandbox = 'read-only', timeoutMs = 180_000, signal = null, onProgress = null}) {
+  async execute({prompt, cwd, model = '', effort = '', sandbox = 'read-only', timeoutMs = 180_000, signal = null, onProgress = null, session = null}) {
     if (!this.binary || !existsSync(this.binary)) {
       const err = classifyProviderError({exitCode: 127, stderr: 'CLI_UNAVAILABLE'});
       return {ok: false, provider: this.provider, model: model || null, text: '', durationMs: 0, error: err};
     }
-    const args = ['-p', '--output-format', 'json', '--no-session-persistence'];
+    validateSessionSpec(session,sandbox);
+    const args = session?sessionArgs(this.provider,session,{cwd,model,effort}):['-p', '--output-format', 'json', '--no-session-persistence'];
+    if(!session){
     if (model) args.push('--model', model);
     if (effort) args.push('--effort', effort);
     if (sandbox === 'workspace-write') {
@@ -285,6 +289,7 @@ export class ClaudeCodeAdapter {
       args.push('--permission-mode', 'plan', '--tools', 'Read,Glob,Grep');
     }
     if (cwd) args.push('--add-dir', cwd);
+    }
 
     if (onProgress) onProgress({pct: 15, stage: 'CLAUDE_CODE_RUNNING'});
     const res = await runSubprocess({
@@ -399,17 +404,20 @@ export class CodexAdapter {
     }
   }
 
-  async execute({prompt, cwd, model = '', sandbox = 'read-only', timeoutMs = 180_000, signal = null, onProgress = null}) {
+  async execute({prompt, cwd, model = '', sandbox = 'read-only', timeoutMs = 180_000, signal = null, onProgress = null, session = null}) {
     if (!this.binary || !existsSync(this.binary)) {
       const err = classifyProviderError({exitCode: 127, stderr: 'CLI_UNAVAILABLE'});
       return {ok: false, provider: this.provider, model: model || null, text: '', durationMs: 0, error: err};
     }
+    validateSessionSpec(session,sandbox);
     const tmpDir = mkdtempSync(join(tmpdir(), 'rian-codex-room-'));
     const outFile = join(tmpDir, 'last-message.txt');
-    const args = ['exec', '--json', '--sandbox', sandbox === 'workspace-write' ? 'workspace-write' : 'read-only', '-c', 'approval_policy="never"', '--skip-git-repo-check', '--ephemeral', '-o', outFile];
-    if (cwd) args.push('-C', cwd);
-    if (model) args.push('-m', model);
-    args.push('-');
+    const args = session?sessionArgs(this.provider,session,{cwd,model,outFile}):['exec', '--json', '--sandbox', sandbox === 'workspace-write' ? 'workspace-write' : 'read-only', '-c', 'approval_policy="never"', '--skip-git-repo-check', '--ephemeral', '-o', outFile];
+    if(!session){
+      if (cwd) args.push('-C', cwd);
+      if (model) args.push('-m', model);
+      args.push('-');
+    }
 
     let threadId = null;
     let lastAgentText = '';
@@ -452,7 +460,8 @@ export class CodexAdapter {
         try { fileText = readFileSync(outFile, 'utf8').trim(); } catch {}
       }
       // Also parse complete stdout JSONL in case chunk boundaries split a line
-      if (!fileText && !lastAgentText) {
+      // Session identity must be parsed from complete JSONL even when output-file exists.
+      {
         for (const line of res.stdout.split(/\r?\n/)) {
           const t = line.trim();
           if (!t.startsWith('{')) continue;

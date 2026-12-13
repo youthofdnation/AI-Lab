@@ -7,6 +7,7 @@
  * separately via agent-rooms-live-e2e.mjs with ZERO mock responses.
  */
 import test from 'node:test';
+import './agent-room-sessions.test.mjs';
 import assert from 'node:assert/strict';
 import {createHash, randomBytes} from 'node:crypto';
 import {mkdtempSync, rmSync} from 'node:fs';

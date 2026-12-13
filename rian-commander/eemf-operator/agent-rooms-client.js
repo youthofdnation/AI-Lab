@@ -22,7 +22,7 @@
     busy=true;
     try{await fn();if(message)notice(message);await refresh();return true;}
     catch(e){notice(readableError(e.message),true);return false;}
-    finally{busy=false;}
+    finally{busy=false;if(current)updateTargets(current);}
   }
   function connected(p) {return LOCAL.has(p.provider)&&Boolean(providers[p.provider]?.viaBridge&&providers[p.provider]?.authOk);}
   async function loadProviders(){
