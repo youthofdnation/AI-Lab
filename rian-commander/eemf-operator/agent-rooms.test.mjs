@@ -89,6 +89,35 @@ function startTestStaging(roomAdapters = null) {
   });
 }
 
+test('Agent Rooms browser entry canonicalizes navigation links without widening authorization', async t => {
+  const env = await startTestStaging();
+  t.after(() => env.close());
+  const entries = [
+    ['/', '/v2/rooms'],
+    ['/v2/rooms/', '/v2/rooms'],
+    ['/v2/rooms?utm_source=chatgpt.com', '/v2/rooms'],
+    ['/v2/permissions/', '/v2/permissions'],
+    ['/v2/permissions?utm_source=chatgpt.com', '/v2/permissions'],
+    ['/v2/permissions?next=https%3A%2F%2Fexample.test', '/v2/permissions'],
+  ];
+  for (const [entry, canonical] of entries) {
+    const response = await fetch(env.origin + entry, {redirect: 'manual'});
+    assert.equal(response.status, 303, entry);
+    assert.equal(response.headers.get('location'), canonical, entry);
+    assert.equal(response.headers.get('cache-control'), 'no-store', entry);
+  }
+  const loginPage = await fetch(env.origin + '/v2/permissions?utm_source=chatgpt.com');
+  assert.equal(loginPage.status, 200);
+  assert.match(await loginPage.text(), /공동 기억 로그인/);
+  const unauthRoom = await fetch(env.origin + '/v2/rooms', {redirect: 'manual'});
+  assert.equal(unauthRoom.status, 303);
+  assert.equal(unauthRoom.headers.get('location'), '/v2/permissions');
+  assert.equal((await fetch(env.origin + '/v2/rooms/api/rooms')).status, 401);
+  assert.equal((await fetch(env.origin + '/v2/permissions/api/state?utm_source=chatgpt.com')).status, 404);
+  assert.equal((await fetch(env.origin + '/v2/permissions?utm_source=chatgpt.com', {method:'POST', redirect:'manual'})).status, 404);
+  assert.equal((await fetch(env.origin + '/v2/permissions/unknown')).status, 404);
+});
+
 test('classifyProviderError distinguishes quota, rate_limit, auth, timeout, cancel and Claude StopFailure', () => {
   assert.equal(classifyProviderError({hookEvent: {hook_event_name: 'StopFailure', error: 'rate_limit'}}).code, 'RATE_LIMITED');
   assert.equal(classifyProviderError({hookEvent: {hook_event_name: 'StopFailure', error: 'authentication_failed'}}).code, 'AUTH_ERROR');

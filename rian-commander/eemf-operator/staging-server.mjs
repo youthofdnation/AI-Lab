@@ -164,6 +164,19 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
       return;
     }
     const url=req.url||'';
+    // Browser entry links may acquire tracking parameters or a trailing slash.
+    // Canonicalize ONLY these navigation GETs; never alter OAuth/API requests,
+    // cookies, origin checks, or authorization. The destination is fixed.
+    if(req.method==='GET'){
+      const path=url.split('?',1)[0];
+      const canonical=ownerCenter&&(path==='/v2/permissions'||path==='/v2/permissions/')?'/v2/permissions':
+        agentRoomsHandler&&(path==='/'||path==='/v2/rooms'||path==='/v2/rooms/')?'/v2/rooms':null;
+      if(canonical&&url!==canonical){
+        res.writeHead(303,{location:canonical});
+        res.end();
+        return;
+      }
+    }
     const target=url==='/v2/permissions'||url.startsWith('/v2/permissions/')?ownerCenter:
       agentRoomsHandler&&(url==='/v2/rooms'||url.startsWith('/v2/rooms/'))?agentRoomsHandler:
       url==='/v2/collaboration/mcp'?collaboration:
