@@ -14,13 +14,52 @@
  *  - Workspace execution is strictly confined inside approvedRoot (default C:\DEV\AI).
  *  - Child CLI processes strip paid API key env vars so existing subscriptions are used.
  */
+import {execFileSync} from 'node:child_process';
 import {readFileSync, existsSync, statSync, realpathSync} from 'node:fs';
-import {hostname} from 'node:os';
+import {cpus, freemem, hostname, loadavg, platform, totalmem} from 'node:os';
 import {resolve, isAbsolute} from 'node:path';
 import {createDefaultAdapterRegistry, probeAllAdapters} from './agent-room-adapters.mjs';
 import {LocalSessionRegistry,SESSION_CAPABILITY} from './agent-room-sessions.mjs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+let cachedGpu = {at: 0, info: null};
+
+export function collectHostTelemetry({activeTaskId = null} = {}) {
+  const totalGb = totalmem() / (1024 ** 3);
+  const freeGb = freemem() / (1024 ** 3);
+  const usedGb = Math.max(0, totalGb - freeGb);
+  const cpuList = cpus() || [];
+  let cpuLoadPct = null;
+  if (platform() !== 'win32') {
+    const l1 = loadavg()[0] || 0;
+    cpuLoadPct = Math.min(100, Math.round((l1 / Math.max(1, cpuList.length)) * 100));
+  }
+  const now = Date.now();
+  if (now - cachedGpu.at > 60_000) {
+    let gpu = null;
+    try {
+      const out = execFileSync('nvidia-smi', ['--query-gpu=name,memory.used,memory.total', '--format=csv,noheader,nounits'], {
+        encoding: 'utf8', timeout: 2500, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
+      }).trim().split(/\r?\n/)[0];
+      if (out) {
+        const [name, used, total] = out.split(',').map(s => s.trim());
+        gpu = {gpu_name: name || null, gpu_vram_used_mb: Number(used) || 0, gpu_vram_total_mb: Number(total) || 0};
+      }
+    } catch { /* no GPU or nvidia-smi unavailable */ }
+    cachedGpu = {at: now, info: gpu};
+  }
+  return {
+    platform: platform(),
+    device_type: platform() === 'win32' ? 'Windows' : platform() === 'darwin' ? 'Mac' : 'Linux',
+    cpu_count: cpuList.length,
+    cpu_load_pct: cpuLoadPct,
+    ram_total_gb: Number(totalGb.toFixed(1)),
+    ram_used_gb: Number(usedGb.toFixed(1)),
+    ram_free_gb: Number(freeGb.toFixed(1)),
+    ...(cachedGpu.info || {}),
+    active_task_id: activeTaskId,
+  };
+}
 
 function resolveWorkspace(roomWorkspace, approvedRoot) {
   const root = resolve(approvedRoot);
@@ -49,12 +88,14 @@ function buildBridgePrompt({room, task, participant}) {
     parts.push('', '--- Owner Mid-Flight Intervention (HIGHEST PRIORITY) ---', room.intervention_note);
   }
   const peerMsgs = (room.messages || [])
-    .filter(m => ['assignment', 'question', 'answer', 'share_result', 'handoff', 'intervention', 'chat'].includes(m.kind))
-    .slice(-10);
+    .filter(m => ['assignment', 'question', 'answer', 'share_result', 'handoff', 'intervention', 'chat', 'aggregation'].includes(m.kind))
+    .slice(-12);
   if (peerMsgs.length) {
-    parts.push('', '--- Recent Room Messages (AI-to-AI / Owner) ---');
+    parts.push('', '--- Shared Room Conversation & Full Approved Replies ---');
+    const pNames = new Map((room.participants || []).map(p => [p.participant_id, `${p.display_name}(${p.provider}/${p.role})`]));
     for (const m of peerMsgs) {
-      parts.push(`- [#${m.seq} ${m.kind}]: ${String(m.body || '').slice(0, 800)}`);
+      const sender = pNames.get(m.from_id) || (String(m.from_id).startsWith('owner:') ? 'Owner' : m.from_id);
+      parts.push(`- [#${m.seq} ${sender} · ${m.kind}]: ${String(m.body || '').slice(0, 8000)}`);
     }
   }
   if (room.artifacts?.length) {
@@ -63,7 +104,7 @@ function buildBridgePrompt({room, task, participant}) {
     for (const a of room.artifacts) {
       if (seen.has(a.artifact_key)) continue;
       seen.add(a.artifact_key);
-      parts.push(`- ${a.artifact_key} v${a.version} (${a.title}): ${String(a.summary || '').slice(0, 500)}`);
+      parts.push(`- ${a.artifact_key} v${a.version} (${a.title}): ${String(a.content || a.summary || '').slice(0, 6000)}`);
     }
   }
   if (room.memory?.records?.length) {
@@ -134,13 +175,14 @@ export class AgentRoomBridge {
   probeLocalProviders() {
     const raw = probeAllAdapters(this.#adapters);
     const local = {};
-    for (const k of ['claude-code', 'codex', 'antigravity']) {
+    for (const k of ['claude-code', 'codex', 'antigravity', 'ollama-local']) {
       if (raw[k]) {
         local[k] = {
           continuity_bindings: this.#sessions?.readyBindings(k,raw[k].version||'')||[],
           installed: !!raw[k].installed,
           authOk: !!raw[k].authOk,
           version: raw[k].version || '',
+          availableModels: raw[k].availableModels || [],
           healthCode: raw[k].healthCode || 'UNKNOWN',
           message: raw[k].message || '',
         };
@@ -154,7 +196,7 @@ export class AgentRoomBridge {
     return Object.entries(this.#lastProbe).filter(([, v]) => v.authOk).map(([k]) => k);
   }
 
-  async sendHeartbeat(forceProbe = false) {
+  async sendHeartbeat(forceProbe = false, {activeTaskId = null} = {}) {
     if (forceProbe || !Object.keys(this.#lastProbe).length) this.probeLocalProviders();
     for(const [provider,info] of Object.entries(this.#lastProbe))info.continuity_bindings=this.#sessions?.readyBindings(provider,info.version)||[];
     const out = await this.#post('/v2/rooms/api/bridge/heartbeat', {
@@ -162,6 +204,7 @@ export class AgentRoomBridge {
       hostname: hostname(),
       providers: this.#lastProbe,
       workspace_hints: [this.#approvedRoot],
+      telemetry: collectHostTelemetry({activeTaskId}),
     });
     this.#lastHeartbeatAt = Date.now();
     return out;

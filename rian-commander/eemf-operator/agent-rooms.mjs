@@ -6,24 +6,38 @@
  * Never creates a separate authentication system or duplicate shared memory server.
  * All tables are additive and keep PRAGMA user_version=3 for rollback compatibility.
  */
-import {createHash, randomUUID} from 'node:crypto';
+import {createHash, randomBytes, randomUUID} from 'node:crypto';
 import {classifyClaudeStop, inspectWorktree} from './agent-handoff.mjs';
+import {
+  DEFAULT_PROVIDER_REGISTRY,
+  ROOM_PROVIDERS,
+  LOCAL_CLI_PROVIDERS,
+  EXTERNAL_WEB_PROVIDERS,
+  CONNECTION_MODES,
+  UI_CATEGORIES,
+  RESPONSE_MODES,
+  normalizeProvider,
+} from './agent-room-providers.mjs';
+
+export {
+  DEFAULT_PROVIDER_REGISTRY,
+  ROOM_PROVIDERS,
+  LOCAL_CLI_PROVIDERS,
+  EXTERNAL_WEB_PROVIDERS,
+  CONNECTION_MODES,
+  UI_CATEGORIES,
+  RESPONSE_MODES,
+  normalizeProvider,
+};
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const IDENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/;
 const SENSITIVE = /-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+\S+|\b(?:gh[pousr]_|github_pat_|sk-[A-Za-z0-9_-]{12})|(?:password|api[_-]?key|access[_-]?token|client[_-]?secret)\s*[:=]\s*\S+|https?:\/\/[^\s/]+@/i;
+export const MAX_MESSAGE_CHARS = 200_000;
+export const MAX_TASK_PROMPT_CHARS = 64_000;
+export const MAX_AI_AUTO_HOPS = 3;
 
-export const ROOM_PROVIDERS = [
-  'claude-code',
-  'codex',
-  'antigravity',
-  'chatgpt-web',
-  'claude-web',
-  'mcp-external',
-];
-export const LOCAL_CLI_PROVIDERS = ['claude-code', 'codex', 'antigravity'];
-export const EXTERNAL_WEB_PROVIDERS = ['chatgpt-web', 'claude-web', 'mcp-external'];
 export const PARTICIPANT_ROLES = ['coordinator', 'researcher', 'implementer', 'reviewer', 'specialist'];
 export const PARTICIPANT_STATES = ['INVITED', 'JOINED', 'ACTIVE', 'ERROR', 'QUOTA_LIMITED', 'AUTH_ERROR', 'REMOVED'];
 export const ROOM_STATES = ['IDLE', 'RUNNING', 'PAUSED', 'AGGREGATING', 'COMPLETED', 'STOPPED', 'FAILED'];
@@ -41,16 +55,15 @@ export const PROVIDER_ALIASES = Object.freeze({
   'agy': 'antigravity',
   'gemini': 'antigravity',
   'gemini-cli': 'antigravity',
+  'gemini-web': 'gemini-web',
   'chatgpt': 'chatgpt-web',
   'chatgpt-web': 'chatgpt-web',
   'astra': 'chatgpt-web',
   'claude-web': 'claude-web',
   'mcp-external': 'mcp-external',
+  'ollama': 'ollama-local',
+  'ollama-local': 'ollama-local',
 });
-export function normalizeProvider(provider) {
-  if (typeof provider !== 'string') return '';
-  return PROVIDER_ALIASES[provider.trim().toLowerCase()] || provider.trim().toLowerCase();
-}
 export const HANDOFF_TRIGGERS = ['MANUAL_REQUEST', 'QUOTA_EXCEEDED', 'RATE_LIMITED', 'AUTH_ERROR', 'USER_INTERVENTION', 'CLAUDE_RATE_LIMIT'];
 export const SANDBOX_MODES = ['read-only', 'workspace-write'];
 export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -119,14 +132,18 @@ export class AgentRooms {
   #directory;
   #memory;
   #clock;
+  #registry;
+  #paidApiEnabled;
   #listeners = new Map(); // roomId -> Set<fn>
 
-  constructor({store, directory, memory = null, clock = () => Date.now()}) {
+  constructor({store, directory, memory = null, registry = DEFAULT_PROVIDER_REGISTRY, paidApiEnabled = false, clock = () => Date.now()}) {
     check(store && store.db && typeof store.encrypt === 'function', 'INVALID_STORE');
     check(directory && typeof directory.assertOwner === 'function', 'INVALID_DIRECTORY');
     this.#store = store;
     this.#directory = directory;
     this.#memory = memory;
+    this.#registry = registry;
+    this.#paidApiEnabled = paidApiEnabled === true;
     this.#clock = clock;
 
     store.db.exec(`
@@ -286,8 +303,53 @@ export class AgentRooms {
         worker_id TEXT NOT NULL, tenant TEXT NOT NULL, owner TEXT NOT NULL,
         participant_id TEXT NOT NULL, claimed_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS agent_room_invites (
+        id TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL REFERENCES agent_rooms(id) ON DELETE CASCADE,
+        tenant TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        connection_mode TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        role TEXT NOT NULL,
+        model TEXT NOT NULL DEFAULT '',
+        response_mode TEXT NOT NULL DEFAULT 'polling',
+        code_hash TEXT NOT NULL UNIQUE,
+        code_hint TEXT NOT NULL,
+        max_uses INTEGER NOT NULL DEFAULT 1,
+        uses_count INTEGER NOT NULL DEFAULT 0,
+        expires_at INTEGER NOT NULL,
+        revoked_at INTEGER,
+        bound_participant_id TEXT,
+        created INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_room_invites_room ON agent_room_invites(room_id, created DESC);
+
+      CREATE TABLE IF NOT EXISTS agent_room_idempotency (
+        scope_key TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL REFERENCES agent_rooms(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        created INTEGER NOT NULL
+      );
     `);
+    this.#ensureColumn('agent_room_bridges', 'telemetry_json', "TEXT NOT NULL DEFAULT '{}'");
+    this.#ensureColumn('agent_room_participants', 'connection_mode', "TEXT NOT NULL DEFAULT ''");
+    this.#ensureColumn('agent_room_participants', 'response_mode', "TEXT NOT NULL DEFAULT ''");
+    this.#ensureColumn('agent_room_participants', 'external_session_label', "TEXT NOT NULL DEFAULT ''");
+    this.#ensureColumn('agent_room_messages', 'auto_hop_depth', 'INTEGER NOT NULL DEFAULT 0');
   }
+
+  #ensureColumn(table, column, def) {
+    const cols = this.#db().prepare(`PRAGMA table_info(${table})`).all();
+    if (!cols.some(c => c.name === column)) {
+      this.#db().exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${def}`);
+    }
+  }
+
+  get registry() { return this.#registry; }
+  get paidApiEnabled() { return this.#paidApiEnabled; }
 
   get memory() { return this.#memory; }
   #db() { return this.#store.db; }
@@ -375,6 +437,7 @@ export class AgentRooms {
   }
 
   #readParticipantRow(r) {
+    const spec = this.#registry.get(r.provider);
     return {
       participant_id: r.id,
       room_id: r.room_id,
@@ -384,6 +447,9 @@ export class AgentRooms {
       model: r.model || null,
       effort: r.effort || null,
       sandbox: r.sandbox,
+      connection_mode: r.connection_mode || spec?.connectionMode || 'other_external',
+      response_mode: r.response_mode || spec?.responseMode || 'unsupported',
+      external_session_label: r.external_session_label || null,
       capabilities: JSON.parse(r.capabilities_json || '[]'),
       invite_state: r.invite_state,
       health_code: r.health_code,
@@ -423,6 +489,7 @@ export class AgentRooms {
   }
 
   #readMessageRow(r) {
+    const body = this.#dec(r.body_cipher, r.body_iv, r.body_tag, `msg:body:${r.id}`);
     return {
       message_id: r.id,
       room_id: r.room_id,
@@ -434,7 +501,9 @@ export class AgentRooms {
       artifact_id: r.artifact_id,
       artifact_version: r.artifact_version,
       memory_revision: r.memory_revision,
-      body: this.#dec(r.body_cipher, r.body_iv, r.body_tag, `msg:body:${r.id}`),
+      auto_hop_depth: Number(r.auto_hop_depth || 0),
+      body,
+      body_length: body ? body.length : 0,
       created_at: r.created,
     };
   }
@@ -549,6 +618,8 @@ export class AgentRooms {
       .all(roomId).map(r => this.#readArtifactRow(r, includeArtifactContent));
     const handoffs = this.#db().prepare('SELECT * FROM agent_room_handoffs WHERE room_id=? ORDER BY created DESC')
       .all(roomId).map(r => this.#readHandoffRow(r));
+    const invites = this.#db().prepare('SELECT * FROM agent_room_invites WHERE room_id=? ORDER BY created DESC LIMIT 30')
+      .all(roomId).map(r => this.#readInviteRow(r));
     const memorySummary = this.#memory ? this.#memory.roomResume(actor, row.project_id, {limit: 20}) : null;
     return {
       ...this.#readRoomRow(row),
@@ -557,29 +628,191 @@ export class AgentRooms {
       messages,
       artifacts,
       handoffs,
+      invites,
       memory: memorySummary,
     };
   }
 
-  // 2, 3, 4. Invite / Join / Configure role & model / Designate Coordinator AI
-  inviteParticipant(actor, roomId, {provider, displayName, role = 'specialist', model = '', effort = '', sandbox = 'read-only', capabilities = [], autoJoin = false, cliVersion = ''}) {
+  #readInviteRow(r) {
+    const now = this.#now();
+    const status = r.revoked_at ? 'REVOKED'
+      : r.uses_count >= r.max_uses ? 'USED'
+      : r.expires_at <= now ? 'EXPIRED' : 'ACTIVE';
+    return {
+      invite_id: r.id,
+      room_id: r.room_id,
+      provider: r.provider,
+      connection_mode: r.connection_mode,
+      display_name: r.display_name,
+      role: r.role,
+      model: r.model || null,
+      response_mode: r.response_mode,
+      code_hint: r.code_hint,
+      max_uses: r.max_uses,
+      uses_count: r.uses_count,
+      status,
+      expires_at: r.expires_at,
+      revoked_at: r.revoked_at,
+      bound_participant_id: r.bound_participant_id,
+      created_at: r.created,
+    };
+  }
+
+  createInvite(actor, roomId, {provider, connectionMode = null, displayName = '', role = 'specialist', model = '', responseMode = null, ttlSeconds = 86400, maxUses = 1, publicOrigin = ''} = {}) {
     const room = this.#assertRoom(actor, roomId);
-    check(ROOM_PROVIDERS.includes(provider), 'UNSUPPORTED_PROVIDER');
-    const cleanName = safeText(displayName || provider, 80, 'INVALID_PARTICIPANT_NAME');
+    const norm = this.#registry.normalize(provider);
+    const spec = this.#registry.get(norm);
+    check(spec, 'UNSUPPORTED_PROVIDER');
+    check(!this.#registry.isPaidDisabled(norm, {paidApiEnabled: this.#paidApiEnabled}), 'PAID_API_DISABLED');
+    check(PARTICIPANT_ROLES.includes(role), 'INVALID_PARTICIPANT_ROLE');
+    check(!model || MODEL_ID.test(model), 'INVALID_MODEL');
+    const connMode = connectionMode || spec.connectionMode;
+    check(CONNECTION_MODES.includes(connMode), 'INVALID_CONNECTION_MODE');
+    const respMode = responseMode || spec.responseMode;
+    check(RESPONSE_MODES.includes(respMode), 'INVALID_RESPONSE_MODE');
+    check(Number.isInteger(ttlSeconds) && ttlSeconds >= 60 && ttlSeconds <= 7 * 86400, 'INVALID_INVITE_TTL');
+    check(Number.isInteger(maxUses) && maxUses >= 1 && maxUses <= 10, 'INVALID_INVITE_MAX_USES');
+    const cleanName = safeText(displayName || spec.name, 80, 'INVALID_PARTICIPANT_NAME');
+
+    const rawBytes = randomBytes(6).toString('hex').toUpperCase();
+    const inviteCode = `RIAN-${rawBytes.slice(0, 4)}-${rawBytes.slice(4, 8)}-${rawBytes.slice(8, 12)}`;
+    const codeHash = sha(`invite:v1:${inviteCode}`);
+    const codeHint = `${inviteCode.slice(0, 9)}-****`;
+    const id = randomUUID();
+    const now = this.#now();
+    const expiresAt = now + ttlSeconds;
+
+    this.#store.transaction(() => {
+      this.#db().prepare(`INSERT INTO agent_room_invites(
+        id,room_id,tenant,owner,provider,connection_mode,display_name,role,model,response_mode,
+        code_hash,code_hint,max_uses,uses_count,expires_at,revoked_at,bound_participant_id,created
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,NULL,NULL,?)`)
+        .run(id, roomId, actor.tenantId, actor.id, norm, connMode, cleanName, role, model || '', respMode, codeHash, codeHint, maxUses, expiresAt, now);
+      this.#store.audit(actor.tenantId, actor.id, id, 'AGENT_ROOM_INVITE_CREATED', now);
+    });
+
+    const mcpEndpoint = publicOrigin ? `${publicOrigin.replace(/\/+$/, '')}/v2/collaboration/mcp` : '/v2/collaboration/mcp';
+    const roomUrl = publicOrigin ? `${publicOrigin.replace(/\/+$/, '')}/v2/rooms` : '/v2/rooms';
+    const joinPhrase = [
+      `[RIAN Commander AI 작업방 초대]`,
+      `- 작업방: ${room.name} (project=${room.project_id}, room_id=${roomId})`,
+      `- 참여 AI / 역할: ${cleanName} (${spec.name} / ${role})`,
+      `- 1회 초대 코드: ${inviteCode}`,
+      `- 참여 방법: 공식 MCP(${mcpEndpoint})에서 rian_v2_room_join_invite(room_id="${roomId}", invite_code="${inviteCode}") 호출`,
+      `- 보안 원칙: 비밀키·토큰 없음, 기존 개인 대화 자동 수집 없음, 승인된 작업방 메시지만 공유, PC 실행 권한 미포함`,
+      `- 작업방 링크: ${roomUrl}`,
+    ].join('\n');
+
+    const row = this.#db().prepare('SELECT * FROM agent_room_invites WHERE id=?').get(id);
+    this.#emit(roomId, 'invite.created', {invite_id: id, provider: norm, role, expires_at: expiresAt});
+    return {
+      ...this.#readInviteRow(row),
+      invite_code: inviteCode,
+      join_phrase: joinPhrase,
+      supported: spec.supported,
+      autonomous_wakeup: spec.autonomousWakeup,
+      limitation: spec.limitation,
+    };
+  }
+
+  listInvites(actor, roomId) {
+    this.#assertRoom(actor, roomId);
+    return this.#db().prepare('SELECT * FROM agent_room_invites WHERE room_id=? ORDER BY created DESC LIMIT 50')
+      .all(roomId).map(r => this.#readInviteRow(r));
+  }
+
+  revokeInvite(actor, roomId, inviteId) {
+    this.#assertRoom(actor, roomId);
+    check(typeof inviteId === 'string' && UUID.test(inviteId), 'INVITE_NOT_FOUND');
+    const now = this.#now();
+    const res = this.#db().prepare('UPDATE agent_room_invites SET revoked_at=? WHERE id=? AND room_id=? AND revoked_at IS NULL').run(now, inviteId, roomId);
+    check(res.changes === 1, 'INVITE_NOT_FOUND');
+    this.#store.audit(actor.tenantId, actor.id, inviteId, 'AGENT_ROOM_INVITE_REVOKED', now);
+    this.#emit(roomId, 'invite.revoked', {invite_id: inviteId});
+    return this.#readInviteRow(this.#db().prepare('SELECT * FROM agent_room_invites WHERE id=?').get(inviteId));
+  }
+
+  joinByInvite(actor, {inviteCode, roomId = null, externalSessionLabel = '', displayName = null} = {}) {
+    this.#directory.assertOwner(actor);
+    const cleanCode = typeof inviteCode === 'string' ? inviteCode.trim().toUpperCase() : '';
+    check(/^RIAN-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}$/.test(cleanCode), 'INVALID_INVITE_CODE');
+    const codeHash = sha(`invite:v1:${cleanCode}`);
+    const cleanLabel = externalSessionLabel ? safeText(externalSessionLabel, 120, 'INVALID_SESSION_LABEL') : '';
+
+    return this.#store.transaction(() => {
+      const inv = this.#db().prepare('SELECT * FROM agent_room_invites WHERE code_hash=? AND tenant=? AND owner=?').get(codeHash, actor.tenantId, actor.id);
+      check(inv, 'INVITE_NOT_FOUND');
+      if (roomId) check(inv.room_id === roomId, 'INVITE_ROOM_MISMATCH');
+      check(!inv.revoked_at, 'INVITE_REVOKED');
+      const now = this.#now();
+      check(inv.expires_at > now, 'INVITE_EXPIRED');
+      check(inv.uses_count < inv.max_uses, 'INVITE_ALREADY_USED');
+      const room = this.#db().prepare('SELECT * FROM agent_rooms WHERE id=? AND tenant=? AND owner=?').get(inv.room_id, actor.tenantId, actor.id);
+      check(room, 'ROOM_NOT_FOUND');
+
+      if (cleanLabel) {
+        const dup = this.#db().prepare("SELECT id FROM agent_room_participants WHERE room_id=? AND provider=? AND external_session_label=? AND invite_state!='REMOVED'")
+          .get(inv.room_id, inv.provider, cleanLabel);
+        check(!dup, 'DUPLICATE_PARTICIPANT_JOIN');
+      }
+
+      const pid = randomUUID();
+      const finalName = displayName ? safeText(displayName, 80, 'INVALID_PARTICIPANT_NAME') : inv.display_name;
+      // Room invite grants ONLY least-privilege room collaboration (read-only, NO PC/GPU/file exec authority).
+      const caps = ['room-collab-only'];
+      this.#db().prepare(`INSERT INTO agent_room_participants(
+        id,room_id,provider,display_name,role,model,effort,sandbox,connection_mode,response_mode,external_session_label,
+        capabilities_json,invite_state,health_code,health_message,cli_version,last_seen,created
+      ) VALUES(?,?,?,?,?,?,?,'read-only',?,?,?,?, 'JOINED','OK','초대 코드로 작업방 참여 완료','',?,?)`)
+        .run(pid, inv.room_id, inv.provider, finalName, inv.role, inv.model || '', '', inv.connection_mode, inv.response_mode, cleanLabel, JSON.stringify(caps), now, now);
+
+      this.#db().prepare('UPDATE agent_room_invites SET uses_count=uses_count+1, bound_participant_id=? WHERE id=?').run(pid, inv.id);
+      if (inv.role === 'coordinator' && !room.coordinator_id) {
+        this.#db().prepare('UPDATE agent_rooms SET coordinator_id=?, updated=? WHERE id=?').run(pid, now, inv.room_id);
+      } else {
+        this.#db().prepare('UPDATE agent_rooms SET updated=? WHERE id=?').run(now, inv.room_id);
+      }
+      this.#store.audit(actor.tenantId, actor.id, pid, 'AGENT_ROOM_INVITE_JOINED', now);
+      this.#emit(inv.room_id, 'participant.joined', {participant_id: pid, provider: inv.provider, display_name: finalName, via_invite: inv.id});
+      return {
+        room_id: inv.room_id,
+        project_id: room.project_id,
+        invite: this.#readInviteRow(this.#db().prepare('SELECT * FROM agent_room_invites WHERE id=?').get(inv.id)),
+        participant: this.#readParticipantRow(this.#db().prepare('SELECT * FROM agent_room_participants WHERE id=?').get(pid)),
+      };
+    });
+  }
+
+  // 2, 3, 4. Invite / Join / Configure role & model / Designate Coordinator AI
+  inviteParticipant(actor, roomId, {provider, displayName, role = 'specialist', model = '', effort = '', sandbox = 'read-only', capabilities = [], autoJoin = false, cliVersion = '', connectionMode = null, responseMode = null, externalSessionLabel = ''}) {
+    const room = this.#assertRoom(actor, roomId);
+    const normProvider = this.#registry.normalize(provider);
+    const spec = this.#registry.get(normProvider);
+    check(spec, 'UNSUPPORTED_PROVIDER');
+    check(!this.#registry.isPaidDisabled(normProvider, {paidApiEnabled: this.#paidApiEnabled}), 'PAID_API_DISABLED');
+    const cleanName = safeText(displayName || spec.name || normProvider, 80, 'INVALID_PARTICIPANT_NAME');
     check(PARTICIPANT_ROLES.includes(role), 'INVALID_PARTICIPANT_ROLE');
     check(!model || MODEL_ID.test(model), 'INVALID_MODEL');
     check(!effort || EFFORT_LEVELS.includes(effort), 'INVALID_EFFORT');
     check(SANDBOX_MODES.includes(sandbox), 'INVALID_SANDBOX');
+    const connMode = connectionMode || spec.connectionMode;
+    check(CONNECTION_MODES.includes(connMode), 'INVALID_CONNECTION_MODE');
+    const respMode = responseMode || spec.responseMode;
+    check(RESPONSE_MODES.includes(respMode), 'INVALID_RESPONSE_MODE');
     check(Array.isArray(capabilities) && capabilities.length <= 16 && capabilities.every(c => typeof c === 'string' && IDENT.test(c)), 'INVALID_CAPABILITIES');
+    const cleanExtLabel = externalSessionLabel ? safeText(externalSessionLabel, 120, 'INVALID_SESSION_LABEL') : '';
 
     return this.#store.transaction(() => {
       const id = randomUUID();
       const now = this.#now();
-      const inviteState = autoJoin ? 'JOINED' : 'INVITED';
+      const inviteState = spec.supported && autoJoin ? 'JOINED' : 'INVITED';
+      const healthCode = spec.supported ? 'OK' : 'UNSUPPORTED_PROVIDER';
+      const healthMsg = spec.supported ? '' : spec.limitation.slice(0, 200);
       this.#db().prepare(`INSERT INTO agent_room_participants(
-        id,room_id,provider,display_name,role,model,effort,sandbox,capabilities_json,invite_state,health_code,health_message,cli_version,last_seen,created
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,'OK','',?,?,?)`)
-        .run(id, roomId, provider, cleanName, role, model || '', effort || '', sandbox, JSON.stringify(capabilities), inviteState, cliVersion || '', autoJoin ? now : null, now);
+        id,room_id,provider,display_name,role,model,effort,sandbox,connection_mode,response_mode,external_session_label,
+        capabilities_json,invite_state,health_code,health_message,cli_version,last_seen,created
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(id, roomId, normProvider, cleanName, role, model || '', effort || '', sandbox, connMode, respMode, cleanExtLabel, JSON.stringify(capabilities), inviteState, healthCode, healthMsg, cliVersion || '', inviteState === 'JOINED' ? now : null, now);
 
       // Automatically set as coordinator if role === 'coordinator' and no coordinator yet
       if (role === 'coordinator' && !room.coordinator_id) {
@@ -588,7 +821,7 @@ export class AgentRooms {
         this.#db().prepare('UPDATE agent_rooms SET updated=? WHERE id=?').run(now, roomId);
       }
       this.#store.audit(actor.tenantId, actor.id, id, 'AGENT_ROOM_PARTICIPANT_INVITED', now);
-      this.#emit(roomId, 'participant.invited', {participant_id: id, provider, display_name: cleanName, role, model: model || null, invite_state: inviteState});
+      this.#emit(roomId, 'participant.invited', {participant_id: id, provider: normProvider, display_name: cleanName, role, model: model || null, invite_state: inviteState});
       return this.#readParticipantRow(this.#db().prepare('SELECT * FROM agent_room_participants WHERE id=?').get(id));
     });
   }
@@ -669,16 +902,25 @@ export class AgentRooms {
   }
 
   // 5. Task creation, wave assignment, and progress tracking
-  createTask(actor, roomId, {title, kind = 'custom', prompt, assigneeId = null, dependsOn = [], wave = 1, parentTaskId = null, linkedJobId = null, linkedTransferId = null, fleetDeviceId = null}) {
+  createTask(actor, roomId, {title, kind = 'custom', prompt, assigneeId = null, dependsOn = [], wave = 1, parentTaskId = null, linkedJobId = null, linkedTransferId = null, fleetDeviceId = null, idempotencyKey = null}) {
     const room = this.#assertRoom(actor, roomId);
     const cleanTitle = safeText(title, 160, 'INVALID_TASK_TITLE');
     check(TASK_KINDS.includes(kind), 'INVALID_TASK_KIND');
-    const cleanPrompt = safeText(prompt, 12000, 'INVALID_TASK_PROMPT');
+    const cleanPrompt = safeText(prompt, MAX_TASK_PROMPT_CHARS, 'INVALID_TASK_PROMPT');
     check(Number.isInteger(wave) && wave >= 1 && wave <= 20, 'INVALID_WAVE');
     check(Array.isArray(dependsOn) && dependsOn.length <= 16 && dependsOn.every(d => typeof d === 'string' && UUID.test(d)), 'INVALID_DEPENDS_ON');
     if (assigneeId) {
-      const p = this.#db().prepare("SELECT id FROM agent_room_participants WHERE id=? AND room_id=? AND invite_state!='REMOVED'").get(assigneeId, roomId);
+      const p = this.#db().prepare("SELECT id, provider, capabilities_json FROM agent_room_participants WHERE id=? AND room_id=? AND invite_state!='REMOVED'").get(assigneeId, roomId);
       check(p, 'PARTICIPANT_NOT_FOUND');
+      check(!this.#registry.isPaidDisabled(p.provider, {paidApiEnabled: this.#paidApiEnabled}), 'PAID_API_DISABLED');
+    }
+    if (idempotencyKey) {
+      const scopeKey = `task:${roomId}:${sha(String(idempotencyKey))}`;
+      const prev = this.#db().prepare('SELECT target_id FROM agent_room_idempotency WHERE scope_key=?').get(scopeKey);
+      if (prev) {
+        const existingTask = this.#db().prepare('SELECT * FROM agent_room_tasks WHERE id=? AND room_id=?').get(prev.target_id, roomId);
+        if (existingTask) return this.#readTaskRow(existingTask);
+      }
     }
 
     const id = randomUUID();
@@ -691,6 +933,10 @@ export class AgentRooms {
       ) VALUES(?,?,?,?,?,?,?,?,'PENDING',0,'PENDING',?,?,?,?,?,?,?,?)`)
         .run(id, roomId, parentTaskId || null, cleanTitle, kind, assigneeId || null, JSON.stringify(dependsOn), wave,
           encPrompt.cipher, encPrompt.iv, encPrompt.tag, linkedJobId || null, linkedTransferId || null, fleetDeviceId || null, now, now);
+      if (idempotencyKey) {
+        this.#db().prepare('INSERT OR IGNORE INTO agent_room_idempotency(scope_key,room_id,kind,target_id,created) VALUES(?,?,?,?,?)')
+          .run(`task:${roomId}:${sha(String(idempotencyKey))}`, roomId, 'task', id, now);
+      }
     });
     const rev = this.#syncMemory(actor, room, {
       args: {
@@ -775,22 +1021,48 @@ export class AgentRooms {
     return this.#readRoomRow(this.#db().prepare('SELECT * FROM agent_rooms WHERE id=?').get(roomId));
   }
 
-  // 6. Inter-AI messaging & result sharing
-  postMessage(actor, roomId, {fromId, toId = null, kind = 'chat', body, taskId = null, artifactId = null, artifactVersion = null, recordMemory = false}) {
+  // 6. Inter-AI messaging & full-body result sharing (with dedup + AI loop prevention)
+  postMessage(actor, roomId, {fromId, toId = null, kind = 'chat', body, taskId = null, artifactId = null, artifactVersion = null, recordMemory = false, idempotencyKey = null, autoHopDepth = 0}) {
     const room = this.#assertRoom(actor, roomId);
     check(typeof fromId === 'string' && fromId.trim().length > 0 && fromId.length <= 80, 'INVALID_SENDER');
     check(MESSAGE_KINDS.includes(kind), 'INVALID_MESSAGE_KIND');
-    const cleanBody = safeText(body, 16000, 'INVALID_MESSAGE_BODY');
+    check(Number.isInteger(autoHopDepth) && autoHopDepth >= 0, 'INVALID_LOOP_DEPTH');
+    check(autoHopDepth <= MAX_AI_AUTO_HOPS, 'AI_LOOP_LIMIT_REACHED');
+    const cleanBody = safeText(body, MAX_MESSAGE_CHARS, 'INVALID_MESSAGE_BODY');
+
+    const now = this.#now();
+    if (idempotencyKey) {
+      const scopeKey = `msg:${roomId}:${sha(String(idempotencyKey))}`;
+      const prev = this.#db().prepare('SELECT target_id FROM agent_room_idempotency WHERE scope_key=?').get(scopeKey);
+      if (prev) {
+        const existing = this.#db().prepare('SELECT * FROM agent_room_messages WHERE id=? AND room_id=?').get(prev.target_id, roomId);
+        if (existing) return {...this.#readMessageRow(existing), deduplicated: true};
+      }
+    }
+    // Rapid duplicate guard (same sender, target, kind, exact body within 15s)
+    const recent = this.#db().prepare('SELECT * FROM agent_room_messages WHERE room_id=? AND from_id=? AND kind=? AND created>=? ORDER BY seq DESC LIMIT 5')
+      .all(roomId, fromId, kind, now - 15);
+    for (const r of recent) {
+      if ((r.to_id || null) === (toId || null) && (r.task_id || null) === (taskId || null)) {
+        const prevBody = this.#dec(r.body_cipher, r.body_iv, r.body_tag, `msg:body:${r.id}`);
+        if (prevBody === cleanBody) {
+          return {...this.#readMessageRow(r), deduplicated: true};
+        }
+      }
+    }
 
     const id = randomUUID();
-    const now = this.#now();
     const {seq} = this.#store.transaction(() => {
       const nextSeq = this.#db().prepare('SELECT COALESCE(MAX(seq),0)+1 AS next FROM agent_room_messages WHERE room_id=?').get(roomId).next;
       const enc = this.#enc(cleanBody, `msg:body:${id}`);
       this.#db().prepare(`INSERT INTO agent_room_messages(
-        id,room_id,seq,from_id,to_id,kind,task_id,artifact_id,artifact_version,memory_revision,body_cipher,body_iv,body_tag,created
-      ) VALUES(?,?,?,?,?,?,?,?,?,NULL,?,?,?,?)`)
-        .run(id, roomId, nextSeq, fromId, toId || null, kind, taskId || null, artifactId || null, artifactVersion ?? null, enc.cipher, enc.iv, enc.tag, now);
+        id,room_id,seq,from_id,to_id,kind,task_id,artifact_id,artifact_version,memory_revision,auto_hop_depth,body_cipher,body_iv,body_tag,created
+      ) VALUES(?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?)`)
+        .run(id, roomId, nextSeq, fromId, toId || null, kind, taskId || null, artifactId || null, artifactVersion ?? null, autoHopDepth, enc.cipher, enc.iv, enc.tag, now);
+      if (idempotencyKey) {
+        this.#db().prepare('INSERT OR IGNORE INTO agent_room_idempotency(scope_key,room_id,kind,target_id,created) VALUES(?,?,?,?,?)')
+          .run(`msg:${roomId}:${sha(String(idempotencyKey))}`, roomId, 'message', id, now);
+      }
       this.#db().prepare('UPDATE agent_rooms SET updated=? WHERE id=?').run(now, roomId);
       return {seq: nextSeq};
     });
@@ -815,8 +1087,27 @@ export class AgentRooms {
       if (memRev) this.#db().prepare('UPDATE agent_room_messages SET memory_revision=? WHERE id=?').run(memRev, id);
     }
 
-    this.#emit(roomId, 'message.posted', {message_id: id, seq, from_id: fromId, to_id: toId, kind, task_id: taskId, memory_revision: memRev});
+    this.#emit(roomId, 'message.posted', {message_id: id, seq, from_id: fromId, to_id: toId, kind, task_id: taskId, memory_revision: memRev, auto_hop_depth: autoHopDepth});
     return this.#readMessageRow(this.#db().prepare('SELECT * FROM agent_room_messages WHERE id=?').get(id));
+  }
+
+  listMessages(actor, roomId, {afterSeq = 0, limit = 100} = {}) {
+    this.#assertRoom(actor, roomId);
+    check(Number.isSafeInteger(afterSeq) && afterSeq >= 0, 'INVALID_AFTER_SEQ');
+    check(Number.isInteger(limit) && limit >= 1 && limit <= 200, 'INVALID_LIMIT');
+    const rows = this.#db().prepare('SELECT * FROM agent_room_messages WHERE room_id=? AND seq>? ORDER BY seq ASC LIMIT ?')
+      .all(roomId, afterSeq, limit);
+    const messages = rows.map(r => this.#readMessageRow(r));
+    const headSeq = this.#db().prepare('SELECT COALESCE(MAX(seq),0) AS head FROM agent_room_messages WHERE room_id=?').get(roomId).head;
+    return {room_id: roomId, after_seq: afterSeq, head_seq: headSeq, messages};
+  }
+
+  getMessage(actor, roomId, messageId) {
+    this.#assertRoom(actor, roomId);
+    check(typeof messageId === 'string' && UUID.test(messageId), 'MESSAGE_NOT_FOUND');
+    const row = this.#db().prepare('SELECT * FROM agent_room_messages WHERE id=? AND room_id=?').get(messageId, roomId);
+    check(row, 'MESSAGE_NOT_FOUND');
+    return this.#readMessageRow(row);
   }
 
   // 8. Versioned artifacts (immutable sequential versions v1, v2, ... + SHA-256 + ProjectMemory link)
@@ -1068,19 +1359,34 @@ export class AgentRooms {
     });
   }
 
-  registerBridgeHeartbeat(actor, {workerId, hostname, providers = {}, workspaceHints = []}) {
+  registerBridgeHeartbeat(actor, {workerId, hostname, providers = {}, workspaceHints = [], telemetry = null}) {
     this.#directory.assertOwner(actor);
     check(typeof workerId === 'string' && IDENT.test(workerId), 'INVALID_WORKER_ID');
     const existing=this.#db().prepare('SELECT tenant,owner FROM agent_room_bridges WHERE worker_id=?').get(workerId);
     check(!existing||(existing.tenant===actor.tenantId&&existing.owner===actor.id),'BRIDGE_SCOPE_MISMATCH');
     const cleanHost = safeText(hostname || workerId, 120, 'INVALID_HOSTNAME');
+    const safeTelemetry = telemetry && typeof telemetry === 'object' && !Array.isArray(telemetry)
+      ? {
+          platform: String(telemetry.platform || '').slice(0, 24),
+          device_type: String(telemetry.device_type || '').slice(0, 24),
+          cpu_count: Number(telemetry.cpu_count || 0) || null,
+          cpu_load_pct: Number.isFinite(Number(telemetry.cpu_load_pct)) ? Math.round(Number(telemetry.cpu_load_pct)) : null,
+          ram_total_gb: Number.isFinite(Number(telemetry.ram_total_gb)) ? Number(Number(telemetry.ram_total_gb).toFixed(1)) : null,
+          ram_used_gb: Number.isFinite(Number(telemetry.ram_used_gb)) ? Number(Number(telemetry.ram_used_gb).toFixed(1)) : null,
+          ram_free_gb: Number.isFinite(Number(telemetry.ram_free_gb)) ? Number(Number(telemetry.ram_free_gb).toFixed(1)) : null,
+          gpu_name: telemetry.gpu_name ? String(telemetry.gpu_name).slice(0, 80) : null,
+          gpu_vram_used_mb: Number.isFinite(Number(telemetry.gpu_vram_used_mb)) ? Math.round(Number(telemetry.gpu_vram_used_mb)) : null,
+          gpu_vram_total_mb: Number.isFinite(Number(telemetry.gpu_vram_total_mb)) ? Math.round(Number(telemetry.gpu_vram_total_mb)) : null,
+          active_task_id: telemetry.active_task_id ? String(telemetry.active_task_id).slice(0, 40) : null,
+        }
+      : {};
     const now = this.#now();
-    this.#db().prepare(`INSERT INTO agent_room_bridges(worker_id,tenant,owner,hostname,providers_json,workspace_hints_json,last_seen)
-      VALUES(?,?,?,?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET
+    this.#db().prepare(`INSERT INTO agent_room_bridges(worker_id,tenant,owner,hostname,providers_json,workspace_hints_json,telemetry_json,last_seen)
+      VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET
       hostname=excluded.hostname, providers_json=excluded.providers_json,
-      workspace_hints_json=excluded.workspace_hints_json, last_seen=excluded.last_seen`)
-      .run(workerId, actor.tenantId, actor.id, cleanHost, JSON.stringify(providers || {}), JSON.stringify((workspaceHints || []).slice(0, 20)), now);
-    return {worker_id: workerId, hostname: cleanHost, last_seen: now};
+      workspace_hints_json=excluded.workspace_hints_json, telemetry_json=excluded.telemetry_json, last_seen=excluded.last_seen`)
+      .run(workerId, actor.tenantId, actor.id, cleanHost, JSON.stringify(providers || {}), JSON.stringify((workspaceHints || []).slice(0, 20)), JSON.stringify(safeTelemetry), now);
+    return {worker_id: workerId, hostname: cleanHost, telemetry: safeTelemetry, last_seen: now};
   }
 
   listBridgeWorkers(actor, {maxAgeSeconds = 60} = {}) {
@@ -1096,6 +1402,7 @@ export class AgentRooms {
       last_seen: r.last_seen,
       providers: JSON.parse(r.providers_json || '{}'),
       workspace_hints: JSON.parse(r.workspace_hints_json || '[]'),
+      telemetry: JSON.parse(r.telemetry_json || '{}'),
     }));
   }
 
@@ -1128,7 +1435,14 @@ export class AgentRooms {
 
       for (const row of rows) {
         if (!allowed.has(row.p_provider)||ready[row.p_provider]?.authOk!==true) continue;
-        if(JSON.parse(row.p_capabilities||'[]').includes('continuity-v1')){
+        // Never allow room-collab-only invited participants to execute on local PC bridges
+        const pCaps = JSON.parse(row.p_capabilities || '[]');
+        if (pCaps.includes('room-collab-only')) continue;
+        // Respect explicit Windows/Mac target device selection when specified on the task
+        if (row.fleet_device_id && row.fleet_device_id !== workerId && row.fleet_device_id.toLowerCase() !== String(registered.hostname || '').toLowerCase()) {
+          continue;
+        }
+        if(pCaps.includes('continuity-v1')){
           const bridge=this.#db().prepare('SELECT * FROM agent_room_bridges WHERE worker_id=? AND tenant=? AND owner=?').get(workerId,actor.tenantId,actor.id);
           if(!bridge||now-bridge.last_seen>90)continue;
           const refs=JSON.parse(bridge.providers_json||'{}')[row.p_provider]?.continuity_bindings||[];
@@ -1254,7 +1568,8 @@ export class AgentRooms {
       result: {
         ok: true,
         summary: cleanSummary,
-        text: cleanOut.slice(0, 32000),
+        text: cleanOut.slice(0, MAX_MESSAGE_CHARS),
+        fullLength: cleanOut.length,
         modelUsed: modelUsed || participant?.model || '',
         durationMs,
         workerId,
@@ -1278,11 +1593,166 @@ export class AgentRooms {
       taskId,
       artifactId: art.artifact_id,
       artifactVersion: art.version,
-      body: `[${participant?.display_name || 'AI'} · ${art.artifact_key} v${art.version}] ${cleanSummary}`,
+      body: cleanOut.slice(0, MAX_MESSAGE_CHARS),
       recordMemory: true,
     });
     this.#refreshRoomCompletionState(actor, roomId);
     return {task: completed, artifact: art};
+  }
+
+  listExecutions(actor, {roomId = null, deviceId = null, state = null, limit = 80} = {}) {
+    this.#directory.assertOwner(actor);
+    const bridges = this.listBridgeWorkers(actor);
+    const rooms = this.listRooms(actor, {limit: 50});
+    const out = [];
+    for (const r of rooms) {
+      if (roomId && r.room_id !== roomId) continue;
+      const full = this.getRoom(actor, r.room_id, {includeArtifactContent: false});
+      const pMap = new Map(full.participants.map(p => [p.participant_id, p]));
+      for (const t of full.tasks) {
+        if (state && t.state !== state) continue;
+        const p = pMap.get(t.assignee_id) || null;
+        const targetDevice = t.fleet_device_id || t.result?.workerId || null;
+        if (deviceId && targetDevice !== deviceId) continue;
+        // Truthful progress: FAILED or CANCELLED tasks must NEVER report 100%
+        const safePct = t.state === 'COMPLETED' ? 100
+          : ['FAILED', 'CANCELLED'].includes(t.state) ? Math.min(99, Math.max(0, Number(t.progress_pct || 0)))
+          : Math.max(0, Math.min(99, Number(t.progress_pct || 0)));
+        out.push({
+          task_id: t.task_id,
+          room_id: r.room_id,
+          room_name: r.name,
+          project_id: r.project_id,
+          workspace_path: full.workspace_path,
+          title: t.title,
+          kind: t.kind,
+          wave: t.wave,
+          state: t.state,
+          progress_pct: safePct,
+          progress_stage: t.progress_stage,
+          error_code: t.error_code,
+          error_detail: t.error_detail,
+          fleet_device_id: targetDevice,
+          participant: p ? {
+            participant_id: p.participant_id,
+            provider: p.provider,
+            display_name: p.display_name,
+            role: p.role,
+            model: p.model,
+            sandbox: p.sandbox,
+            capabilities: p.capabilities,
+            health_code: p.health_code,
+          } : null,
+          artifact_key: t.result?.artifactKey || null,
+          artifact_version: t.result?.artifactVersion || null,
+          duration_ms: t.result?.durationMs || null,
+          created_at: t.created_at,
+          started_at: t.started_at,
+          finished_at: t.finished_at,
+          updated_at: t.updated_at,
+        });
+      }
+    }
+    out.sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+    return {executions: out.slice(0, limit), bridges};
+  }
+
+  coordinateRequest(actor, roomId, {prompt, targetParticipantIds = null, includeReview = true, autoAggregate = true, fleetDeviceId = null, idempotencyKey = null} = {}) {
+    const room = this.getRoom(actor, roomId, {includeArtifactContent: false});
+    check(!['PAUSED', 'STOPPED'].includes(room.state), 'ROOM_NOT_ACCEPTING_TASKS');
+    const cleanPrompt = safeText(prompt, MAX_TASK_PROMPT_CHARS, 'INVALID_TASK_PROMPT');
+    const coord = room.participants.find(p => p.participant_id === room.coordinator_id) || room.participants[0];
+    check(coord, 'COORDINATOR_NOT_SET');
+
+    // Select eligible worker participants (exclude unsupported/removed/room-collab-only from PC execution)
+    const workers = room.participants.filter(p => {
+      if (targetParticipantIds?.length && !targetParticipantIds.includes(p.participant_id)) return false;
+      if (p.invite_state === 'REMOVED') return false;
+      const spec = this.#registry.get(p.provider);
+      if (!spec || !spec.supported) return false;
+      return true;
+    });
+    const localWorkers = workers.filter(p => this.#registry.isLocalImmediate(p.provider) && !p.capabilities?.includes('room-collab-only'));
+    const chosen = localWorkers.length ? localWorkers : workers.filter(p => p.participant_id !== coord.participant_id);
+    check(chosen.length > 0, 'NO_ELIGIBLE_PARTICIPANTS');
+
+    const baseKey = idempotencyKey || `coord:${roomId}:${sha(cleanPrompt).slice(0, 16)}`;
+    const directiveMsg = this.postMessage(actor, roomId, {
+      fromId: `owner:${actor.id}`,
+      toId: coord.participant_id,
+      kind: 'assignment',
+      body: cleanPrompt,
+      recordMemory: true,
+      idempotencyKey: `${baseKey}:directive`,
+    });
+
+    const wave1 = [];
+    for (const p of chosen.slice(0, 4)) {
+      const roleFocus = p.role === 'researcher' ? '조사 및 사실 검증'
+        : p.role === 'implementer' ? '구현 및 테스트 검증'
+        : p.role === 'reviewer' ? '교차 검토 및 위험 분석'
+        : '전문 영역 분석';
+      const t = this.createTask(actor, roomId, {
+        title: `[총괄 분배 · ${roleFocus}] ${cleanPrompt.slice(0, 60)}`,
+        kind: p.role === 'implementer' ? 'implement' : p.role === 'reviewer' ? 'review' : 'research',
+        prompt: `[총괄 AI(${coord.display_name}) 업무 분배]\n원본 요청:\n${cleanPrompt}\n\n담당 역할(${roleFocus}) 기준으로 결과를 작성하고 다른 AI가 검토할 수 있도록 근거를 명시하세요.`,
+        assigneeId: p.participant_id,
+        wave: 1,
+        fleetDeviceId,
+        idempotencyKey: `${baseKey}:w1:${p.participant_id}`,
+      });
+      wave1.push(t);
+    }
+
+    let reviewTask = null;
+    if (includeReview && wave1.length >= 2) {
+      const reviewer = chosen.find(p => p.role === 'reviewer') || chosen[chosen.length - 1];
+      const deps = wave1.filter(t => t.assignee_id !== reviewer.participant_id).map(t => t.task_id);
+      if (deps.length) {
+        reviewTask = this.createTask(actor, roomId, {
+          title: `[교차 검토] ${cleanPrompt.slice(0, 64)}`,
+          kind: 'review',
+          prompt: `[총괄 AI(${coord.display_name}) 교차검토 요청]\n선행 참여 AI들의 답변과 산출물을 교차 검토하고, 누락·모순·위험 요소를 정리하세요.\n\n원본 요청:\n${cleanPrompt}`,
+          assigneeId: reviewer.participant_id,
+          dependsOn: deps,
+          wave: 2,
+          fleetDeviceId,
+          idempotencyKey: `${baseKey}:w2:${reviewer.participant_id}`,
+        });
+      }
+    }
+
+    let aggregateTask = null;
+    if (autoAggregate && this.#registry.isLocalImmediate(coord.provider) && !coord.capabilities?.includes('room-collab-only')) {
+      const allDeps = [...wave1.map(t => t.task_id), ...(reviewTask ? [reviewTask.task_id] : [])];
+      aggregateTask = this.createTask(actor, roomId, {
+        title: `[총괄 최종 취합] ${cleanPrompt.slice(0, 64)}`,
+        kind: 'aggregate',
+        prompt: `[총괄 AI(${coord.display_name}) 최종 취합]\n참여 AI들의 선행 결과와 교차검토 내용을 종합해 중복을 제거하고 사용자에게 반환할 최종 보고서를 작성하세요.\n\n원본 요청:\n${cleanPrompt}`,
+        assigneeId: coord.participant_id,
+        dependsOn: allDeps,
+        wave: reviewTask ? 3 : 2,
+        fleetDeviceId,
+        idempotencyKey: `${baseKey}:w3:${coord.participant_id}`,
+      });
+    }
+
+    this.postMessage(actor, roomId, {
+      fromId: coord.participant_id,
+      kind: 'assignment',
+      body: `[총괄 업무 분배 완료] ${wave1.length}개 병렬 작업${reviewTask ? ' + 교차검토 1건' : ''}${aggregateTask ? ' + 최종 취합 1건' : ' (외부 총괄 수동/MCP 취합 대기)'}을 등록했습니다.`,
+      recordMemory: true,
+      idempotencyKey: `${baseKey}:plan`,
+      autoHopDepth: 1,
+    });
+
+    return {
+      coordinator: coord,
+      directive_message: directiveMsg,
+      wave1_tasks: wave1,
+      review_task: reviewTask,
+      aggregate_task: aggregateTask,
+    };
   }
 
   #refreshRoomCompletionState(actor, roomId) {

@@ -111,10 +111,16 @@ export function discoverCliBinaries() {
     (isWin ? [join(home, 'AppData', 'Local', 'agy', 'bin', 'agy.exe')].find(existsSync) : null) ||
     null;
 
+  const ollama =
+    findInPath(isWin ? ['ollama.exe', 'ollama'] : ['ollama']) ||
+    (isWin ? [join(home, 'AppData', 'Local', 'Programs', 'Ollama', 'ollama.exe')].find(existsSync) : null) ||
+    null;
+
   return {
     'claude-code': claude,
     'codex': codex,
     'antigravity': agy,
+    'ollama-local': ollama,
   };
 }
 
@@ -669,13 +675,84 @@ export class ExternalBridgeAdapter {
   }
 }
 
+export class OllamaLocalAdapter {
+  constructor({binary = null} = {}) {
+    this.provider = 'ollama-local';
+    this.binary = binary || discoverCliBinaries()['ollama-local'];
+  }
+
+  probe() {
+    const base = probeBinaryVersion(this.binary, ['--version']);
+    if (!base.installed) {
+      return {provider: this.provider, installed: false, binary: this.binary, authOk: false, healthCode: 'CLI_UNAVAILABLE', message: base.error};
+    }
+    try {
+      const out = execFileSync(this.binary, ['list'], {
+        encoding: 'utf8',
+        timeout: 6000,
+        env: subscriptionEnv(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      const models = out.split(/\r?\n/).slice(1).map(l => l.trim().split(/\s+/)[0]).filter(Boolean);
+      return {
+        provider: this.provider,
+        installed: true,
+        binary: this.binary,
+        version: base.version,
+        authOk: models.length > 0,
+        subscriptionMode: 'local-ollama',
+        availableModels: models.slice(0, 12),
+        healthCode: models.length > 0 ? 'OK' : 'CLI_UNAVAILABLE',
+        message: models.length > 0 ? `Ollama 로컬 (${models.length}개 모델 보유)` : 'Ollama 설치됨 · 승인된 로컬 모델 없음',
+      };
+    } catch (err) {
+      return {
+        provider: this.provider,
+        installed: true,
+        binary: this.binary,
+        version: base.version,
+        authOk: false,
+        healthCode: 'CLI_UNAVAILABLE',
+        message: String(err?.stderr || err?.message || 'Ollama 데몬 미실행').slice(0, 180),
+      };
+    }
+  }
+
+  async execute({prompt, model = '', timeoutMs = 120_000, signal = null, onProgress = null}) {
+    if (!this.binary || !existsSync(this.binary)) {
+      return {ok: false, provider: this.provider, model: model || null, text: '', durationMs: 0, error: classifyProviderError({exitCode: 127, stderr: 'CLI_UNAVAILABLE'})};
+    }
+    if (!model) {
+      return {ok: false, provider: this.provider, model: null, text: '', durationMs: 0, error: {code: 'MODEL_REQUIRED', category: 'error', retryable: false, handoffSuggested: true, summary: 'Ollama 로컬 실행에는 승인된 모델 지정이 필요합니다'}};
+    }
+    if (onProgress) onProgress({pct: 15, stage: 'OLLAMA_RUNNING'});
+    const res = await runSubprocess({
+      command: this.binary,
+      args: ['run', model],
+      cwd: process.cwd(),
+      stdinText: prompt,
+      timeoutMs,
+      signal,
+    });
+    const text = res.stdout.trim();
+    if (res.exitCode !== 0 || res.timedOut || res.aborted || !text) {
+      return {ok: false, provider: this.provider, model, text, durationMs: res.durationMs, error: classifyProviderError(res)};
+    }
+    if (onProgress) onProgress({pct: 95, stage: 'OLLAMA_COMPLETED'});
+    return {ok: true, provider: this.provider, model, text, durationMs: res.durationMs, rawMeta: null, error: null};
+  }
+}
+
 export function createDefaultAdapterRegistry(overrides = {}) {
   const registry = new Map([
     ['claude-code', new ClaudeCodeAdapter()],
     ['codex', new CodexAdapter()],
     ['antigravity', new AntigravityAdapter()],
+    ['ollama-local', new OllamaLocalAdapter()],
     ['chatgpt-web', new ExternalBridgeAdapter({provider: 'chatgpt-web'})],
     ['claude-web', new ExternalBridgeAdapter({provider: 'claude-web'})],
+    ['gemini-web', new ExternalBridgeAdapter({provider: 'gemini-web'})],
     ['mcp-external', new ExternalBridgeAdapter({provider: 'mcp-external'})],
   ]);
   for (const [k, v] of Object.entries(overrides)) {

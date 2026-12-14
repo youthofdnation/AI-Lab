@@ -54,7 +54,7 @@ test('binding rejects cross-project, write elevation and CLI version drift',t=>{
 test('native command construction preserves explicit ID and read-only restrictions',()=>{
   const id=randomUUID(),s={mode:'resume',sessionId:id};
   const codex=sessionArgs('codex',s,{cwd:'/synthetic',outFile:'/synthetic/out.txt'});
-  assert.deepEqual(codex.slice(-3),['resume',id,'-']);assert.ok(codex.includes('read-only'));assert.ok(!codex.includes('--ephemeral'));
+  assert.ok(codex.includes('resume'));assert.deepEqual(codex.slice(-2),[id,'-']);assert.ok(codex.includes('read-only'));assert.ok(codex.includes('--skip-git-repo-check'));assert.ok(!codex.includes('--ephemeral'));
   const claude=sessionArgs('claude-code',s,{cwd:'/synthetic'});
   assert.deepEqual(claude.slice(-2),['--resume',id]);assert.ok(claude.includes('--restricted'));assert.ok(!claude.includes('--no-session-persistence'));
   assert.throws(()=>validateSessionSpec(s,'workspace-write'),/SESSION_WRITE_NOT_QUALIFIED/);

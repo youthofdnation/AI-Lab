@@ -52,6 +52,17 @@
    const s=String(text??'').replace(/\[([^\]\n]+)\]\([^\)\n]+\)/g,'$1').replace(/[\x60*#]/g,'').replace(/\s+/g,' ').trim();
    return s.length>max?s.slice(0,max)+'…':s;
  }
- function brand(provider){return provider==='chatgpt-web'||provider==='codex'?{css:'gpt',mark:'GPT'}:provider==='claude-code'||provider==='claude-web'?{css:'claude',mark:'C'}:provider==='antigravity'?{css:'gemini',mark:'G'}:{css:'other',mark:'AI'};}
- globalThis.RIANRoomsView=Object.freeze({esc,formatText,presentation,preview,brand});
+ function brand(provider){
+   if(provider==='chatgpt-web'||provider==='codex'||provider==='openai-api')return {css:'gpt',mark:provider==='codex'?'CX':'GPT'};
+   if(provider==='claude-code'||provider==='claude-web'||provider==='anthropic-api')return {css:'claude',mark:provider==='claude-code'?'CC':'C'};
+   if(provider==='antigravity'||provider==='gemini-web'||provider==='gemini-free-api')return {css:'gemini',mark:provider==='antigravity'?'AG':'G'};
+   if(provider==='ollama-local'||provider==='custom-local')return {css:'local',mark:'LOC'};
+   return {css:'other',mark:'AI'};
+ }
+ function extractMentions(text){
+   const matches=[];const re=/@([A-Za-z0-9가-힣._-]{1,40})/g;let m;
+   while((m=re.exec(String(text||''))))matches.push(m[1].toLowerCase());
+   return [...new Set(matches)];
+ }
+ globalThis.RIANRoomsView=Object.freeze({esc,formatText,presentation,preview,brand,extractMentions});
 })();

@@ -54,9 +54,14 @@ export function sessionArgs(provider,session,{cwd,model='',effort='',outFile}={}
     return args;
   }
   assert(typeof outFile==='string'&&outFile.length>0,'SESSION_OUTPUT_REQUIRED');
-  const args=['-a','never','exec','--json','--sandbox','read-only','-C',cwd,'-o',outFile];
+  if(session.mode==='resume'){
+    const args=['-a','never','-s','read-only','exec','resume','--json','--skip-git-repo-check','-o',outFile];
+    if(model)args.push('-m',model);
+    args.push(session.sessionId,'-');
+    return args;
+  }
+  const args=['-a','never','exec','--json','--sandbox','read-only','--skip-git-repo-check','-C',cwd,'-o',outFile];
   if(model)args.push('-m',model);
-  if(session.mode==='resume')args.push('resume',session.sessionId);
   args.push('-');
   return args;
 }

@@ -1,178 +1,719 @@
 (function () {
   'use strict';
-  const {esc,formatText,presentation,preview,brand}=globalThis.RIANRoomsView;
+  const {esc, formatText, presentation, preview, brand, extractMentions} = globalThis.RIANRoomsView;
   const $ = id => document.getElementById(id);
-  const LOCAL = new Set(['codex','claude-code','antigravity']);
-  const drafts=new Map();
-  const NAMES = {'chatgpt-web':'ChatGPT (웹)','claude-web':'Claude (웹)','codex':'Codex','claude-code':'Claude Code','antigravity':'Gemini · Antigravity','mcp-external':'외부 AI'};
-  const LABEL = {IDLE:'대기',PENDING:'대기',DISPATCHED:'전달됨',RUNNING:'진행 중',ACTIVE:'실행 중',JOINED:'참여 중',INVITED:'초대됨',AGGREGATING:'취합 중',COMPLETED:'완료',PAUSED:'일시 정지',STOPPED:'중단',FAILED:'실패',CANCELLED:'취소',HANDED_OFF:'인계됨',AUTH_ERROR:'인증 필요',RATE_LIMITED:'사용량 제한',QUOTA_LIMITED:'사용량 제한',QUOTA_EXCEEDED:'사용량 제한',ERROR:'오류',TIMEOUT:'시간 초과',OK:'정상'};
-  const ROLES = {coordinator:'총괄',researcher:'조사',implementer:'개발',reviewer:'검토',specialist:'전문가'};
-  let selected = null, rendered = null, current = null, es = null, refreshing = false, dirty = false, providers = {}, busy = false, lastTimeline = '', pendingOpen = null;
+  const LOCAL = new Set(['codex', 'claude-code', 'antigravity', 'ollama-local']);
+  const drafts = new Map();
+  const LABEL = {
+    IDLE: '대기', PENDING: '대기', DISPATCHED: '전달됨', RUNNING: '실행 중', ACTIVE: '실행 중',
+    JOINED: '참여 중', INVITED: '초대됨', AGGREGATING: '취합 중', COMPLETED: '완료',
+    PAUSED: '일시 정지', STOPPED: '중단', FAILED: '실패', CANCELLED: '취소',
+    HANDED_OFF: '인계됨', AUTH_ERROR: '인증 필요', RATE_LIMITED: '사용량 제한',
+    QUOTA_LIMITED: '사용량 제한', QUOTA_EXCEEDED: '사용량 제한', ERROR: '오류',
+    TIMEOUT: '시간 초과', OK: '정상', UNSUPPORTED_PROVIDER: '미지원',
+    ACTIVE_INVITE: '활성', USED: '사용 완료', EXPIRED: '만료됨', REVOKED: '철회됨',
+  };
+  const ROLES = {coordinator: '총괄', researcher: '조사', implementer: '개발', reviewer: '검토', specialist: '전문가'};
+  const CONN_LABELS = {
+    assistant_session: 'AI 비서 · 기존 대화',
+    subscription_cli: '구독 CLI',
+    official_mcp: '공식 MCP',
+    free_api: '무료 API',
+    paid_api: '유료 API',
+    local_llm: '로컬 AI',
+    other_external: '기타 외부 AI',
+  };
+  const RESP_LABELS = {
+    immediate: '즉시 응답 (자동 실행)',
+    polling: '주기적 확인 / 도구 호출 응답',
+    manual_join: '수동 참여 / 초대 응답',
+    unsupported: '자동 응답 미지원',
+  };
+
+  let activeView = 'rooms';
+  let selected = null, rendered = null, current = null, es = null;
+  let refreshing = false, dirty = false, busy = false, lastTimeline = '';
+  let providers = {}, bridges = [], catalog = [], categories = [], paidApiEnabled = false;
+  let activeCategory = 'all', providerQuery = '', selectedInviteProvider = null, latestInviteResult = null;
+  let executionsCache = [];
+
   const label = v => LABEL[v] || String(v || '—');
-  const badge = (v,custom=null) => '<span class="badge '+(['OK','JOINED','COMPLETED'].includes(v)?'ok':['RUNNING','ACTIVE','AGGREGATING'].includes(v)?'running':['FAILED','ERROR','AUTH_ERROR','TIMEOUT'].includes(v)?'auth':String(v).includes('LIMIT')||v==='QUOTA_EXCEEDED'?'quota':'')+'">'+esc(custom||label(v))+'</span>';
-  const notice = (msg, error=false) => { $('notice').textContent=msg; $('notice').classList.toggle('error',error); };
-  const readableError = code => ({AI_NOT_CONNECTED:'선택한 AI가 연결되어 있지 않습니다. 로컬 브리지를 확인하세요.',AI_NOT_AVAILABLE:'이 AI는 아직 작업방에서 응답할 수 없습니다.',ROOM_NOT_ACCEPTING_TASKS:'작업방이 일시 정지 또는 중단되어 있습니다.',UNAUTHENTICATED:'로그인 시간이 만료되었습니다. 연결 및 권한 설정에서 다시 로그인하세요.',OWNER_LOGIN_REQUIRED:'로그인이 필요합니다.',NOT_FOUND:'요청한 기능을 찾을 수 없습니다.'}[code] || '요청을 처리하지 못했습니다. ('+code+')');
-  async function api(path, opts={}) {
-    const res=await fetch(path,{credentials:'same-origin',...opts,headers:opts.body?{'content-type':'application/json'}:{},body:opts.body?JSON.stringify(opts.body):undefined});
-    const data=await res.json().catch(()=>({}));
-    if(!res.ok)throw Error(data.error||'HTTP_'+res.status);
+  const badgeClass = v => ['OK', 'JOINED', 'COMPLETED', 'CONNECTED', 'ACTIVE_INVITE'].includes(v) ? 'ok'
+    : ['RUNNING', 'ACTIVE', 'AGGREGATING', 'INVITE_READY', 'LOCAL_READY'].includes(v) ? 'running'
+    : ['FAILED', 'ERROR', 'AUTH_ERROR', 'TIMEOUT', 'REVOKED', 'EXPIRED'].includes(v) ? 'auth'
+    : String(v).includes('LIMIT') || v === 'QUOTA_EXCEEDED' || v === 'PAID_DISABLED' ? 'quota' : '';
+  const badge = (v, custom = null) => '<span class="badge ' + badgeClass(v) + '">' + esc(custom || label(v)) + '</span>';
+  const notice = (msg, error = false) => { $('notice').textContent = msg; $('notice').classList.toggle('error', error); };
+  const readableError = code => ({
+    AI_NOT_CONNECTED: '선택한 AI가 연결되어 있지 않습니다. 로컬 브리지 또는 장치 상태를 확인하세요.',
+    AI_NOT_AVAILABLE: '이 AI는 아직 작업방에서 응답할 수 없습니다.',
+    ROOM_NOT_ACCEPTING_TASKS: '작업방이 일시 정지 또는 중단되어 있습니다.',
+    UNAUTHENTICATED: '로그인 시간이 만료되었습니다. 연결 및 권한 설정에서 다시 로그인하세요.',
+    OWNER_LOGIN_REQUIRED: '로그인이 필요합니다.',
+    PAID_API_DISABLED: '유료 API는 기본 비활성화되어 있습니다. 구독 CLI 또는 무료/로컬 AI를 사용하세요.',
+    INVITE_EXPIRED: '만료된 초대 코드입니다.',
+    INVITE_REVOKED: '철회된 초대 코드입니다.',
+    INVITE_ALREADY_USED: '이미 사용된 1회 초대 코드입니다.',
+    INVITE_ROOM_MISMATCH: '다른 작업방의 초대 코드입니다.',
+    DUPLICATE_PARTICIPANT_JOIN: '이미 동일 대화 세션이 이 작업방에 참여 중입니다.',
+    AI_LOOP_LIMIT_REACHED: 'AI 간 자동 반복 한도에 도달하여 무한 루프를 차단했습니다.',
+    NO_ELIGIBLE_PARTICIPANTS: '실행 가능한 참여 AI가 없습니다. 먼저 AI를 초대하고 연결하세요.',
+    NOT_FOUND: '요청한 기능을 찾을 수 없습니다.',
+  }[code] || '요청을 처리하지 못했습니다. (' + code + ')');
+
+  async function api(path, opts = {}) {
+    const res = await fetch(path, {
+      credentials: 'same-origin',
+      ...opts,
+      headers: opts.body ? {'content-type': 'application/json'} : {},
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw Error(data.error || 'HTTP_' + res.status);
     return data;
   }
+
   async function action(fn, message) {
-    if(busy)return false;
-    busy=true;
-    try{await fn();if(message)notice(message);await refresh();return true;}
-    catch(e){notice(readableError(e.message),true);return false;}
-    finally{busy=false;if(current)updateTargets(current);}
+    if (busy) return false;
+    busy = true;
+    try {
+      await fn();
+      if (message) notice(message);
+      await refresh();
+      if (activeView === 'executions') await loadExecutions();
+      return true;
+    } catch (e) {
+      notice(readableError(e.message), true);
+      return false;
+    } finally {
+      busy = false;
+      if (current) updateTargets(current);
+    }
   }
-  function connected(p) {const info=providers[p.provider];return LOCAL.has(p.provider)&&Boolean(info?.viaBridge&&info?.authOk)&&(!p.capabilities?.includes('continuity-v1')||info.continuity_bindings?.some(x=>x.room_id===current?.room_id&&x.participant_id===p.participant_id));}
-  const eligible=p=>connected(p)&&(['JOINED','ACTIVE'].includes(p.invite_state)||(p.invite_state==='ERROR'&&p.health_code==='TIMEOUT'&&!p.capabilities?.includes('continuity-v1')));
-  const broadcastTargets=room=>[...new Set(room.participants.filter(p=>eligible(p)&&p.sandbox==='read-only').map(p=>p.provider))];
-  async function loadProviders(){
-    try{
-      const data=await api('/v2/rooms/api/providers');providers=data.providers||{};
-      const n=Object.entries(providers).filter(([k,p])=>LOCAL.has(k)&&p.viaBridge&&p.authOk).length;
-      $('connection-summary').textContent=n+'개 로컬 AI 연결';
-      $('providers').innerHTML=Object.entries(providers).map(([k,p])=>{
-        const local=LOCAL.has(k),ready=local&&Boolean(p.viaBridge&&p.authOk);
-        const status=ready?'온라인':local?(p.healthCode==='AUTH_ERROR'?'인증 필요':'연결되지 않음'):'외부 연결 준비 · 실제 웹 인증 별도';
-        return '<div class="provider"><strong>'+esc(NAMES[k]||k)+'</strong><small><span class="dot '+(ready?'ready':'')+'"></span>'+esc(status)+'</small></div>';
-      }).join('');
-      if(current)updateTargets(current);
-    }catch(e){$('connection-summary').textContent='AI 연결 상태 확인 실패';}
+
+  function switchView(view) {
+    activeView = view;
+    document.querySelectorAll('.view').forEach(s => s.classList.toggle('active', s.id === 'view-' + view));
+    document.querySelectorAll('.nav-tab').forEach(b => {
+      if (b.dataset.view === view) b.setAttribute('aria-current', 'page');
+      else b.removeAttribute('aria-current');
+    });
+    if (view === 'executions') loadExecutions();
+    if (view === 'providers') { renderProviderCatalog(); renderActiveInvites(); }
+    if (view === 'devices') renderDevices();
+    if (view === 'memory') renderMemoryView();
+    if (view === 'settings') renderSettings();
   }
-  async function loadRooms(){
-    const {rooms}=await api('/v2/rooms/api/rooms');
-    $('rooms-list').innerHTML=rooms.length?rooms.map(r=>'<button class="room-link" data-open-room="'+esc(r.room_id)+'" aria-current="'+(r.room_id===selected)+'"><strong>'+esc(r.name)+'</strong><small>'+esc(presentation(r).label||label(r.state))+' · AI '+Number(r.counts?.participants||0)+'명 · '+Number(r.counts?.tasks_done||0)+'/'+Number(r.counts?.tasks_total||0)+'</small></button>').join(''):'<div class="empty">작업방이 없습니다.</div>';
-    if(!selected&&rooms.length)await openRoom(rooms[0].room_id);
+
+  function connected(p) {
+    if (p.capabilities?.includes('room-collab-only')) return false;
+    const info = providers[p.provider];
+    return LOCAL.has(p.provider) && Boolean(info?.viaBridge && info?.authOk)
+      && (!p.capabilities?.includes('continuity-v1') || info.continuity_bindings?.some(x => x.room_id === current?.room_id && x.participant_id === p.participant_id));
   }
-  function shell(){
-    $('room-detail').innerHTML='<div id="room-heading" class="room-heading"></div><div class="room-layout"><section class="chat" aria-label="AI 대화"><div class="chat-header"><h3>대화</h3><small id="message-count">0개 메시지</small></div><div id="room-timeline" class="timeline" role="log" aria-label="대화 기록"></div><form id="ask-form" class="composer"><div class="row"><label class="sr-only" for="ask-target">받는 AI</label><select id="ask-target" name="participant_id" required></select><small id="ask-hint">연결된 AI에게 바로 전달</small></div><label class="sr-only" for="ask-body">메시지 입력</label><textarea id="ask-body" name="body" required maxlength="10000" placeholder="AI에게 질문하거나 업무를 요청하세요."></textarea><div class="row"><small>선택한 AI의 기존 실행 권한을 사용합니다.</small><button id="ask-send" type="submit">보내기</button></div></form></section><aside class="side-panels" aria-label="협업 관리"><details class="panel" id="panel-tasks" open><summary>작업 <small id="task-count"></small></summary><div class="panel-body" id="task-items"></div></details><details class="panel" id="panel-ai"><summary>참여 AI <small id="ai-count"></small></summary><div class="panel-body"><div id="participant-items"></div><details><summary>+ AI 초대</summary><form id="invite-form"><label>AI 선택<select name="provider"><option value="claude-code">Claude Code</option><option value="codex">Codex</option><option value="antigravity">Gemini · Antigravity</option><option value="chatgpt-web">ChatGPT 웹 (별도 연결)</option><option value="claude-web">Claude 웹 (별도 연결)</option><option value="mcp-external">기타 외부 AI (별도 연결)</option></select></label><label>표시 이름<input name="display_name" placeholder="자동 지정 가능"></label><label>역할<select name="role"><option value="researcher">조사</option><option value="reviewer">검토</option><option value="implementer">개발</option><option value="coordinator">총괄</option></select></label><details><summary>고급 설정</summary><label>모델<input name="model" placeholder="기본 모델"></label><label>실행 권한<select name="sandbox"><option value="read-only">읽기 전용</option><option value="workspace-write">작업공간 쓰기</option></select></label></details><button type="submit">초대</button></form></details></div></details><details class="panel" id="panel-artifacts"><summary>결과물 <small id="artifact-count"></small></summary><div id="artifact-items" class="panel-body"></div></details><details class="panel" id="panel-controls"><summary>고급 작업 관리</summary><div class="panel-body advanced"><button data-command="auto-dist" class="secondary">업무 자동 분배</button><button data-command="run-all">실행 및 자동 취합</button><button data-command="aggregate" class="secondary">결과 취합</button><button data-command="pause" class="warn">일시 정지</button><button data-command="resume" class="secondary">다시 시작</button><button data-command="stop" class="danger">작업방 중단</button><form id="intervene-form"><label>중간 지시<input name="note" required placeholder="진행 중인 업무에 반영"></label><button class="secondary" type="submit">지시 전달</button></form></div></details></aside></div>';
+  const eligible = p => connected(p) && (['JOINED', 'ACTIVE'].includes(p.invite_state) || (p.invite_state === 'ERROR' && p.health_code === 'TIMEOUT' && !p.capabilities?.includes('continuity-v1')));
+  const broadcastTargets = room => [...new Set(room.participants.filter(p => eligible(p) && p.sandbox === 'read-only').map(p => p.provider))];
+  const displayTime = ts => Number.isFinite(Number(ts)) ? new Date(Number(ts) * 1000).toLocaleString('ko-KR', {month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'}) : '';
+  const nameFor = (id, room) => {
+    const p = (room?.participants || []).find(x => x.participant_id === id);
+    return p ? p.display_name : String(id || '').startsWith('owner:') ? '나' : id === 'system' ? '시스템' : '협업 메시지';
+  };
+
+  async function loadProviders() {
+    try {
+      const data = await api('/v2/rooms/api/providers');
+      providers = data.providers || {};
+      bridges = data.bridges || [];
+      catalog = data.catalog || [];
+      categories = data.categories || [];
+      paidApiEnabled = data.paid_api_enabled === true;
+      const connectedCount = catalog.filter(c => c.connected).length;
+      const onlineDevs = bridges.filter(b => b.online).length;
+      $('connection-summary').textContent = connectedCount + '개 로컬 AI · 장치 ' + onlineDevs + '대 온라인';
+      $('header-dot').className = 'dot ' + (connectedCount > 0 ? 'ready' : '');
+      renderProviderCategories();
+      renderProviderCatalog();
+      renderDevices();
+      renderSettings();
+      if (current) updateTargets(current);
+    } catch {
+      $('connection-summary').textContent = 'AI 연결 상태 확인 실패';
+    }
   }
-  async function openRoom(roomId){
-    if(selected===roomId&&rendered===roomId)return;
-    if(selected&&$('ask-body'))drafts.set(selected,{body:$('ask-body').value,target:$('ask-target').value});
-    selected=roomId;
-    current=null;
-    rendered=null;
-    lastTimeline='';
-    if(es){es.close();es=null;}
-    try{
-      const {room}=await api('/v2/rooms/api/rooms/'+roomId+'?include_content=1');
-      if(selected!==roomId)return;
+
+  function renderProviderCategories() {
+    const box = $('provider-categories');
+    if (!box) return;
+    box.innerHTML = (categories.length ? categories : [{id: 'all', label: '전체'}]).map(c =>
+      '<button type="button" class="cat-tab" data-cat="' + esc(c.id) + '" aria-pressed="' + (c.id === activeCategory) + '">' + esc(c.label) + '</button>'
+    ).join('');
+  }
+
+  function renderProviderCatalog() {
+    const box = $('provider-catalog');
+    if (!box) return;
+    const q = providerQuery.trim().toLowerCase();
+    const list = catalog.filter(p => {
+      if (activeCategory !== 'all' && p.category !== activeCategory) return false;
+      if (q && !(p.id + ' ' + p.name + ' ' + p.limitation + ' ' + p.apiCostLabel).toLowerCase().includes(q)) return false;
+      return true;
+    });
+    box.innerHTML = list.length ? list.map(p => {
+      const visual = brand(p.id);
+      const statusText = p.connected ? p.liveStatusLabel
+        : p.connectionMode === 'assistant_session' || p.connectionMode === 'official_mcp'
+          ? '초대 가능 · 실제 웹 인증 별도'
+          : p.liveStatusLabel;
+      const cardCls = 'provider-card' + (!p.supported ? ' unsupported' : '') + (p.paidBlocked ? ' paid-blocked' : '');
+      const canConfigure = p.supported && !p.paidBlocked;
+      return '<article class="' + cardCls + '">' +
+        '<div class="row-between"><div class="row"><span class="avatar ' + visual.css + '">' + esc(p.shortName || visual.mark) + '</span><div><strong>' + esc(p.name) + '</strong><small>' + esc(CONN_LABELS[p.connectionMode] || p.connectionMode) + '</small></div></div>' + badge(p.liveStatus, statusText) + '</div>' +
+        '<div class="meta-tags">' +
+          '<span class="badge">' + esc(p.apiCostLabel || p.apiCost) + '</span>' +
+          '<span class="badge">' + (p.requiresPc ? 'PC 연결 필요' : 'PC 연결 불필요') + '</span>' +
+          '<span class="badge">' + esc(RESP_LABELS[p.responseMode] || p.responseMode) + '</span>' +
+        '</div>' +
+        '<small>' + esc(p.limitation) + '</small>' +
+        '<div class="row-between"><small>' + (p.version ? '버전 ' + esc(p.version) : (p.autonomousWakeup ? '즉시 실행 가능' : '자동 호출 미지원')) + '</small>' +
+          (canConfigure
+            ? '<button type="button" class="secondary" data-select-invite="' + esc(p.id) + '">' + (p.requiresPc ? '작업방에 추가' : '초대 문구 생성') + '</button>'
+            : '<button type="button" class="secondary" disabled>' + (p.paidBlocked ? '유료 API 잠금' : '연동 미지원') + '</button>') +
+        '</div></article>';
+    }).join('') : '<div class="empty">조건에 맞는 AI 공급자가 없습니다.</div>';
+    renderInviteDrawer();
+  }
+
+  function renderInviteDrawer() {
+    const box = $('provider-invite-drawer');
+    if (!box) return;
+    if (!selectedInviteProvider) {
+      box.innerHTML = latestInviteResult ? renderInviteResultBox(latestInviteResult) : '';
+      return;
+    }
+    const spec = catalog.find(x => x.id === selectedInviteProvider);
+    if (!spec) { box.innerHTML = ''; return; }
+    const modelOptions = (spec.availableModels || []).map(m => '<option value="' + esc(m) + '">' + esc(m) + '</option>').join('');
+    box.innerHTML = '<div class="card"><div class="row-between"><h3>' + esc(spec.name) + ' 작업방 초대 설정</h3><button type="button" class="ghost" data-close-drawer="1">닫기</button></div>' +
+      (!current ? '<p class="task-error">먼저 "AI 협업방" 탭에서 작업방을 선택하거나 생성하세요.</p>' :
+      '<form id="provider-invite-form" class="stack">' +
+        '<input type="hidden" name="provider" value="' + esc(spec.id) + '">' +
+        '<div class="card-grid">' +
+          '<label>표시 이름 <input name="display_name" value="' + esc(spec.name) + '" required maxlength="80"></label>' +
+          '<label>역할 <select name="role"><option value="researcher">조사</option><option value="implementer">개발</option><option value="reviewer">검토</option><option value="coordinator">총괄</option><option value="specialist">전문가</option></select></label>' +
+          '<label>모델 <input name="model" list="invite-model-list" placeholder="기본 모델"><datalist id="invite-model-list">' + modelOptions + '</datalist></label>' +
+          '<label>연결 방식 <select name="connection_mode"><option value="' + esc(spec.connectionMode) + '">' + esc(CONN_LABELS[spec.connectionMode] || spec.connectionMode) + '</option><option value="official_mcp">공식 MCP</option></select></label>' +
+          '<label>응답 방식 <select name="response_mode"><option value="' + esc(spec.responseMode) + '">' + esc(RESP_LABELS[spec.responseMode] || spec.responseMode) + '</option><option value="polling">주기적 확인</option><option value="manual_join">수동 참여</option></select></label>' +
+          (spec.requiresPc ? '<label>실행 권한 <select name="sandbox"><option value="read-only">읽기 전용</option><option value="workspace-write">작업공간 쓰기</option></select></label>' : '<label>권한 범위 <input value="작업방 협업 전용 (PC 실행 권한 없음)" disabled></label>') +
+        '</div>' +
+        '<div class="row">' +
+          (spec.requiresPc ? '<button type="submit" data-invite-mode="participant">로컬 AI 바로 추가</button>' : '') +
+          '<button type="submit" class="' + (spec.requiresPc ? 'secondary' : '') + '" data-invite-mode="invite">1회 초대 코드 · 초대 문구 발급</button>' +
+        '</div>' +
+      '</form>') +
+      (latestInviteResult ? renderInviteResultBox(latestInviteResult) : '') +
+      '</div>';
+  }
+
+  function renderInviteResultBox(inv) {
+    return '<div class="invite-box"><div class="row-between"><strong>초대 문구 발급 완료 (' + esc(inv.display_name) + ' · 코드 ' + esc(inv.invite_code) + ')</strong><button type="button" class="secondary" data-copy-invite="1">초대 문구 복사</button></div>' +
+      '<small>비밀키·토큰이 포함되지 않으며 현재 작업방에만 유효합니다. (만료: ' + esc(displayTime(inv.expires_at)) + ')</small>' +
+      '<pre id="latest-join-phrase">' + esc(inv.join_phrase) + '</pre></div>';
+  }
+
+  function renderActiveInvites() {
+    const box = $('active-invites-list');
+    if (!box) return;
+    if (!current) { box.innerHTML = '<div class="empty">작업방을 선택하면 초대 목록이 표시됩니다.</div>'; return; }
+    const invs = current.invites || [];
+    box.innerHTML = invs.length ? invs.map(i =>
+      '<div class="list-item row-between"><div>' + badge(i.status === 'ACTIVE' ? 'ACTIVE_INVITE' : i.status) + ' <strong>' + esc(i.display_name) + ' (' + esc(i.provider) + ' · ' + esc(ROLES[i.role] || i.role) + ')</strong><small>코드 ' + esc(i.code_hint) + ' · 사용 ' + Number(i.uses_count) + '/' + Number(i.max_uses) + ' · 만료 ' + esc(displayTime(i.expires_at)) + '</small></div>' +
+      (i.status === 'ACTIVE' ? '<button type="button" class="danger" data-revoke-invite="' + esc(i.invite_id) + '">초대 철회</button>' : '') + '</div>'
+    ).join('') : '<div class="empty">아직 발급된 작업방 초대가 없습니다.</div>';
+  }
+
+  async function loadExecutions() {
+    try {
+      const dev = $('exec-filter-device')?.value || '';
+      const st = $('exec-filter-state')?.value || '';
+      const qs = new URLSearchParams();
+      if (dev) qs.set('device_id', dev);
+      if (st) qs.set('state', st);
+      const data = await api('/v2/rooms/api/executions' + (qs.toString() ? '?' + qs.toString() : ''));
+      executionsCache = data.executions || [];
+      bridges = data.bridges || bridges;
+      renderExecutionsView();
+    } catch (e) {
+      notice(readableError(e.message), true);
+    }
+  }
+
+  function renderExecutionsView() {
+    const devSel = $('exec-filter-device');
+    if (devSel) {
+      const prev = devSel.value;
+      devSel.innerHTML = '<option value="">전체 장치</option>' + bridges.map(b =>
+        '<option value="' + esc(b.worker_id) + '">' + esc(b.hostname) + ' (' + esc(b.telemetry?.device_type || 'PC') + (b.online ? ' · 온라인' : ' · 오프라인') + ')</option>'
+      ).join('');
+      if ([...devSel.options].some(o => o.value === prev)) devSel.value = prev;
+    }
+    const running = executionsCache.filter(x => x.state === 'RUNNING').length;
+    const pending = executionsCache.filter(x => x.state === 'PENDING').length;
+    const done = executionsCache.filter(x => x.state === 'COMPLETED').length;
+    const failed = executionsCache.filter(x => x.state === 'FAILED').length;
+    $('exec-metrics').innerHTML =
+      '<div class="metric"><small>실행 중</small><strong>' + running + '</strong></div>' +
+      '<div class="metric"><small>대기 중</small><strong>' + pending + '</strong></div>' +
+      '<div class="metric"><small>성공 완료</small><strong style="color:#14644b">' + done + '</strong></div>' +
+      '<div class="metric"><small>실패 / 오류</small><strong style="color:#b02839">' + failed + '</strong></div>' +
+      '<div class="metric"><small>온라인 실행 장치</small><strong>' + bridges.filter(b => b.online).length + ' / ' + bridges.length + '</strong></div>';
+
+    const list = $('executions-list');
+    list.innerHTML = executionsCache.length ? executionsCache.map(ex => {
+      const isFailed = ex.state === 'FAILED';
+      const isCancelled = ex.state === 'CANCELLED';
+      const isDone = ex.state === 'COMPLETED';
+      const isActive = !isFailed && !isCancelled && !isDone;
+      const pct = isDone ? 100 : Math.min(99, Math.max(0, Number(ex.progress_pct || 0)));
+      const b = bridges.find(x => x.worker_id === ex.fleet_device_id) || bridges.find(x => x.online);
+      const tel = b?.telemetry || {};
+      const resLine = tel.ram_total_gb ? ('RAM ' + tel.ram_used_gb + '/' + tel.ram_total_gb + 'GB' + (tel.gpu_name ? ' · GPU ' + tel.gpu_name + ' (' + tel.gpu_vram_used_mb + '/' + tel.gpu_vram_total_mb + 'MB)' : '')) : '자원 정보 대기';
+      const bar = isFailed
+        ? '<div class="progress failed"><div style="width:' + Math.max(10, pct) + '%"></div></div><div class="task-error">실패 (' + esc(ex.error_code || 'ERROR') + '): ' + esc(ex.error_detail || '작업 실패 — 완료로 표시하지 않음') + '</div>'
+        : isCancelled
+          ? '<div class="task-neutral">작업이 취소되었습니다.</div>'
+          : isDone
+            ? '<div class="progress done"><div style="width:100%"></div></div><div class="task-success">완료' + (ex.duration_ms ? ' (' + (ex.duration_ms / 1000).toFixed(1) + '초)' : '') + (ex.artifact_key ? ' · 산출물 ' + esc(ex.artifact_key) + ' v' + Number(ex.artifact_version || 1) : '') + '</div>'
+            : '<div class="progress"><div style="width:' + pct + '%"></div></div><div class="task-neutral">' + esc(ex.progress_stage || '대기 중') + ' · ' + pct + '%</div>';
+
+      return '<article class="exec-row ' + (isFailed ? 'failed' : '') + '">' +
+        '<div class="row-between"><div class="row">' + badge(ex.state) + '<strong>' + esc(ex.title) + '</strong></div><small>' + esc(ex.room_name) + ' · Wave ' + Number(ex.wave || 1) + '</small></div>' +
+        '<div class="meta-tags">' +
+          '<span class="badge">AI: ' + esc(ex.participant?.display_name || '미지정') + (ex.participant?.model ? ' (' + esc(ex.participant.model) + ')' : '') + '</span>' +
+          '<span class="badge">장치: ' + esc(ex.fleet_device_id || '자동 배정') + '</span>' +
+          '<span class="badge">권한: ' + (ex.participant?.sandbox === 'workspace-write' ? '작업공간 쓰기' : '읽기 전용') + '</span>' +
+          (ex.participant?.capabilities?.includes('continuity-v1') ? '<span class="badge ok">공식 세션 재개</span>' : '') +
+          '<span class="badge">' + esc(resLine) + '</span>' +
+        '</div>' +
+        bar +
+        '<div class="row">' +
+          '<button type="button" class="secondary" data-jump-room="' + esc(ex.room_id) + '">작업방 보기</button>' +
+          (isActive ? '<button type="button" class="danger" data-exec-cancel="' + esc(ex.room_id) + ':' + esc(ex.task_id) + '">작업 취소</button>' : '') +
+        '</div></article>';
+    }).join('') : '<div class="empty">표시할 원격 실행 작업이 없습니다.</div>';
+  }
+
+  function renderDevices() {
+    const box = $('devices-list');
+    if (!box) return;
+    box.innerHTML = bridges.length ? bridges.map(b => {
+      const tel = b.telemetry || {};
+      const readyList = Object.entries(b.providers || {}).filter(([, v]) => v?.authOk).map(([k, v]) => k + (v.version ? ' (' + v.version + ')' : ''));
+      const bindCount = Object.values(b.providers || {}).reduce((acc, v) => acc + (Array.isArray(v?.continuity_bindings) ? v.continuity_bindings.length : 0), 0);
+      return '<article class="card stack">' +
+        '<div class="row-between"><strong>' + esc(b.hostname) + '</strong>' + badge(b.online ? 'OK' : 'ERROR', b.online ? '온라인' : '오프라인 (' + Number(b.age_seconds || 0) + '초 전)') + '</div>' +
+        '<div class="meta-tags">' +
+          '<span class="badge">' + esc(tel.device_type || tel.platform || 'PC') + '</span>' +
+          (tel.cpu_count ? '<span class="badge">CPU ' + Number(tel.cpu_count) + '코어</span>' : '') +
+          (tel.ram_total_gb ? '<span class="badge">RAM ' + tel.ram_used_gb + '/' + tel.ram_total_gb + 'GB</span>' : '') +
+          (tel.gpu_name ? '<span class="badge">GPU ' + esc(tel.gpu_name) + ' (' + tel.gpu_vram_used_mb + '/' + tel.gpu_vram_total_mb + 'MB)</span>' : '') +
+          '<span class="badge">세션 바인딩 ' + bindCount + '건</span>' +
+        '</div>' +
+        '<small>워커 ID: ' + esc(b.worker_id) + '</small>' +
+        '<small>작업공간 루트: ' + esc((b.workspace_hints || []).join(', ') || '미지정') + '</small>' +
+        '<div><small>연결된 CLI:</small><div class="meta-tags" style="margin-top:4px">' + (readyList.length ? readyList.map(x => '<span class="badge ok">' + esc(x) + '</span>').join('') : '<span class="badge">없음</span>') + '</div></div>' +
+      '</article>';
+    }).join('') : '<div class="empty">등록된 온라인 PC 실행 브리지가 없습니다.</div>';
+  }
+
+  function renderMemoryView() {
+    const box = $('memory-view-body');
+    if (!box) return;
+    if (!current) { box.innerHTML = '<div class="empty">작업방을 선택하면 공동 기억과 결과물이 표시됩니다.</div>'; return; }
+    const recs = current.memory?.records || [];
+    const arts = current.artifacts || [];
+    const handoffs = current.handoffs || [];
+    box.innerHTML =
+      '<div class="card stack"><h3>ProjectMemory 기록 (프로젝트 ' + esc(current.project_id) + ' · 최신 리비전 ' + Number(current.memory_head_revision || 0) + ')</h3>' +
+        (recs.length ? recs.slice().reverse().map(r => '<div class="list-item"><small>rev ' + Number(r.revision) + ' · ' + esc(r.item?.kind || '') + ' · ' + esc(r.author?.provider || '') + '</small><div>' + esc(r.item?.text || '') + '</div></div>').join('') : '<div class="empty">기록된 공동 기억이 없습니다.</div>') +
+      '</div>' +
+      '<div class="card stack"><h3>버전 관리 산출물 (' + arts.length + '개)</h3>' +
+        (arts.length ? arts.map(a => '<details class="list-item"><summary><strong>' + esc(a.title || a.artifact_key) + ' · v' + Number(a.version) + '</strong> <small>SHA-256 ' + esc(String(a.sha256 || '').slice(0, 12)) + ' · ' + Number(a.byte_size || 0) + ' B</small></summary><div class="message-body" style="margin-top:8px">' + formatText(a.content || a.summary || '') + '</div></details>').join('') : '<div class="empty">산출물 없음</div>') +
+      '</div>' +
+      '<div class="card stack"><h3>AI 작업 인계 기록 (' + handoffs.length + '건)</h3>' +
+        (handoffs.length ? handoffs.map(h => '<div class="list-item"><strong>' + esc(h.trigger) + ': ' + esc(h.packet?.from?.display_name || '미지정') + ' → ' + esc(h.packet?.to?.display_name || h.to_id) + '</strong><small>' + esc(h.packet?.reason || '') + '</small></div>').join('') : '<div class="empty">인계 기록 없음</div>') +
+      '</div>';
+  }
+
+  function renderSettings() {
+    const box = $('paid-api-status');
+    if (box) box.innerHTML = paidApiEnabled ? badge('QUOTA_EXCEEDED', '유료 API 활성화됨') : badge('OK', '유료 API 비활성화 (기본 안전 상태)');
+  }
+
+  async function loadRooms() {
+    const {rooms} = await api('/v2/rooms/api/rooms');
+    $('rooms-list').innerHTML = rooms.length ? rooms.map(r =>
+      '<button class="room-link" data-open-room="' + esc(r.room_id) + '" aria-current="' + (r.room_id === selected) + '">' +
+      '<strong>' + esc(r.name) + '</strong><small>' + esc(presentation(r).label || label(r.state)) + ' · AI ' + Number(r.counts?.participants || 0) + '명 · ' + Number(r.counts?.tasks_done || 0) + '/' + Number(r.counts?.tasks_total || 0) + '</small></button>'
+    ).join('') : '<div class="empty">작업방이 없습니다.</div>';
+    if (!selected && rooms.length) await openRoom(rooms[0].room_id);
+  }
+
+  function shell() {
+    $('room-detail').innerHTML =
+      '<div class="room-main">' +
+        '<section class="chat-card" aria-label="AI 대화">' +
+          '<div id="room-heading" class="chat-top"></div>' +
+          '<div id="room-timeline" class="timeline" role="log" aria-label="대화 기록"></div>' +
+          '<form id="ask-form" class="composer">' +
+            '<div id="mention-bar" class="mention-bar"></div>' +
+            '<div class="composer-controls">' +
+              '<label class="sr-only" for="ask-target">받는 AI</label><select id="ask-target" name="participant_id" required></select>' +
+              '<label class="sr-only" for="ask-device">실행 장치</label><select id="ask-device" name="fleet_device_id"><option value="">장치 자동 선택</option></select>' +
+              '<small id="ask-hint">연결된 AI에게 바로 전달</small>' +
+            '</div>' +
+            '<label class="sr-only" for="ask-body">메시지 입력</label>' +
+            '<textarea id="ask-body" name="body" required maxlength="200000" placeholder="@멘션 또는 전체 AI를 선택해 업무를 지시하세요. 긴 전문도 잘리지 않고 공유됩니다."></textarea>' +
+            '<div class="row-between"><small>승인된 작업방 메시지만 공유 · PC 실행은 승인된 로컬 브리지에서만 수행</small><button id="ask-send" type="submit">보내기</button></div>' +
+          '</form>' +
+        '</section>' +
+        '<aside class="side-panels" aria-label="협업 관리">' +
+          '<details class="panel" id="panel-tasks" open><summary>실행 작업 <small id="task-count"></small></summary><div class="panel-body" id="task-items"></div></details>' +
+          '<details class="panel" id="panel-ai" open><summary>참여 AI <small id="ai-count"></small></summary><div class="panel-body"><div id="participant-items"></div><button type="button" class="secondary" style="width:100%;margin-top:8px" data-goto-invite="1">+ AI 초대 · 연결 설정</button></div></details>' +
+          '<details class="panel" id="panel-artifacts"><summary>산출물 <small id="artifact-count"></small></summary><div id="artifact-items" class="panel-body"></div></details>' +
+          '<details class="panel" id="panel-controls"><summary>작업방 제어</summary><div class="panel-body stack"><button data-command="auto-dist" class="secondary">업무 자동 분배</button><button data-command="run-all">실행 및 자동 취합</button><button data-command="aggregate" class="secondary">결과 취합</button><button data-command="pause" class="warn">일시 정지</button><button data-command="resume" class="secondary">다시 시작</button><button data-command="stop" class="danger">작업방 중단</button><form id="intervene-form"><label>중간 지시<input name="note" required placeholder="진행 중인 업무에 즉시 반영"></label><button class="secondary" type="submit" style="width:100%;margin-top:6px">지시 전달</button></form></div></details>' +
+        '</aside>' +
+      '</div>';
+  }
+
+  async function openRoom(roomId) {
+    if (selected === roomId && rendered === roomId) return;
+    if (selected && $('ask-body')) drafts.set(selected, {body: $('ask-body').value, target: $('ask-target').value});
+    selected = roomId; current = null; rendered = null; lastTimeline = '';
+    if (es) { es.close(); es = null; }
+    try {
+      const {room} = await api('/v2/rooms/api/rooms/' + roomId + '?include_content=1');
+      if (selected !== roomId) return;
       renderRoom(room);
-      const draft=drafts.get(roomId);
-      if(draft){$('ask-body').value=draft.body;if([...$('ask-target').options].some(o=>o.value===draft.target&&!o.disabled))$('ask-target').value=draft.target;}
-      es=new EventSource('/v2/rooms/api/rooms/'+roomId+'/events?stream=1');
-      const onEvent=()=>{if(selected===roomId)refresh();};
-      es.onmessage=onEvent;
-      ['task.created','task.progress','message.posted','artifact.published','handoff.created','room.state','room.coordinator_changed','participant.status','participant.quota_error','participant.auth_error','participant.invited'].forEach(t=>es.addEventListener(t,onEvent));
-      document.querySelectorAll('[data-open-room]').forEach(b=>b.setAttribute('aria-current',String(b.dataset.openRoom===selected)));
-    }catch(e){if(selected===roomId)notice(readableError(e.message),true);}
-  }
-  async function refresh(){
-    if(!selected)return;
-    if(refreshing){dirty=true;return;}
-    refreshing=true;
-    const id=selected;
-    try{const {room}=await api('/v2/rooms/api/rooms/'+id+'?include_content=1');if(selected===id)renderRoom(room);await loadRooms();}
-    catch(e){if(selected===id)notice(readableError(e.message),true);}
-    finally{refreshing=false;if(dirty){dirty=false;setTimeout(refresh,150);}}
-  }
-  function updateTargets(room){
-    const target=$('ask-target');if(!target)return;
-    const choices=room.participants.filter(p=>LOCAL.has(p.provider)),n=broadcastTargets(room).length;
-    const all=n>=2?'<option value="all">연결된 AI 전체 ('+n+'명 · 읽기 전용)</option>':'';
-    const html=choices.length?choices.map(p=>'<option value="'+esc(p.participant_id)+'" '+(eligible(p)?'':'disabled')+'>'+esc(p.display_name)+(eligible(p)?(p.health_code==='TIMEOUT'?' · 재시도 가능':''):' · 응답 대기')+'</option>').join('')+all:'<option value="">먼저 AI를 초대하세요</option>';
-    if(target.dataset.options!==html){const val=target.value;target.innerHTML=html;target.dataset.options=html;if([...target.options].some(o=>o.value===val&&!o.disabled))target.value=val;}
-    const available=choices.some(p=>eligible(p))&&!['STOPPED','PAUSED'].includes(room.state);
-    $('ask-send').disabled=!available||busy;
-    $('ask-hint').textContent=available?'선택한 AI의 실제 응답을 받아옵니다.':'연결된 AI 또는 실행 가능한 작업방이 필요합니다.';
-  }
-  const displayTime = ts => Number.isFinite(Number(ts))?new Date(Number(ts)*1000).toLocaleString('ko-KR',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}):'';
-  function nameFor(id,room){const p=room.participants.find(p=>p.participant_id===id);return p?p.display_name:String(id||'').startsWith('owner:')?'나':id==='system'?'시스템':'협업 메시지';}
-  function updateTimeline(room){
-    const el=$('room-timeline');const ms=room.messages||[];
-    const signature=ms.map(m=>m.message_id+':'+m.seq).join('|')+'|'+(room.artifacts||[]).map(a=>a.artifact_id+':'+a.version).join('|');
-    $('message-count').textContent=ms.length+'개 메시지';
-    if(lastTimeline===signature&&el.childNodes.length)return;
-    const nearBottom=el.scrollHeight-el.scrollTop-el.clientHeight<100||!el.childNodes.length;
-    const top=el.scrollTop,expanded=new Set([...el.querySelectorAll('details[open][data-message]')].map(d=>d.dataset.message));
-    lastTimeline=signature;
-    el.innerHTML=ms.length?ms.map(m=>{
-      const own=String(m.from_id).startsWith('owner:'),p=room.participants.find(p=>p.participant_id===m.from_id),visual=brand(p?.provider);
-      const from=nameFor(m.from_id,room),to=m.to_id?' → '+nameFor(m.to_id,room):'';
-      const artifact=(room.artifacts||[]).find(a=>a.artifact_id===m.artifact_id&&a.version===m.artifact_version);
-      const body=String(artifact?.content||m.body||''),long=body.length>650||body.split('\n').length>12;
-      const title=m.kind==='assignment'?'업무 지시 전문':m.kind==='question'?'질문 전문':'답변 전문';
-      const bodyHtml=long?'<details class="long-report" data-message="'+esc(m.message_id)+'" '+(expanded.has(m.message_id)?'open':'')+'><summary><span>'+esc(preview(body))+'</span><strong>'+title+' 보기</strong></summary>'+formatText(body)+'</details>':formatText(body);
-      return '<article class="message '+(own?'own':'')+(m.kind==='system'?' system':'')+'"><span class="avatar '+visual.css+'" aria-hidden="true">'+esc(own?'나':visual.mark)+'</span><div class="message-main"><div class="message-meta"><strong>'+esc(from+to)+'</strong><small>'+esc(displayTime(m.created_at))+'</small></div><div class="message-body">'+bodyHtml+'</div></div></article>';
-    }).join(''):'<div class="empty">아직 대화가 없습니다. 아래에서 연결된 AI에게 첫 질문을 보내세요.</div>';
-    el.scrollTop=nearBottom?el.scrollHeight:top;
-  }
-  function renderRoom(room){
-    if(rendered!==room.room_id){shell();rendered=room.room_id;lastTimeline='';}
-    current=room;
-    const coord=room.participants.find(p=>p.participant_id===room.coordinator_id);
-    const result=presentation(room);
-    $('room-heading').innerHTML='<div class="row"><h2>'+esc(room.name)+'</h2>'+badge(result.state,result.label)+'</div><div class="muted">총괄 '+esc(coord?.display_name||'미지정')+' · 공동 기억 '+Number(room.memory_head_revision||0)+' · 프로젝트 '+esc(room.project_id)+'</div><details><summary>협업 목표</summary><p>'+esc(room.goal)+'</p></details>';
-    updateTargets(room);updateTimeline(room);
-    $('ai-count').textContent=room.participants.length+'명';
-    $('participant-items').innerHTML=room.participants.map(p=>'<div class="list-item"><span class="dot '+(connected(p)?'ready':'')+'"></span>'+esc(p.display_name)+'<div class="task-meta">'+esc(ROLES[p.role]||p.role)+' · '+esc(p.sandbox==='workspace-write'?'작업공간 쓰기':'읽기 전용')+'</div>'+(!LOCAL.has(p.provider)?'<small>웹 연결 별도</small>':badge(p.health_code==='OK'?(connected(p)?'OK':'INVITED'):p.health_code))+(p.participant_id!==room.coordinator_id?'<button class="secondary" data-set-coord="'+esc(p.participant_id)+'">총괄 지정</button>':' <small>총괄</small>')+'</div>').join('')||'<div class="empty">참여 AI 없음</div>';
-    const tasks=room.tasks||[],finished=tasks.filter(t=>t.state==='COMPLETED').length;
-    $('task-count').textContent=finished+'/'+tasks.length+(result.failed?' · 실패 '+result.failed:'');
-    const taskBox=$('task-items');
-    // Do not replace an active handoff selector while the owner is using it.
-    if(!taskBox.contains(document.activeElement)){
-      const ordered=[...tasks].reverse().sort((a,b)=>Number(['COMPLETED','FAILED','CANCELLED'].includes(a.state))-Number(['COMPLETED','FAILED','CANCELLED'].includes(b.state)));
-      taskBox.innerHTML=ordered.map(t=>{
-        const active=!['COMPLETED','FAILED','CANCELLED','STOPPED'].includes(t.state);
-        const pct=Math.max(0,Math.min(100,Number(t.progress_pct)||0));
-        const progress=t.state==='FAILED'?'<div class="task-error">'+esc(t.error_code==='TIMEOUT'?'시간 초과 — 미완료':t.error_detail||t.error_code||'작업 실패')+'</div>':t.state==='CANCELLED'?'<div class="task-neutral">취소됨</div>':t.state==='COMPLETED'?'<div class="task-success">성공적으로 완료</div>':'<div class="progress active" role="progressbar" aria-valuenow="'+pct+'" aria-valuemin="0" aria-valuemax="100"><div style="width:'+pct+'%"></div></div>';
-        const options=room.participants.filter(p=>LOCAL.has(p.provider)&&p.participant_id!==t.assignee_id).map(p=>'<option value="'+esc(p.participant_id)+'">'+esc(p.display_name)+'</option>').join('');
-        return '<div class="list-item">'+badge(t.state)+'<strong class="task-title">'+esc(t.title)+'</strong><div class="task-meta">'+esc(nameFor(t.assignee_id,room))+(active?' · '+pct+'%':'')+'</div>'+progress+(active?'<details><summary class="muted">작업 관리</summary>'+(options?'<select aria-label="인계 대상 AI" data-handoff-target="'+esc(t.task_id)+'">'+options+'</select><button class="secondary" data-handoff-btn="'+esc(t.task_id)+'">인계</button>':'')+'<button class="danger" data-cancel-task="'+esc(t.task_id)+'">취소</button></details>':'')+'</div>';
-      }).join('')||'<div class="empty">작업 없음</div>';
+      const draft = drafts.get(roomId);
+      if (draft) {
+        $('ask-body').value = draft.body;
+        if ([...$('ask-target').options].some(o => o.value === draft.target && !o.disabled)) $('ask-target').value = draft.target;
+      }
+      es = new EventSource('/v2/rooms/api/rooms/' + roomId + '/events?stream=1');
+      const onEvent = () => { if (selected === roomId) refresh(); };
+      es.onmessage = onEvent;
+      ['task.created', 'task.progress', 'message.posted', 'artifact.published', 'handoff.created', 'room.state', 'room.coordinator_changed', 'participant.status', 'participant.quota_error', 'participant.auth_error', 'participant.invited', 'participant.joined', 'invite.created', 'invite.revoked'].forEach(t => es.addEventListener(t, onEvent));
+      document.querySelectorAll('[data-open-room]').forEach(b => b.setAttribute('aria-current', String(b.dataset.openRoom === selected)));
+    } catch (e) {
+      if (selected === roomId) notice(readableError(e.message), true);
     }
-    const arts=room.artifacts||[];
-    $('artifact-count').textContent=arts.length+'개';
-    const artifactBox=$('artifact-items'),opened=new Set([...artifactBox.querySelectorAll('details[open]')].map(d=>d.dataset.artifact));
-    artifactBox.innerHTML=arts.map(a=>'<details class="list-item artifact" data-artifact="'+esc(a.artifact_key+':'+a.version)+'" '+(opened.has(a.artifact_key+':'+a.version)?'open':'')+'><summary>'+esc(a.title||a.artifact_key)+' · v'+Number(a.version)+'</summary><div class="muted">SHA-256 '+esc(String(a.sha256||'').slice(0,12))+'</div><div class="message-body">'+formatText(a.content||a.summary||'')+'</div></details>').join('')||'<div class="empty">결과물 없음</div>';
   }
-  $('rooms-list').addEventListener('click',ev=>{const b=ev.target.closest('[data-open-room]');if(b)openRoom(b.dataset.openRoom);});
-  $('create-room-form').addEventListener('submit',async ev=>{
-    ev.preventDefault();const form=ev.target,data=Object.fromEntries(new FormData(form).entries());
-    await action(async()=>{const {room}=await api('/v2/rooms/api/rooms',{method:'POST',body:data});form.reset();$('create-room-panel').open=false;await loadRooms();await openRoom(room.room_id);},'작업방 생성 완료');
+
+  async function refresh() {
+    if (!selected) return;
+    if (refreshing) { dirty = true; return; }
+    refreshing = true;
+    const id = selected;
+    try {
+      const {room} = await api('/v2/rooms/api/rooms/' + id + '?include_content=1');
+      if (selected === id) {
+        renderRoom(room);
+        if (activeView === 'providers') renderActiveInvites();
+        if (activeView === 'memory') renderMemoryView();
+      }
+      await loadRooms();
+    } catch (e) {
+      if (selected === id) notice(readableError(e.message), true);
+    } finally {
+      refreshing = false;
+      if (dirty) { dirty = false; setTimeout(refresh, 150); }
+    }
+  }
+
+  function updateTargets(room) {
+    const target = $('ask-target');
+    if (!target) return;
+    const choices = room.participants.filter(p => LOCAL.has(p.provider) && !p.capabilities?.includes('room-collab-only'));
+    const n = broadcastTargets(room).length;
+    const coord = room.participants.find(p => p.participant_id === room.coordinator_id);
+    const coordOpt = (coord && n >= 1) ? '<option value="coordinate">총괄 자율 분배 · 교차검토 · 취합 (' + esc(coord.display_name) + ')</option>' : '';
+    const allOpt = n >= 2 ? '<option value="all">연결된 AI 전체 (' + n + '명 · 읽기 전용)</option>' : '';
+    const html = choices.length
+      ? choices.map(p => '<option value="' + esc(p.participant_id) + '" ' + (eligible(p) ? '' : 'disabled') + '>' + esc(p.display_name) + (eligible(p) ? '' : ' · 연결 대기') + '</option>').join('') + allOpt + coordOpt
+      : '<option value="">먼저 연결된 AI를 초대하세요</option>';
+    if (target.dataset.options !== html) {
+      const val = target.value;
+      target.innerHTML = html;
+      target.dataset.options = html;
+      if ([...target.options].some(o => o.value === val && !o.disabled)) target.value = val;
+    }
+    const devSel = $('ask-device');
+    if (devSel) {
+      const prevDev = devSel.value;
+      const devHtml = '<option value="">장치 자동 선택</option>' + bridges.filter(b => b.online).map(b =>
+        '<option value="' + esc(b.worker_id) + '">' + esc(b.hostname) + ' (' + esc(b.telemetry?.device_type || 'PC') + ')</option>'
+      ).join('');
+      if (devSel.dataset.options !== devHtml) {
+        devSel.innerHTML = devHtml;
+        devSel.dataset.options = devHtml;
+        if ([...devSel.options].some(o => o.value === prevDev)) devSel.value = prevDev;
+      }
+    }
+    const mentionBox = $('mention-bar');
+    if (mentionBox) {
+      mentionBox.innerHTML = '<small>빠른 멘션:</small>' +
+        room.participants.map(p => '<button type="button" class="mention-chip" data-mention="' + esc(p.display_name) + '" data-mention-id="' + esc(p.participant_id) + '">@' + esc(p.display_name) + '</button>').join('') +
+        (n >= 2 ? '<button type="button" class="mention-chip" data-mention="전체AI" data-mention-id="all">@전체AI</button>' : '');
+    }
+    const available = choices.some(p => eligible(p)) && !['STOPPED', 'PAUSED'].includes(room.state);
+    $('ask-send').disabled = !available || busy;
+    $('ask-hint').textContent = available ? '실제 연결된 AI로 전달됩니다.' : '연결된 AI 또는 활성 작업방이 필요합니다.';
+  }
+
+  function updateTimeline(room) {
+    const el = $('room-timeline');
+    const ms = room.messages || [];
+    const signature = ms.map(m => m.message_id + ':' + m.seq).join('|') + '|' + (room.artifacts || []).map(a => a.artifact_id + ':' + a.version).join('|');
+    if (lastTimeline === signature && el.childNodes.length) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 100 || !el.childNodes.length;
+    const top = el.scrollTop;
+    const expanded = new Set([...el.querySelectorAll('details[open][data-message]')].map(d => d.dataset.message));
+    lastTimeline = signature;
+    el.innerHTML = ms.length ? ms.map(m => {
+      const own = String(m.from_id).startsWith('owner:');
+      const p = room.participants.find(x => x.participant_id === m.from_id);
+      const visual = brand(p?.provider);
+      const from = nameFor(m.from_id, room);
+      const to = m.to_id ? ' → ' + nameFor(m.to_id, room) : '';
+      const artifact = (room.artifacts || []).find(a => a.artifact_id === m.artifact_id && a.version === m.artifact_version);
+      const body = String(artifact?.content || m.body || '');
+      const long = body.length > 650 || body.split('\n').length > 12;
+      const title = m.kind === 'assignment' ? '업무 지시 전문' : m.kind === 'question' ? '질문 전문' : '답변 전문 (' + body.length.toLocaleString() + '자)';
+      const roleTag = p ? (p.participant_id === room.coordinator_id ? '<span class="badge coord">총괄</span>' : '<span class="badge">' + esc(ROLES[p.role] || p.role) + '</span>') : '';
+      const bodyHtml = long
+        ? '<details class="long-report" data-message="' + esc(m.message_id) + '" ' + (expanded.has(m.message_id) ? 'open' : '') + '><summary><span>' + esc(preview(body)) + '</span><strong>' + esc(title) + ' 펼치기</strong></summary>' + formatText(body) + '</details>'
+        : formatText(body);
+      const artCard = artifact ? '<div class="artifact-inline"><span>산출물: <strong>' + esc(artifact.title || artifact.artifact_key) + '</strong> · v' + Number(artifact.version) + '</span><small>SHA-256 ' + esc(String(artifact.sha256 || '').slice(0, 12)) + '</small></div>' : '';
+      return '<article class="message ' + (own ? 'own' : '') + (m.kind === 'system' ? ' system' : '') + '"><span class="avatar ' + visual.css + '" aria-hidden="true">' + esc(own ? '나' : visual.mark) + '</span><div class="message-main"><div class="message-meta"><strong>' + esc(from + to) + '</strong>' + roleTag + '<small>#' + Number(m.seq) + ' · ' + esc(displayTime(m.created_at)) + '</small></div><div class="message-body">' + bodyHtml + artCard + '</div></div></article>';
+    }).join('') : '<div class="empty">아직 대화가 없습니다. 아래에서 @멘션 또는 AI를 선택해 첫 지시를 보내세요.</div>';
+    el.scrollTop = nearBottom ? el.scrollHeight : top;
+  }
+
+  function renderRoom(room) {
+    if (rendered !== room.room_id) { shell(); rendered = room.room_id; lastTimeline = ''; }
+    current = room;
+    const coord = room.participants.find(p => p.participant_id === room.coordinator_id);
+    const result = presentation(room);
+    const roster = room.participants.map(p => {
+      const isCoord = p.participant_id === room.coordinator_id;
+      const isConn = connected(p);
+      return '<span class="roster-chip ' + (isCoord ? 'coord' : '') + '"><span class="dot ' + (isConn ? 'ready' : p.health_code !== 'OK' ? 'error' : '') + '"></span>' +
+        esc(p.display_name) + ' <small>' + esc(isCoord ? '총괄' : (ROLES[p.role] || p.role)) + '</small></span>';
+    }).join('');
+    $('room-heading').innerHTML =
+      '<div class="row-between"><div class="row"><h2>' + esc(room.name) + '</h2>' + badge(result.state, result.label) + '</div>' +
+        '<div class="row"><button type="button" class="secondary" data-copy-room-link="1">작업방 링크 복사</button><button type="button" data-goto-invite="1">+ AI 초대</button></div></div>' +
+      '<div class="muted">총괄 ' + esc(coord?.display_name || '미지정') + ' · 프로젝트 ' + esc(room.project_id) + ' · 공동 기억 rev ' + Number(room.memory_head_revision || 0) + (room.workspace_path ? ' · 작업공간 ' + esc(room.workspace_path) : '') + '</div>' +
+      '<div class="roster-strip">' + (roster || '<small>참여 AI 없음</small>') + '</div>';
+
+    updateTargets(room);
+    updateTimeline(room);
+
+    $('ai-count').textContent = room.participants.length + '명';
+    $('participant-items').innerHTML = room.participants.map(p =>
+      '<div class="list-item"><div class="row-between"><span><span class="dot ' + (connected(p) ? 'ready' : '') + '"></span> <strong>' + esc(p.display_name) + '</strong></span>' +
+      (p.participant_id === room.coordinator_id ? '<span class="badge coord">총괄</span>' : '<button type="button" class="secondary" data-set-coord="' + esc(p.participant_id) + '">총괄 지정</button>') + '</div>' +
+      '<small>' + esc(ROLES[p.role] || p.role) + ' · ' + esc(CONN_LABELS[p.connection_mode] || p.provider) + (p.capabilities?.includes('room-collab-only') ? ' · 협업 전용' : '') + '</small> ' +
+      badge(p.health_code === 'OK' ? (connected(p) ? 'OK' : 'INVITED') : p.health_code) + '</div>'
+    ).join('') || '<div class="empty">참여 AI 없음</div>';
+
+    const tasks = room.tasks || [], finished = tasks.filter(t => t.state === 'COMPLETED').length;
+    $('task-count').textContent = finished + '/' + tasks.length + (result.failed ? ' · 실패 ' + result.failed : '');
+    const taskBox = $('task-items');
+    if (!taskBox.contains(document.activeElement)) {
+      const ordered = [...tasks].reverse().sort((a, b) => Number(['COMPLETED', 'FAILED', 'CANCELLED'].includes(a.state)) - Number(['COMPLETED', 'FAILED', 'CANCELLED'].includes(b.state)));
+      taskBox.innerHTML = ordered.map(t => {
+        const active = !['COMPLETED', 'FAILED', 'CANCELLED', 'STOPPED'].includes(t.state);
+        const pct = t.state === 'COMPLETED' ? 100 : Math.max(0, Math.min(99, Number(t.progress_pct) || 0));
+        const progress = t.state === 'FAILED'
+          ? '<div class="progress failed"><div style="width:' + Math.max(10, pct) + '%"></div></div><div class="task-error">' + esc(t.error_code === 'TIMEOUT' ? '시간 초과 — 미완료' : t.error_detail || t.error_code || '작업 실패') + '</div>'
+          : t.state === 'CANCELLED' ? '<div class="task-neutral">취소됨</div>'
+          : t.state === 'COMPLETED' ? '<div class="task-success">성공적으로 완료</div>'
+          : '<div class="progress"><div style="width:' + pct + '%"></div></div>';
+        const options = room.participants.filter(p => LOCAL.has(p.provider) && p.participant_id !== t.assignee_id && !p.capabilities?.includes('room-collab-only')).map(p => '<option value="' + esc(p.participant_id) + '">' + esc(p.display_name) + '</option>').join('');
+        return '<div class="list-item">' + badge(t.state) + '<strong>' + esc(t.title) + '</strong><small>' + esc(nameFor(t.assignee_id, room)) + (t.fleet_device_id ? ' · ' + esc(t.fleet_device_id) : '') + (active ? ' · ' + pct + '%' : '') + '</small>' + progress +
+          (active ? '<div class="row" style="margin-top:6px">' + (options ? '<select aria-label="인계 대상 AI" style="width:auto;font-size:12px;padding:4px 8px" data-handoff-target="' + esc(t.task_id) + '">' + options + '</select><button type="button" class="secondary" data-handoff-btn="' + esc(t.task_id) + '">인계</button>' : '') + '<button type="button" class="danger" data-cancel-task="' + esc(t.task_id) + '">취소</button></div>' : '') + '</div>';
+      }).join('') || '<div class="empty">작업 없음</div>';
+    }
+
+    const arts = room.artifacts || [];
+    $('artifact-count').textContent = arts.length + '개';
+    const artifactBox = $('artifact-items');
+    const opened = new Set([...artifactBox.querySelectorAll('details[open]')].map(d => d.dataset.artifact));
+    artifactBox.innerHTML = arts.map(a =>
+      '<details class="list-item" data-artifact="' + esc(a.artifact_key + ':' + a.version) + '" ' + (opened.has(a.artifact_key + ':' + a.version) ? 'open' : '') + '>' +
+      '<summary>' + esc(a.title || a.artifact_key) + ' · v' + Number(a.version) + '</summary>' +
+      '<small>SHA-256 ' + esc(String(a.sha256 || '').slice(0, 12)) + '</small>' +
+      '<div class="message-body" style="margin-top:6px">' + formatText(a.content || a.summary || '') + '</div></details>'
+    ).join('') || '<div class="empty">산출물 없음</div>';
+  }
+
+  // Event wiring
+  document.querySelector('.main-nav').addEventListener('click', ev => {
+    const b = ev.target.closest('[data-view]');
+    if (b) switchView(b.dataset.view);
   });
-  $('room-detail').addEventListener('submit',async ev=>{
-    ev.preventDefault();if(!current||busy)return;const form=ev.target,id=current.room_id,path='/v2/rooms/api/rooms/'+id,body=Object.fromEntries(new FormData(form).entries());
-    if(form.id==='ask-form'){
-      if(body.participant_id==='all'&&!confirm('연결된 읽기 전용 AI '+broadcastTargets(current).length+'명에게 질문을 보낼까요?'))return;
-      const send=$('ask-send');send.disabled=true;
-      const ok=await action(async()=>{const result=await api(path+'/ask',{method:'POST',body});drafts.delete(id);if(selected===id&&$('ask-body'))$('ask-body').value='';notice(result.warning?'일부 작업 또는 대화 기록을 확인해야 합니다. 자동 재시도하지 마세요.':(result.queued?.length||1)+'개 AI에 질문을 전달했습니다.');});
-      if(selected===id&&current)updateTargets(current);
-      if(!ok&&selected===id&&$('ask-body'))$('ask-body').focus();
-    }else if(form.id==='invite-form'){
-      await action(async()=>{await api(path+'/participants',{method:'POST',body});form.reset();},'AI 초대 완료. 실제 연결 상태는 상단에서 확인하세요.');
-    }else if(form.id==='intervene-form'){
-      await action(async()=>{await api(path+'/intervene',{method:'POST',body:{action:'steer',note:body.note}});form.reset();},'중간 지시 전달 완료');
+  $('rooms-list').addEventListener('click', ev => {
+    const b = ev.target.closest('[data-open-room]');
+    if (b) openRoom(b.dataset.openRoom);
+  });
+  $('create-room-form').addEventListener('submit', async ev => {
+    ev.preventDefault();
+    const form = ev.target, data = Object.fromEntries(new FormData(form).entries());
+    if (!data.workspace_path) delete data.workspace_path;
+    await action(async () => {
+      const {room} = await api('/v2/rooms/api/rooms', {method: 'POST', body: data});
+      form.reset();
+      $('create-room-panel').open = false;
+      await loadRooms();
+      await openRoom(room.room_id);
+    }, '작업방 생성 완료');
+  });
+
+  $('room-detail').addEventListener('submit', async ev => {
+    ev.preventDefault();
+    if (!current || busy) return;
+    const form = ev.target, id = current.room_id, path = '/v2/rooms/api/rooms/' + id, body = Object.fromEntries(new FormData(form).entries());
+    if (form.id === 'ask-form') {
+      // Auto-select mentioned participant if user typed @name
+      const mentions = extractMentions(body.body);
+      if (mentions.includes('all') || mentions.includes('전체ai')) body.participant_id = 'all';
+      else if (mentions.length) {
+        const hit = current.participants.find(p => eligible(p) && mentions.some(m => p.display_name.toLowerCase().includes(m) || p.provider.toLowerCase() === m));
+        if (hit) body.participant_id = hit.participant_id;
+      }
+      if (body.participant_id === 'all' && !confirm('연결된 읽기 전용 AI ' + broadcastTargets(current).length + '명에게 질문을 보낼까요?')) return;
+      body.idempotency_key = 'ui-' + id.slice(0, 8) + '-' + Date.now();
+      if (!body.fleet_device_id) delete body.fleet_device_id;
+      const send = $('ask-send'); send.disabled = true;
+      const ok = await action(async () => {
+        const result = await api(path + '/ask', {method: 'POST', body});
+        drafts.delete(id);
+        if (selected === id && $('ask-body')) $('ask-body').value = '';
+        notice(result.coordinated ? '총괄 AI가 병렬 분배·교차검토·취합 작업을 등록했습니다.' : (result.queued?.length || 1) + '개 AI에 지시를 전달했습니다.');
+      });
+      if (selected === id && current) updateTargets(current);
+      if (!ok && selected === id && $('ask-body')) $('ask-body').focus();
+    } else if (form.id === 'intervene-form') {
+      await action(async () => { await api(path + '/intervene', {method: 'POST', body: {action: 'steer', note: body.note}}); form.reset(); }, '중간 지시 전달 완료');
     }
   });
-  $('room-detail').addEventListener('click',async ev=>{
-    const b=ev.target.closest('button');if(!b||!current||b.type==='submit'&&b.closest('form')||busy)return;
-    const id=current.room_id,path='/v2/rooms/api/rooms/'+id;
-    const command=b.dataset.command;let target=null,body=null,message='';
-    if(b.dataset.setCoord){target='/coordinator';body={participant_id:b.dataset.setCoord};message='총괄 AI 변경 완료';}
-    else if(b.dataset.handoffBtn){const tid=b.dataset.handoffBtn;const sel=[...document.querySelectorAll('[data-handoff-target]')].find(x=>x.dataset.handoffTarget===tid);if(!sel||!sel.value)return;target='/handoff';body={task_id:tid,to_participant_id:sel.value,trigger:'MANUAL_REQUEST',reason:'소유자 화면 인계'};message='작업 인계 완료';}
-    else if(b.dataset.cancelTask){if(!confirm('이 작업을 취소할까요?'))return;target='/intervene';body={action:'cancel_task',task_id:b.dataset.cancelTask};message='취소 요청 전달 완료';}
-    else if(command==='auto-dist'){target='/tasks';body={auto_distribute:true};message='업무 분배 완료';}
-    else if(command==='run-all'){target='/run';body={auto_aggregate:true};message='실행 시작';}
-    else if(command==='aggregate'){target='/aggregate';body={};message='취합 요청 완료';}
-    else if(['pause','resume','stop'].includes(command)){if(command==='stop'&&!confirm('작업방을 중단할까요?'))return;target='/intervene';body={action:command};message='요청 전달 완료';}
-    if(!target)return;
-    b.disabled=true;await action(()=>api(path+target,{method:'POST',body}),message);if(b.isConnected)b.disabled=false;if(current)updateTargets(current);
+
+  $('room-detail').addEventListener('click', async ev => {
+    const b = ev.target.closest('button');
+    if (!b || !current || (b.type === 'submit' && b.closest('form')) || busy) return;
+    if (b.dataset.gotoInvite) { switchView('providers'); return; }
+    if (b.dataset.copyRoomLink) {
+      const link = location.origin + '/v2/rooms';
+      try { await navigator.clipboard.writeText(link); notice('작업방 링크를 복사했습니다: ' + link); }
+      catch { notice('작업방 링크: ' + link); }
+      return;
+    }
+    if (b.dataset.mention) {
+      const ta = $('ask-body');
+      if (ta) { ta.value = (ta.value ? ta.value + ' ' : '') + '@' + b.dataset.mention + ' '; ta.focus(); }
+      const sel = $('ask-target');
+      if (sel && b.dataset.mentionId && [...sel.options].some(o => o.value === b.dataset.mentionId && !o.disabled)) sel.value = b.dataset.mentionId;
+      return;
+    }
+    const id = current.room_id, path = '/v2/rooms/api/rooms/' + id, command = b.dataset.command;
+    let target = null, body = null, message = '';
+    if (b.dataset.setCoord) { target = '/coordinator'; body = {participant_id: b.dataset.setCoord}; message = '총괄 AI 변경 완료'; }
+    else if (b.dataset.handoffBtn) {
+      const tid = b.dataset.handoffBtn;
+      const sel = [...document.querySelectorAll('[data-handoff-target]')].find(x => x.dataset.handoffTarget === tid);
+      if (!sel || !sel.value) return;
+      target = '/handoff'; body = {task_id: tid, to_participant_id: sel.value, trigger: 'MANUAL_REQUEST', reason: '소유자 화면 인계'}; message = '작업 인계 완료';
+    } else if (b.dataset.cancelTask) {
+      if (!confirm('이 작업을 취소할까요?')) return;
+      target = '/intervene'; body = {action: 'cancel_task', task_id: b.dataset.cancelTask}; message = '취소 요청 전달 완료';
+    } else if (command === 'auto-dist') { target = '/tasks'; body = {auto_distribute: true}; message = '업무 분배 완료'; }
+    else if (command === 'run-all') { target = '/run'; body = {auto_aggregate: true}; message = '실행 시작'; }
+    else if (command === 'aggregate') { target = '/aggregate'; body = {}; message = '취합 요청 완료'; }
+    else if (['pause', 'resume', 'stop'].includes(command)) {
+      if (command === 'stop' && !confirm('작업방을 중단할까요?')) return;
+      target = '/intervene'; body = {action: command}; message = '요청 전달 완료';
+    }
+    if (!target) return;
+    b.disabled = true;
+    await action(() => api(path + target, {method: 'POST', body}), message);
+    if (b.isConnected) b.disabled = false;
   });
+
+  // Providers / Invite view events
+  $('provider-search').addEventListener('input', ev => { providerQuery = ev.target.value; renderProviderCatalog(); });
+  $('provider-categories').addEventListener('click', ev => {
+    const b = ev.target.closest('[data-cat]');
+    if (!b) return;
+    activeCategory = b.dataset.cat;
+    renderProviderCategories();
+    renderProviderCatalog();
+  });
+  $('view-providers').addEventListener('click', async ev => {
+    const b = ev.target.closest('button');
+    if (!b) return;
+    if (b.id === 'refresh-providers') { await loadProviders(); notice('AI 연결 상태를 갱신했습니다.'); return; }
+    if (b.dataset.selectInvite) { selectedInviteProvider = b.dataset.selectInvite; latestInviteResult = null; renderInviteDrawer(); return; }
+    if (b.dataset.closeDrawer) { selectedInviteProvider = null; renderInviteDrawer(); return; }
+    if (b.dataset.copyInvite) {
+      const txt = $('latest-join-phrase')?.textContent || '';
+      try { await navigator.clipboard.writeText(txt); notice('초대 문구를 복사했습니다.'); } catch { notice('초대 문구를 직접 복사하세요.'); }
+      return;
+    }
+    if (b.dataset.revokeInvite && current) {
+      await action(() => api('/v2/rooms/api/rooms/' + current.room_id + '/invites/' + b.dataset.revokeInvite + '/revoke', {method: 'POST'}), '초대를 철회했습니다.');
+      renderActiveInvites();
+    }
+  });
+  $('view-providers').addEventListener('submit', async ev => {
+    if (ev.target.id !== 'provider-invite-form' || !current) return;
+    ev.preventDefault();
+    const mode = ev.submitter?.dataset?.inviteMode || 'invite';
+    const data = Object.fromEntries(new FormData(ev.target).entries());
+    if (mode === 'participant') {
+      await action(async () => {
+        await api('/v2/rooms/api/rooms/' + current.room_id + '/participants', {method: 'POST', body: data});
+        selectedInviteProvider = null;
+        renderInviteDrawer();
+      }, 'AI를 작업방에 추가했습니다.');
+    } else {
+      await action(async () => {
+        const res = await api('/v2/rooms/api/rooms/' + current.room_id + '/invites', {method: 'POST', body: data});
+        latestInviteResult = res.invite;
+        renderInviteDrawer();
+        renderActiveInvites();
+      }, '작업방 전용 1회 초대 문구를 발급했습니다.');
+    }
+  });
+
+  // Executions & Devices view events
+  $('refresh-executions').addEventListener('click', loadExecutions);
+  $('exec-filter-device').addEventListener('change', loadExecutions);
+  $('exec-filter-state').addEventListener('change', loadExecutions);
+  $('refresh-devices').addEventListener('click', async () => { await loadProviders(); notice('장치 상태를 갱신했습니다.'); });
+  $('executions-list').addEventListener('click', async ev => {
+    const b = ev.target.closest('button');
+    if (!b) return;
+    if (b.dataset.jumpRoom) { switchView('rooms'); await openRoom(b.dataset.jumpRoom); return; }
+    if (b.dataset.execCancel) {
+      const [rid, tid] = b.dataset.execCancel.split(':');
+      if (!confirm('이 원격 실행 작업을 취소할까요?')) return;
+      await action(() => api('/v2/rooms/api/rooms/' + rid + '/intervene', {method: 'POST', body: {action: 'cancel_task', task_id: tid}}), '원격 작업을 취소했습니다.');
+    }
+  });
+
   loadProviders();
-  loadRooms().catch(e=>notice(readableError(e.message),true));
-  setInterval(loadProviders,20000);
-  setInterval(refresh,12000);
+  loadRooms().catch(e => notice(readableError(e.message), true));
+  setInterval(loadProviders, 20000);
+  setInterval(refresh, 12000);
 })();
