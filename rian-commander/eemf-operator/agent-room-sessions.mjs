@@ -124,8 +124,8 @@ export class LocalSessionRegistry{
   readyBindings(provider,version){
     if(!this.#manifestCurrent())return [];
     return this.#bindings.filter(b=>b.provider===provider&&b.cli_version===version&&b.approved_until>Math.floor(this.#clock()/1000)).filter(b=>{
-      const r=this.#db.prepare('SELECT state FROM bindings WHERE k=?').get(b.key);
-      return !r||r.state==='READY';
+      const r=this.#db.prepare('SELECT state,approval FROM bindings WHERE k=?').get(b.key);
+      return !r||(r.state==='READY'&&r.approval===b.approvalFingerprint);
     }).map(b=>({room_id:b.room_id,participant_id:b.participant_id}));
   }
   acquire({room,participant,task,cwd,version}){
@@ -157,7 +157,8 @@ export class LocalSessionRegistry{
     return this.#tx(()=>{
       const row=this.#db.prepare('SELECT * FROM bindings WHERE k=?').get(lease.bindingKey);
       assert(row&&row.state==='LOCKED'&&row.task===lease.taskId,'SESSION_LEASE_MISMATCH');
-      const valid=this.#manifestCurrent()&&ok===true&&UUID.test(sessionId||'')&&(!lease.sessionId||lease.sessionId.toLowerCase()===sessionId.toLowerCase());
+      const b=this.#bindings.find(x=>x.key===lease.bindingKey);
+      const valid=this.#manifestCurrent()&&b&&b.approved_until>Math.floor(this.#clock()/1000)&&row.approval===b.approvalFingerprint&&ok===true&&UUID.test(sessionId||'')&&(!lease.sessionId||lease.sessionId.toLowerCase()===sessionId.toLowerCase());
       if(!valid){this.#db.prepare("UPDATE bindings SET state='BLOCKED',task=NULL WHERE k=?").run(lease.bindingKey);return false;}
       const a=this.#seal(sessionId,lease.bindingKey);
       this.#db.prepare("UPDATE bindings SET state='READY',task=NULL,nonce=?,tag=?,cipher=? WHERE k=?").run(a[0],a[1],a[2],lease.bindingKey);

@@ -268,7 +268,7 @@ small,.muted{font-size:12px;color:var(--muted)}
           <form id="create-room-form">
             <label>작업방 이름 <input name="name" required maxlength="120" placeholder="예: RIAN P0 통합 협업"></label>
             <label>목표 <textarea name="goal" rows="3" required placeholder="함께 해결할 업무 목표를 입력하세요"></textarea></label>
-            <label>프로젝트 ID <input name="project_id" required placeholder="lab-sample" value="lab-sample"></label>
+            <label>프로젝트 ID <input name="project_id" required maxlength="80" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,79}" placeholder="예: project-alpha"></label><small>같은 프로젝트 ID의 작업방은 공동 기억을 공유합니다. 분리하려면 다른 ID를 사용하세요.</small>
             <label>작업공간 경로 (선택) <input name="workspace_path" placeholder="예: C:\\DEV\\AI\\..."></label>
             <button type="submit">작업방 만들기</button>
           </form>
@@ -459,6 +459,7 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
       }
       if (method === 'POST' && path === '/v2/rooms/api/bridge/claim') {
         const body = await readJson(request);
+        if (auth.scopedProjectId && body.project_id && body.project_id !== auth.scopedProjectId) return fail('PROJECT_SCOPE_MISMATCH', 403);
         const claimed = rooms.claimNextPendingTask(actor, {
           workerId: body.worker_id,
           providers: body.providers || [],
@@ -468,6 +469,7 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
       }
       if (method === 'POST' && path === '/v2/rooms/api/bridge/progress') {
         const body = await readJson(request);
+        rooms.assertRoomProject(actor, body.room_id, auth.scopedProjectId);
         const out = rooms.bridgeProgress(actor, body.room_id, body.task_id, {
           workerId: body.worker_id,
           progressPct: body.progress_pct ?? null,
@@ -477,6 +479,7 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
       }
       if (method === 'POST' && path === '/v2/rooms/api/bridge/complete') {
         const body = await readJson(request);
+        rooms.assertRoomProject(actor, body.room_id, auth.scopedProjectId);
         const out = rooms.bridgeComplete(actor, body.room_id, body.task_id, {
           workerId: body.worker_id,
           ok: body.ok === true,

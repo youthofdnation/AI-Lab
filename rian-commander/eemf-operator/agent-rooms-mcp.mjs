@@ -45,7 +45,7 @@ export function roomToolDefinitions() {
             title: {type: 'string', maxLength: 160, description: 'Short task title.'},
             prompt: {type: 'string', maxLength: MAX_TASK_PROMPT_CHARS, description: 'Complete directive/instructions for the target AI.'},
             kind: {type: 'string', enum: TASK_KINDS, description: 'Task kind: research, implement, review, aggregate, or custom.'},
-            room_id: {type: 'string', description: 'Optional existing room UUID. If omitted, reuses or creates the active room for this project.'},
+            room_id: {type: 'string', description: 'Existing room UUID. Required if multiple active rooms exist in the project. With one active room it can be omitted.'},
             project_id: {type: 'string', description: 'Optional project ID (restricted to authenticated project when using collaboration MCP).'},
             room_name: {type: 'string', maxLength: 120},
             room_goal: {type: 'string', maxLength: 4000},
@@ -361,27 +361,32 @@ export async function callRoomTool({
 }) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw Error('INVALID_ARGUMENTS');
   const callerNorm = normalizeProvider(callerProvider) || 'chatgpt-web';
+  const readRoom = (roomId, options) => {
+    rooms.assertRoomProject(actor, roomId, scopedProjectId || args.project_id || null);
+    return rooms.getRoom(actor, roomId, options);
+  };
 
   if (name === 'rian_v2_room_status') {
     const projectId = resolveProjectId(scopedProjectId, args.project_id);
     const bridges = rooms.listBridgeWorkers(actor);
     if (args.room_id) {
-      let room = rooms.getRoom(actor, args.room_id, {includeArtifactContent: args.include_artifact_content === true});
+      let room = readRoom(args.room_id, {includeArtifactContent: args.include_artifact_content === true});
       assertRoomScope(room, scopedProjectId);
       if (args.wait_seconds) {
         await waitForTaskUpdate(rooms, actor, room.room_id, args.task_id || null, args.wait_seconds);
-        room = rooms.getRoom(actor, args.room_id, {includeArtifactContent: args.include_artifact_content === true});
+        room = readRoom(args.room_id, {includeArtifactContent: args.include_artifact_content === true});
       }
       return summarizeRoomForMcp(room, {bridges, publicOrigin});
     }
     const list = rooms.listRooms(actor, {projectId});
+    if (args.task_id && list.length > 1) throw Error('ROOM_SELECTION_REQUIRED');
     let latest = null;
     if (list.length) {
       if (args.wait_seconds) {
         await waitForTaskUpdate(rooms, actor, list[0].room_id, args.task_id || null, args.wait_seconds);
       }
       latest = summarizeRoomForMcp(
-        rooms.getRoom(actor, list[0].room_id, {includeArtifactContent: args.include_artifact_content === true}),
+        readRoom(list[0].room_id, {includeArtifactContent: args.include_artifact_content === true}),
         {bridges, publicOrigin},
       );
     }
@@ -409,7 +414,7 @@ export async function callRoomTool({
 
     let room;
     if (args.room_id) {
-      room = rooms.getRoom(actor, args.room_id, {includeArtifactContent: false});
+      room = readRoom(args.room_id, {includeArtifactContent: false});
       assertRoomScope(room, scopedProjectId);
     } else {
       const created = rooms.findOrCreateProjectRoom(actor, {
@@ -418,7 +423,7 @@ export async function callRoomTool({
         goal: args.room_goal || null,
         workspacePath: args.workspace_path || null,
       });
-      room = rooms.getRoom(actor, created.room_id, {includeArtifactContent: false});
+      room = readRoom(created.room_id, {includeArtifactContent: false});
     }
 
     // Ensure caller AI (e.g. ChatGPT) is registered in the room as coordinator if none yet
@@ -462,7 +467,7 @@ export async function callRoomTool({
     if (args.wait_seconds) {
       await waitForTaskUpdate(rooms, actor, room.room_id, task.task_id, args.wait_seconds);
     }
-    const fresh = rooms.getRoom(actor, room.room_id, {includeArtifactContent: false});
+    const fresh = readRoom(room.room_id, {includeArtifactContent: false});
     const freshTask = fresh.tasks.find(t => t.task_id === task.task_id);
     const bridges = rooms.listBridgeWorkers(actor);
     const bridgeOnline = bridges.some(b => b.online && b.providers?.[targetProv]?.authOk);
@@ -494,11 +499,11 @@ export async function callRoomTool({
     const projectId = resolveProjectId(scopedProjectId, args.project_id);
     let room;
     if (args.room_id) {
-      room = rooms.getRoom(actor, args.room_id, {includeArtifactContent: false});
+      room = readRoom(args.room_id, {includeArtifactContent: false});
       assertRoomScope(room, scopedProjectId);
     } else {
       const created = rooms.findOrCreateProjectRoom(actor, {projectId});
-      room = rooms.getRoom(actor, created.room_id, {includeArtifactContent: false});
+      room = readRoom(created.room_id, {includeArtifactContent: false});
     }
     const callerP = ROOM_PROVIDERS.includes(callerNorm)
       ? rooms.findOrInviteParticipant(actor, room.room_id, {provider: callerNorm, role: room.coordinator_id ? 'specialist' : 'coordinator'})
@@ -536,7 +541,7 @@ export async function callRoomTool({
         await waitForTaskUpdate(rooms, actor, room.room_id, replyTask.task_id, args.wait_seconds);
       }
     }
-    const fresh = rooms.getRoom(actor, room.room_id, {includeArtifactContent: false});
+    const fresh = readRoom(room.room_id, {includeArtifactContent: false});
     const freshReply = replyTask ? fresh.tasks.find(t => t.task_id === replyTask.task_id) : null;
     return {
       room_id: room.room_id,
@@ -552,7 +557,7 @@ export async function callRoomTool({
   }
 
   if (name === 'rian_v2_room_handoff') {
-    const room = rooms.getRoom(actor, args.room_id, {includeArtifactContent: false});
+    const room = readRoom(args.room_id, {includeArtifactContent: false});
     assertRoomScope(room, scopedProjectId);
     const tp = args.to_provider === 'auto' ? chooseAutoProvider(rooms, actor, 'custom') : normalizeProvider(args.to_provider);
     const targetP = rooms.findOrInviteParticipant(actor, room.room_id, {provider: tp, role: 'specialist'});
@@ -568,13 +573,13 @@ export async function callRoomTool({
   }
 
   if (name === 'rian_v2_room_artifact') {
-    const room = rooms.getRoom(actor, args.room_id, {includeArtifactContent: false});
+    const room = readRoom(args.room_id, {includeArtifactContent: false});
     assertRoomScope(room, scopedProjectId);
     return {artifact: rooms.getArtifact(actor, room.room_id, args.artifact_key, args.version ?? null)};
   }
 
   if (name === 'rian_v2_room_intervene') {
-    const room = rooms.getRoom(actor, args.room_id, {includeArtifactContent: false});
+    const room = readRoom(args.room_id, {includeArtifactContent: false});
     assertRoomScope(room, scopedProjectId);
     const updated = runner
       ? runner.interveneLive(actor, room.room_id, {action: args.action, note: args.note || '', taskId: args.task_id || null})
@@ -583,7 +588,7 @@ export async function callRoomTool({
   }
 
   if (name === 'rian_v2_room_aggregate') {
-    const room = rooms.getRoom(actor, args.room_id, {includeArtifactContent: false});
+    const room = readRoom(args.room_id, {includeArtifactContent: false});
     assertRoomScope(room, scopedProjectId);
     const targetProv = args.coordinator_provider && args.coordinator_provider !== 'auto'
       ? normalizeProvider(args.coordinator_provider)
@@ -602,7 +607,7 @@ export async function callRoomTool({
     if (args.wait_seconds) {
       await waitForTaskUpdate(rooms, actor, room.room_id, task.task_id, args.wait_seconds);
     }
-    const fresh = rooms.getRoom(actor, room.room_id, {includeArtifactContent: false});
+    const fresh = readRoom(room.room_id, {includeArtifactContent: false});
     const freshTask = fresh.tasks.find(t => t.task_id === task.task_id);
     return {
       room_id: room.room_id,
@@ -619,15 +624,15 @@ export async function callRoomTool({
     const joined = rooms.joinByInvite(actor, {
       inviteCode: args.invite_code,
       roomId: args.room_id || null,
+      expectedProjectId: scopedProjectId,
       externalSessionLabel: args.external_session_label || `${callerNorm}:${callerClientId}`,
       displayName: args.display_name || null,
     });
-    if (scopedProjectId && joined.project_id !== scopedProjectId) throw Error('PROJECT_SCOPE_MISMATCH');
     return joined;
   }
 
   if (name === 'rian_v2_room_inbox') {
-    const room = rooms.getRoom(actor, args.room_id, {includeArtifactContent: false});
+    const room = readRoom(args.room_id, {includeArtifactContent: false});
     assertRoomScope(room, scopedProjectId);
     const pMap = new Map(room.participants.map(p => [p.participant_id, `${p.display_name} (${p.provider}/${p.role})`]));
     const inbox = rooms.listMessages(actor, room.room_id, {afterSeq: Number(args.after_seq || 0), limit: Number(args.limit || 50)});
@@ -642,7 +647,7 @@ export async function callRoomTool({
   }
 
   if (name === 'rian_v2_room_coordinate') {
-    const room = rooms.getRoom(actor, args.room_id, {includeArtifactContent: false});
+    const room = readRoom(args.room_id, {includeArtifactContent: false});
     assertRoomScope(room, scopedProjectId);
     return rooms.coordinateRequest(actor, room.room_id, {
       prompt: args.prompt,

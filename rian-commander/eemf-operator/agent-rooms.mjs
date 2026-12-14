@@ -371,6 +371,13 @@ export class AgentRooms {
     return row;
   }
 
+  // Check an authenticated project's boundary before reading or mutating room data.
+  assertRoomProject(actor, roomId, expectedProjectId = null) {
+    const room = this.#assertRoom(actor, roomId);
+    check(!expectedProjectId || room.project_id === expectedProjectId, 'ROOM_NOT_FOUND');
+    return room.project_id;
+  }
+
   #emit(roomId, type, payload = {}) {
     const now = this.#now();
     const jsonPayload = JSON.stringify(payload);
@@ -732,7 +739,7 @@ export class AgentRooms {
     return this.#readInviteRow(this.#db().prepare('SELECT * FROM agent_room_invites WHERE id=?').get(inviteId));
   }
 
-  joinByInvite(actor, {inviteCode, roomId = null, externalSessionLabel = '', displayName = null} = {}) {
+  joinByInvite(actor, {inviteCode, roomId = null, expectedProjectId = null, externalSessionLabel = '', displayName = null} = {}) {
     this.#directory.assertOwner(actor);
     const cleanCode = typeof inviteCode === 'string' ? inviteCode.trim().toUpperCase() : '';
     check(/^RIAN-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}$/.test(cleanCode), 'INVALID_INVITE_CODE');
@@ -749,6 +756,8 @@ export class AgentRooms {
       check(inv.uses_count < inv.max_uses, 'INVITE_ALREADY_USED');
       const room = this.#db().prepare('SELECT * FROM agent_rooms WHERE id=? AND tenant=? AND owner=?').get(inv.room_id, actor.tenantId, actor.id);
       check(room, 'ROOM_NOT_FOUND');
+      // Reject before consuming an invitation or inserting a participant.
+      check(!expectedProjectId || room.project_id === expectedProjectId, 'PROJECT_SCOPE_MISMATCH');
 
       if (cleanLabel) {
         const dup = this.#db().prepare("SELECT id FROM agent_room_participants WHERE room_id=? AND provider=? AND external_session_label=? AND invite_state!='REMOVED'")
@@ -1323,9 +1332,14 @@ export class AgentRooms {
   findOrCreateProjectRoom(actor, {projectId, name = null, goal = null, workspacePath = null}) {
     this.#directory.assertOwner(actor);
     check(typeof projectId === 'string' && IDENT.test(projectId), 'INVALID_PROJECT_ID');
-    const existing = this.#db().prepare("SELECT * FROM agent_rooms WHERE tenant=? AND owner=? AND project_id=? AND state!='STOPPED' ORDER BY updated DESC LIMIT 1")
-      .get(actor.tenantId, actor.id, projectId);
-    if (existing) return this.#readRoomRow(existing);
+    const candidates = this.#db().prepare("SELECT * FROM agent_rooms WHERE tenant=? AND owner=? AND project_id=? AND state!='STOPPED' ORDER BY updated DESC LIMIT 2")
+      .all(actor.tenantId, actor.id, projectId);
+    check(candidates.length <= 1, 'ROOM_SELECTION_REQUIRED');
+    if (candidates.length) {
+      const existing = this.#readRoomRow(candidates[0]);
+      check(!workspacePath || existing.workspace_path === workspacePath, 'ROOM_WORKSPACE_MISMATCH');
+      return existing;
+    }
     return this.createRoom(actor, {
       projectId,
       name: name || `${projectId} AI 협업방`,

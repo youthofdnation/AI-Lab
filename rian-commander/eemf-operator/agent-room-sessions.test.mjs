@@ -6,17 +6,17 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {LocalSessionRegistry,sessionArgs,validateSessionSpec} from './agent-room-sessions.mjs';
 
-function fixture(t,{mode='existing',provider='codex'}={}){
+function fixture(t,{mode='existing',provider='codex',clock=()=>Date.now()}={}){
   const root=mkdtempSync(join(tmpdir(),'rian-session-'));
   const ws=join(root,'workspace'),priv=join(root,'private');
   mkdirSync(ws);mkdirSync(priv,{mode:0o700});
   const room={tenant_id:'synthetic-tenant',owner_id:'synthetic-owner',project_id:'synth-alpha',room_id:randomUUID(),workspace_path:ws};
   const participant={participant_id:randomUUID(),provider,sandbox:'read-only',capabilities:['continuity-v1']};
   const id=randomUUID(),task={task_id:randomUUID()},version='qualified-fixture';
-  const b={...room,participant_id:participant.participant_id,provider,worker_id:'synthetic-worker',workspace_realpath:ws,sandbox:'read-only',cli_version:version,approved_until:Math.floor(Date.now()/1000)+3600,mode,session_id:mode==='existing'?id:null,native_idle_confirmed:mode==='existing'};
+  const b={...room,participant_id:participant.participant_id,provider,worker_id:'synthetic-worker',workspace_realpath:ws,sandbox:'read-only',cli_version:version,approved_until:Math.floor(clock()/1000)+3600,mode,session_id:mode==='existing'?id:null,native_idle_confirmed:mode==='existing'};
   const manifestPath=join(priv,'bindings.json'),statePath=join(priv,'state.db');
   writeFileSync(manifestPath,JSON.stringify({version:1,bindings:[b]}),{mode:0o600});
-  const params={manifestPath,statePath,secret:'synthetic-test-only-secret-0000000000',workerId:'synthetic-worker',approvedRoot:ws};
+  const params={manifestPath,statePath,secret:'synthetic-test-only-secret-0000000000',workerId:'synthetic-worker',approvedRoot:ws,clock};
   const registry=new LocalSessionRegistry(params);
   t.after(()=>{registry.close();rmSync(root,{recursive:true,force:true});});
   return {registry,params,id,args:{room,participant,task,cwd:ws,version}};
@@ -68,4 +68,15 @@ test('local owner revocation invalidates a cached binding immediately',t=>{
   writeFileSync(params.manifestPath,JSON.stringify({version:1,bindings:[]}),{mode:0o600});
   assert.equal(registry.readyBindings('codex',args.version).length,0);
   assert.throws(()=>registry.acquire(args),/SESSION_APPROVAL_CHANGED/);
+});
+
+
+test('a session lease finishing after owner approval expiry is blocked, never made ready',t=>{
+  let now=Date.now();
+  const {registry,args,id}=fixture(t,{clock:()=>now});
+  const lease=registry.acquire(args);
+  now+=3601*1000;
+  assert.equal(registry.settle(lease,{ok:true,sessionId:id}),false);
+  assert.equal(registry.readyBindings('codex',args.version).length,0);
+  assert.throws(()=>registry.acquire(args),/SESSION_APPROVAL_EXPIRED/);
 });
