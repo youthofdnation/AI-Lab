@@ -328,6 +328,40 @@ test('web OAuth binds the registered callback, PKCE, project, owner browser and 
   assert.equal((await f.call('chat','resume')).head,3);
   f.advance(1800000);
   assert.equal((await first.refresh(renewed.refresh_token)).status,400);
+
+  // Friendly browser HTML guidance when owner grant is expired or client_id is stale after config update,
+  // without issuing cookies/codes or loosening non-HTML/unknown-redirect validation.
+  const chatParams = (cid, redir=chat) => new URLSearchParams({
+    client_id:cid, resource, redirect_uri:redir, state:random(), response_type:'code',
+    scope:'project:memory', code_challenge_method:'S256', code_challenge:createHash('sha256').update(random()).digest('base64url')
+  });
+  const expiredHtml = await fetch(endpoint+'authorize?'+chatParams('rian.memory.'+f.ids['web-chat']),{
+    headers:{accept:'text/html'}, redirect:'manual'
+  });
+  assert.equal(expiredHtml.status,403);
+  assert.equal(expiredHtml.headers.has('set-cookie'),false);
+  assert.match(expiredHtml.headers.get('content-type')||'',/text\/html/);
+  const expiredBody = await expiredHtml.text();
+  assert.match(expiredBody,/연결 승인 기간이 만료되었습니다/);
+  assert.match(expiredBody,/\/v2\/permissions/);
+  assert.doesNotMatch(expiredBody,/Synthetic|memory-lab/);
+
+  const staleHtml = await fetch(endpoint+'authorize?'+chatParams('rian.memory.'+'0'.repeat(64)),{
+    headers:{accept:'text/html'}, redirect:'manual'
+  });
+  assert.equal(staleHtml.status,403);
+  assert.equal(staleHtml.headers.has('set-cookie'),false);
+  assert.match(await staleHtml.text(),/연결 설정이 갱신되어 재등록이 필요합니다/);
+
+  const nonHtml = await fetch(endpoint+'authorize?'+chatParams('rian.memory.'+f.ids['web-chat']),{redirect:'manual'});
+  assert.equal(nonHtml.status,400);
+  assert.deepEqual(await nonHtml.json(),{error:'invalid_request'});
+
+  const unknownRedir = await fetch(endpoint+'authorize?'+chatParams('rian.memory.'+f.ids['web-chat'],'https://evil.example/cb'),{
+    headers:{accept:'text/html'}, redirect:'manual'
+  });
+  assert.equal(unknownRedir.status,400);
+  assert.deepEqual(await unknownRedir.json(),{error:'invalid_request'});
 });
 
 function cliEnv(user,token){

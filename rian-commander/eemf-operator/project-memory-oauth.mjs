@@ -12,6 +12,41 @@ const invalid = (error,status=400) => Response.json({error},{status});
 const bindingName = '__Host-rian_memory_flow';
 export const memoryFlowCookie = value => bindingName+'='+value+'; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age='+(value?600:0);
 
+function guidanceHtml(reason, publicOrigin) {
+  const stale = reason === 'stale_client';
+  const title = stale ? '연결 설정이 갱신되어 재등록이 필요합니다' : '연결 승인 기간이 만료되었습니다';
+  const body = stale
+    ? '연결 유효기간 등 보안 설정이 갱신되어 이전 연결 ID가 만료되었습니다. 아래 권한관리센터에서 연결을 승인한 뒤, ChatGPT 또는 Claude 앱 설정에서 기존 커넥터를 삭제하고 다시 추가(새로고침)해 주세요.'
+    : '권한관리센터의 AI 연결 승인 기간이 만료되었습니다. 아래 권한관리센터에서 해당 AI 연결을 다시 승인한 뒤, ChatGPT 또는 Claude 화면으로 돌아가 &lsquo;다시 연결&rsquo;을 눌러 주세요.';
+  const cta = stale ? '권한관리센터 열기' : '권한관리센터에서 다시 승인하기';
+  const permUrl = publicOrigin + '/v2/permissions';
+  const html = `<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">`
+    + `<title>${title} — RIAN Commander</title>`
+    + `<style>:root{font:15px/1.6 system-ui,-apple-system,"Malgun Gothic",sans-serif;color:#16202c;background:#f4f7f9}`
+    + `body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px}`
+    + `.card{max-width:460px;width:100%;background:#fff;border:1px solid #dce4ec;border-radius:16px;padding:26px 24px;box-shadow:0 8px 24px rgba(15,30,45,.06)}`
+    + `h1{margin:0 0 10px;font-size:20px;line-height:1.35;color:#16202c}`
+    + `p{margin:0 0 18px;color:#4a5867;font-size:14.5px}`
+    + `ol{margin:0 0 20px;padding-left:20px;color:#334150;font-size:14px}li{margin:6px 0}`
+    + `.btn{display:inline-block;width:100%;box-sizing:border-box;text-align:center;padding:12px 16px;border-radius:10px;background:#1d6454;color:#fff;font-weight:700;text-decoration:none}`
+    + `.btn:hover{filter:brightness(.94)}.hint{margin-top:12px;font-size:12.5px;color:#6c7a89}</style></head><body>`
+    + `<main class="card"><h1>${title}</h1><p>${body}</p>`
+    + `<ol><li>아래 버튼으로 권한관리센터에 로그인합니다.</li><li>연결할 AI 항목의 <strong>승인(허용)</strong> 버튼을 누릅니다.</li>`
+    + `<li>${stale ? 'ChatGPT/Claude 앱 설정에서 기존 커넥터를 삭제 후 다시 추가합니다.' : '원래 ChatGPT/Claude 화면으로 돌아가 <strong>다시 연결</strong>을 누릅니다.'}</li></ol>`
+    + `<a class="btn" href="${permUrl}">${cta}</a>`
+    + `<p class="hint">보안을 위해 소유자 승인 없이 외부 AI에 토큰을 자동 발급하지 않습니다.</p></main></body></html>`;
+  return new Response(html, {
+    status: 403,
+    headers: {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+      'referrer-policy': 'no-referrer',
+      'x-content-type-options': 'nosniff',
+      'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'",
+    },
+  });
+}
+
 export function createMemoryOAuth({memory,store,clock,publicOrigin}) {
   const flow = new DirectOwnerOAuth(store,publicOrigin,clock,'memory');
   const now = () => Math.floor(clock()/1000);
@@ -97,7 +132,16 @@ export function createMemoryOAuth({memory,store,clock,publicOrigin}) {
           scope:q.get('scope'),challenge:q.get('code_challenge'),state:q.get('state')});
         return new Response(null,{status:303,headers:{location:publicOrigin+'/v2/permissions/memory-entry',
           'set-cookie':memoryFlowCookie(flow.bind(handle)),'referrer-policy':'no-referrer'}});
-      } catch { return invalid('invalid_request'); }
+      } catch {
+        const wantsHtml = (request.headers.get('accept') || '').includes('text/html');
+        const cid = q.get('client_id') || '';
+        const redir = q.get('redirect_uri') || '';
+        if (wantsHtml && q.get('response_type') === 'code' && /^rian\.memory\.[a-f0-9]{64}$/.test(cid)) {
+          const reason = memory.webClientStatus(cid.slice('rian.memory.'.length), redir);
+          if (reason === 'expired' || reason === 'stale_client') return guidanceHtml(reason, publicOrigin);
+        }
+        return invalid('invalid_request');
+      }
     }
     if (pathname === prefix+'token' && method === 'POST' && type === 'application/x-www-form-urlencoded') {
       try {
