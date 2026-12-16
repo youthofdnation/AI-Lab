@@ -30,6 +30,7 @@
     unsupported: '자동 응답 미지원',
   };
 
+  let webPanel;
   let activeView = 'rooms';
   let selected = null, rendered = null, current = null, es = null;
   let refreshing = false, dirty = false, busy = false, lastTimeline = '';
@@ -118,7 +119,9 @@
   const eligible = p => connected(p) && (['JOINED', 'ACTIVE'].includes(p.invite_state) || (p.invite_state === 'ERROR' && p.health_code === 'TIMEOUT' && !p.capabilities?.includes('continuity-v1')));
   const broadcastTargets = room => [...new Set(room.participants.filter(p => eligible(p) && p.sandbox === 'read-only').map(p => p.provider))];
   const displayTime = ts => Number.isFinite(Number(ts)) ? new Date(Number(ts) * 1000).toLocaleString('ko-KR', {month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'}) : '';
+  const webSenders = new Map([['web:chatgpt-web','ChatGPT 웹'],['web:claude-web','Claude 웹'],['web:gemini-web','Gemini 웹']]);
   const nameFor = (id, room) => {
+    if (webSenders.has(id)) return webSenders.get(id);
     const p = (room?.participants || []).find(x => x.participant_id === id);
     return p ? p.display_name : String(id || '').startsWith('owner:') ? '나' : id === 'system' ? '시스템' : '협업 메시지';
   };
@@ -393,6 +396,7 @@
   async function openRoom(roomId) {
     if (selected === roomId && rendered === roomId) return;
     if (selected && $('ask-body')) drafts.set(selected, {body: $('ask-body').value, target: $('ask-target').value});
+    webPanel?.close();
     selected = roomId; current = null; rendered = null; lastTimeline = '';
     if (es) { es.close(); es = null; }
     try {
@@ -505,7 +509,12 @@
   }
 
   function renderRoom(room) {
-    if (rendered !== room.room_id) { shell(); rendered = room.room_id; lastTimeline = ''; }
+    if (rendered !== room.room_id) {
+      shell(); rendered = room.room_id; lastTimeline = '';
+      webPanel=globalThis.createWebChatPanel($('room-detail'),room,api,
+        ()=>selected===room.room_id && rendered===room.room_id,refresh);
+    }
+    webPanel.tick(room.messages?.at(-1)?.seq || 0);
     current = room;
     const coord = room.participants.find(p => p.participant_id === room.coordinator_id);
     const result = presentation(room);
@@ -517,7 +526,7 @@
     }).join('');
     $('room-heading').innerHTML =
       '<div class="row-between"><div class="row"><h2>' + esc(room.name) + '</h2>' + badge(result.state, result.label) + '</div>' +
-        '<div class="row"><button type="button" class="secondary" data-copy-room-link="1">작업방 링크 복사</button><button type="button" data-goto-invite="1">+ AI 초대</button></div></div>' +
+        '<div class="row"><button type="button" data-web-open="1">웹 대화 이어가기</button><button type="button" class="secondary" data-copy-room-link="1">작업방 링크 복사</button><button type="button" data-goto-invite="1">+ AI 초대</button></div></div>' +
       '<div class="muted">총괄 ' + esc(coord?.display_name || '미지정') + ' · 프로젝트 ' + esc(room.project_id) + ' · 공동 기억 rev ' + Number(room.memory_head_revision || 0) + (room.workspace_path ? ' · 작업공간 ' + esc(room.workspace_path) : '') + '</div>' +
       '<div class="roster-strip">' + (roster || '<small>참여 AI 없음</small>') + '</div>';
 
@@ -617,6 +626,7 @@
   $('room-detail').addEventListener('click', async ev => {
     const b = ev.target.closest('button');
     if (!b || !current || (b.type === 'submit' && b.closest('form')) || busy) return;
+    if (b.dataset.webOpen) { webPanel.show(); return; }
     if (b.dataset.gotoInvite) { switchView('providers'); return; }
     if (b.dataset.copyRoomLink) {
       const link = location.origin + '/v2/rooms';
