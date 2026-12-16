@@ -9,6 +9,7 @@
 import test from 'node:test';
 import './agent-room-sessions.test.mjs';
 import './agent-rooms-view.test.mjs';
+import './web-chat-links.test.mjs';
 import assert from 'node:assert/strict';
 import {createHash, randomBytes} from 'node:crypto';
 import {mkdtempSync, mkdirSync, rmSync} from 'node:fs';

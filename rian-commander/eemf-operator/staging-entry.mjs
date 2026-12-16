@@ -10,6 +10,10 @@ if(process.env.RIAN_STAGE_ONLY!=='1')throw Error('STAGING_MODE_REQUIRED');
 const filename=process.env.RIAN_STAGE_DB_PATH||'';
 if(!filename.startsWith('/data/')||filename.includes('..'))throw Error('STAGING_VOLUME_PATH_REQUIRED');
 const config=stagingConfigFromEnv(process.env);
+if(config.agentRoomsEnabled && config.publicOrigin==='https://rian-memory-lab-staging.up.railway.app') {
+  const {beforeWebChatMigration}=await import('./web-chat-snapshot.mjs');
+  console.log('RIAN_STAGE_WEB_CHAT_SNAPSHOT',await beforeWebChatMigration(filename));
+}
 const store=new StagingSqlite({filename,encryptionKeyHex:process.env.RIAN_STAGE_STORAGE_KEY||''});
 const bootSequence=store.bootSequence();
 const {server,recovery,artifactsEnabled,jobsEnabled}=createStagingService({store,config,log:x=>console.warn(x)});

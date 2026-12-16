@@ -7,6 +7,7 @@
  * All tables are additive and keep PRAGMA user_version=3 for rollback compatibility.
  */
 import {createHash, randomBytes, randomUUID} from 'node:crypto';
+import {WebChatLinks} from './web-chat-links.mjs';
 import {classifyClaudeStop, inspectWorktree} from './agent-handoff.mjs';
 import {
   DEFAULT_PROVIDER_REGISTRY,
@@ -334,6 +335,7 @@ export class AgentRooms {
         created INTEGER NOT NULL
       );
     `);
+    this.webChats = new WebChatLinks(store, this, clock);
     this.#ensureColumn('agent_room_bridges', 'telemetry_json', "TEXT NOT NULL DEFAULT '{}'");
     this.#ensureColumn('agent_room_participants', 'connection_mode', "TEXT NOT NULL DEFAULT ''");
     this.#ensureColumn('agent_room_participants', 'response_mode', "TEXT NOT NULL DEFAULT ''");
