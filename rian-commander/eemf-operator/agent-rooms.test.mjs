@@ -11,13 +11,15 @@ import './agent-room-sessions.test.mjs';
 import './agent-rooms-view.test.mjs';
 import assert from 'node:assert/strict';
 import {createHash, randomBytes} from 'node:crypto';
-import {mkdtempSync, rmSync} from 'node:fs';
+import {mkdtempSync, mkdirSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {StagingSqlite} from './staging-sqlite.mjs';
 import {hashApprovalPassword} from './long-job-http.mjs';
 import {createStagingService} from './staging-server.mjs';
 import {classifyProviderError} from './agent-rooms.mjs';
+import {callRoomTool} from './agent-rooms-mcp.mjs';
+import {resolveWorkspace} from './agent-room-bridge.mjs';
 
 const sha = s => createHash('sha256').update(s).digest('hex');
 
@@ -27,6 +29,7 @@ function startTestStaging(roomAdapters = null) {
   const ownerAToken = 'owner-token-A-' + randomBytes(24).toString('hex');
   const ownerBToken = 'owner-token-B-' + randomBytes(24).toString('hex');
   const devToken = 'device-token-A-' + randomBytes(24).toString('hex');
+  const mcpToken = 'mcp-token-' + randomBytes(24).toString('hex');
   const ownerPassword = 'Synthetic-Owner-Password-2026-12-13!';
   const approverA = hashApprovalPassword(ownerPassword);
   const approverB = hashApprovalPassword('Other-Owner-Password-2026-12-13!');
@@ -59,7 +62,7 @@ function startTestStaging(roomAdapters = null) {
         projectId: 'synth-alpha',
         projectName: 'Synthetic Alpha',
         clients: [
-          {clientId: 'claude-mcp', provider: 'claude', tokenSha256: sha('mcp-token-' + randomBytes(24).toString('hex')), permissions: ['read', 'append', 'review'], minutes: 30},
+          {clientId: 'claude-mcp', provider: 'claude', tokenSha256: sha(mcpToken), permissions: ['read', 'append', 'review'], minutes: 30},
         ],
       },
     ],
@@ -82,6 +85,7 @@ function startTestStaging(roomAdapters = null) {
             origin,
             ownerAToken,
             ownerBToken,
+            mcpToken,
             ownerPassword,
             close: () => new Promise(r => svc.server.close(() => { store.close(); rmSync(dir, {recursive: true, force: true}); r(); })),
           });
@@ -580,4 +584,72 @@ test('Direct AI-to-AI MCP (/v2/collaboration/mcp) dispatches to local bridge and
     store.close();
     rmSync(dir, {recursive: true, force: true});
   }
+});
+
+
+test('project scope rejects cross-project joins before mutation, and ambiguous rooms require explicit selection', async t => {
+  const env=await startTestStaging();
+  t.after(()=>env.close());
+  const {agentRooms:rooms,directory}=env.svc;
+  const actor=directory.authenticate('Bearer '+env.ownerAToken);
+  const a=rooms.createRoom(actor,{projectId:'synth-alpha',name:'Alpha A',goal:'Synthetic isolation'});
+  const b=rooms.createRoom(actor,{projectId:'synth-beta',name:'Beta B',goal:'Synthetic isolation'});
+  const inv=rooms.createInvite(actor,b.room_id,{provider:'chatgpt-web'});
+  const invoke=(name,args,scopedProjectId='synth-alpha')=>callRoomTool({rooms,actor,scopedProjectId,callerProvider:'chatgpt-web',name,args});
+  await assert.rejects(invoke('rian_v2_room_join_invite',{room_id:b.room_id,invite_code:inv.invite_code}),/PROJECT_SCOPE_MISMATCH/);
+  assert.equal(rooms.listInvites(actor,b.room_id)[0].uses_count,0);
+  assert.equal(rooms.getRoom(actor,b.room_id).participants.length,0);
+  await assert.rejects(invoke('rian_v2_room_message',{room_id:b.room_id,body:'must not arrive'}),/ROOM_NOT_FOUND/);
+  assert.equal(rooms.getRoom(actor,b.room_id).messages.length,0);
+  await assert.rejects(invoke('rian_v2_room_message',{room_id:b.room_id,project_id:'synth-alpha',body:'wrong explicit project'},null),/ROOM_NOT_FOUND/);
+  const joined=await invoke('rian_v2_room_join_invite',{room_id:b.room_id,invite_code:inv.invite_code},'synth-beta');
+  assert.equal(joined.room_id,b.room_id);
+  assert.equal(rooms.listInvites(actor,b.room_id)[0].uses_count,1);
+  assert.ok(joined.participant.capabilities.includes('room-collab-only'));
+  const a2=rooms.createRoom(actor,{projectId:'synth-alpha',name:'Alpha second',goal:'Explicit room'});
+  await assert.rejects(invoke('rian_v2_room_dispatch',{target_provider:'codex',title:'ambiguous',prompt:'synthetic'}),/ROOM_SELECTION_REQUIRED/);
+  await assert.rejects(invoke('rian_v2_room_message',{body:'ambiguous'}),/ROOM_SELECTION_REQUIRED/);
+  const sent=await invoke('rian_v2_room_message',{room_id:a.room_id,body:'alpha only',kind:'chat'});
+  assert.equal(sent.room_id,a.room_id);
+  assert.equal(rooms.getRoom(actor,a2.room_id).messages.length,0);
+  assert.equal(rooms.getRoom(actor,b.room_id).messages.length,0);
+  assert.throws(()=>rooms.findOrCreateProjectRoom(actor,{projectId:'synth-beta',workspacePath:'wrong-project'}),/ROOM_WORKSPACE_MISMATCH/);
+});
+
+test('project-scoped bridge bearer cannot report progress or completion into another project', async t => {
+  const env=await startTestStaging();
+  t.after(()=>env.close());
+  const {agentRooms:rooms,directory,memory}=env.svc;
+  const actor=directory.authenticate('Bearer '+env.ownerAToken);
+  const granted=memory.summary(actor).find(p=>p.project_id==='synth-alpha').clients[0];
+  memory.setGrant(actor,granted.id,memory.approvalHash(actor,granted.id));
+  const a=rooms.createRoom(actor,{projectId:'synth-alpha',name:'Alpha',goal:'Synthetic'});
+  const b=rooms.createRoom(actor,{projectId:'synth-beta',name:'Beta',goal:'Synthetic'});
+  const p=rooms.inviteParticipant(actor,b.room_id,{provider:'codex',displayName:'Synthetic Codex',autoJoin:true});
+  const task=rooms.createTask(actor,b.room_id,{title:'Beta task',prompt:'Synthetic task only',assigneeId:p.participant_id});
+  rooms.registerBridgeHeartbeat(actor,{workerId:'test-worker',hostname:'test-worker',providers:{codex:{authOk:true}}});
+  const claimed=rooms.claimNextPendingTask(actor,{workerId:'test-worker',providers:['codex'],projectId:'synth-beta'});
+  assert.equal(claimed.task.task_id,task.task_id);
+  const post=(path,body,token=env.mcpToken)=>fetch(env.origin+'/v2/rooms/api/bridge/'+path,{method:'POST',headers:{authorization:'Bearer '+token,'content-type':'application/json'},body:JSON.stringify(body)});
+  const common={worker_id:'test-worker',room_id:b.room_id,task_id:task.task_id};
+  const claim=await post('claim',{worker_id:'test-worker',providers:['codex'],project_id:'synth-beta'});
+  assert.equal(claim.status,403);
+  assert.equal((await post('progress',{...common,progress_pct:90})).status,404);
+  assert.equal((await post('complete',{...common,ok:true,text:'wrong project'})).status,404);
+  const current=rooms.getRoom(actor,b.room_id);
+  assert.equal(current.tasks[0].state,'RUNNING');
+  assert.equal(current.tasks[0].progress_pct,10);
+  assert.equal(current.artifacts.length,0);
+  assert.equal(rooms.getRoom(actor,a.room_id).tasks.length,0);
+  assert.equal((await post('complete',{...common,ok:true,text:'Synthetic authorized completion'},env.ownerAToken)).status,200);
+});
+
+test('bridge workspace resolution never silently falls back for explicit missing or out-of-scope paths', t => {
+  const root=mkdtempSync(join(tmpdir(),'rian-workspace-scope-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const allowed=join(root,'approved'),nested=join(allowed,'project'),outside=join(root,'outside');
+  mkdirSync(allowed);mkdirSync(nested);mkdirSync(outside);
+  assert.equal(resolveWorkspace(null,allowed),resolveWorkspace('.',allowed));
+  assert.equal(resolveWorkspace('project',allowed),resolveWorkspace(nested,allowed));
+  for(const invalid of ['missing','../outside',outside]) assert.throws(()=>resolveWorkspace(invalid,allowed),/WORKSPACE_SCOPE_BLOCKED/);
 });

@@ -17,7 +17,7 @@
 import {execFileSync} from 'node:child_process';
 import {readFileSync, existsSync, statSync, realpathSync} from 'node:fs';
 import {cpus, freemem, hostname, loadavg, platform, totalmem} from 'node:os';
-import {resolve, isAbsolute} from 'node:path';
+import {resolve, isAbsolute, relative, sep} from 'node:path';
 import {createDefaultAdapterRegistry, probeAllAdapters} from './agent-room-adapters.mjs';
 import {LocalSessionRegistry,SESSION_CAPABILITY} from './agent-room-sessions.mjs';
 
@@ -61,17 +61,20 @@ export function collectHostTelemetry({activeTaskId = null} = {}) {
   };
 }
 
-function resolveWorkspace(roomWorkspace, approvedRoot) {
-  const root = resolve(approvedRoot);
-  if (!roomWorkspace) return root;
-  const candidate = isAbsolute(roomWorkspace) ? resolve(roomWorkspace) : resolve(root, roomWorkspace);
-  const normRoot = root.toLowerCase();
-  const normCand = candidate.toLowerCase();
-  if ((normCand === normRoot || normCand.startsWith(normRoot + '\\') || normCand.startsWith(normRoot + '/'))
-      && existsSync(candidate) && statSync(candidate).isDirectory()) {
+export function resolveWorkspace(roomWorkspace, approvedRoot) {
+  // An explicit missing/out-of-scope workspace must never fall back to another project.
+  try {
+    const root = realpathSync(resolve(approvedRoot));
+    if (!statSync(root).isDirectory()) throw Error('WORKSPACE_SCOPE_BLOCKED');
+    const candidate = roomWorkspace ? realpathSync(resolve(root, roomWorkspace)) : root;
+    const rel = relative(root, candidate);
+    if (isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep) || !statSync(candidate).isDirectory()) {
+      throw Error('WORKSPACE_SCOPE_BLOCKED');
+    }
     return candidate;
+  } catch {
+    throw Error('WORKSPACE_SCOPE_BLOCKED');
   }
-  return root;
 }
 
 function buildBridgePrompt({room, task, participant}) {
@@ -237,8 +240,9 @@ export class AgentRoomBridge {
         session=this.#sessions.acquire({room,participant,task,cwd,version:this.#lastProbe[participant.provider]?.version||''});
       }
     }catch(e){
-      await this.#post('/v2/rooms/api/bridge/complete',{worker_id:this.#workerId,room_id:room.room_id,task_id:task.task_id,ok:false,error_code:'SESSION_BINDING_BLOCKED',error_detail: /^SESSION_[A-Z_]+$/.test(e.message)?e.message:'SESSION_PREFLIGHT_FAILED'});
-      return {ok:false,errorCode:'SESSION_BINDING_BLOCKED'};
+      const errorCode = e.message === 'WORKSPACE_SCOPE_BLOCKED' ? 'WORKSPACE_SCOPE_BLOCKED' : 'SESSION_BINDING_BLOCKED';
+      await this.#post('/v2/rooms/api/bridge/complete',{worker_id:this.#workerId,room_id:room.room_id,task_id:task.task_id,ok:false,error_code:errorCode,error_detail: errorCode === 'WORKSPACE_SCOPE_BLOCKED' ? errorCode : /^SESSION_[A-Z_]+$/.test(e.message)?e.message:'SESSION_PREFLIGHT_FAILED'});
+      return {ok:false,errorCode};
     }
     const fullPrompt = buildBridgePrompt({room, task, participant});
     const controller = new AbortController();

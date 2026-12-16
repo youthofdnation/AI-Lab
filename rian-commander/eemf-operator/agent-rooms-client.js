@@ -48,6 +48,10 @@
     AI_NOT_CONNECTED: '선택한 AI가 연결되어 있지 않습니다. 로컬 브리지 또는 장치 상태를 확인하세요.',
     AI_NOT_AVAILABLE: '이 AI는 아직 작업방에서 응답할 수 없습니다.',
     ROOM_NOT_ACCEPTING_TASKS: '작업방이 일시 정지 또는 중단되어 있습니다.',
+    ROOM_SELECTION_REQUIRED: '프로젝트에 여러 작업방이 있습니다. 작업방을 직접 선택해 주세요.',
+    ROOM_WORKSPACE_MISMATCH: '선택한 작업방의 작업공간이 다릅니다. 별도 작업방을 선택하거나 생성하세요.',
+    PROJECT_SCOPE_MISMATCH: '승인된 프로젝트 범위가 아닙니다.',
+    WORKSPACE_SCOPE_BLOCKED: '승인된 작업공간을 확인하지 못해 실행을 차단했습니다.',
     UNAUTHENTICATED: '로그인 시간이 만료되었습니다. 연결 및 권한 설정에서 다시 로그인하세요.',
     OWNER_LOGIN_REQUIRED: '로그인이 필요합니다.',
     PAID_API_DISABLED: '유료 API는 기본 비활성화되어 있습니다. 구독 CLI 또는 무료/로컬 AI를 사용하세요.',
@@ -353,9 +357,10 @@
     const {rooms} = await api('/v2/rooms/api/rooms');
     $('rooms-list').innerHTML = rooms.length ? rooms.map(r =>
       '<button class="room-link" data-open-room="' + esc(r.room_id) + '" aria-current="' + (r.room_id === selected) + '">' +
-      '<strong>' + esc(r.name) + '</strong><small>' + esc(presentation(r).label || label(r.state)) + ' · AI ' + Number(r.counts?.participants || 0) + '명 · ' + Number(r.counts?.tasks_done || 0) + '/' + Number(r.counts?.tasks_total || 0) + '</small></button>'
+      '<strong>' + esc(r.name) + '</strong><small>' + esc(r.project_id) + ' · ' + esc(presentation(r).label || label(r.state)) + ' · AI ' + Number(r.counts?.participants || 0) + '명 · ' + Number(r.counts?.tasks_done || 0) + '/' + Number(r.counts?.tasks_total || 0) + '</small></button>'
     ).join('') : '<div class="empty">작업방이 없습니다.</div>';
-    if (!selected && rooms.length) await openRoom(rooms[0].room_id);
+    if (!selected && rooms.length === 1) await openRoom(rooms[0].room_id);
+    else if (!selected && rooms.length > 1) notice('프로젝트와 작업방을 선택해 주세요.');
   }
 
   function shell() {
