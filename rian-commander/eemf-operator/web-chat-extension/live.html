@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>리안 협업방</title><link rel="stylesheet" href="live.css">
+<header><div><b>RIAN</b> / 실시간 협업방</div><button id="stop" hidden>연결 해제</button></header>
+<section><strong id="title">대화 연결</strong><small id="scope"></small>
+<p id="status" role="status">연결을 확인하고 있습니다.</p></section>
+<form id="pair" hidden><label>연결 코드<input id="code" required type="password" maxlength="47" autocomplete="off"></label>
+<button>이 대화에 연결</button><p>협업방에서 웹 대화 이어가기 → 실시간 동기화 → 패널 연결 코드 발급을 선택하세요.</p></form>
+<main id="feed" role="log" aria-label="실시간 공유 글"></main>
+<form id="write" hidden><small>이 방의 패널 및 다른 서비스의 연결기와 공유합니다. AI 웹 대화 본문에는 직접 보내야 합니다.</small>
+<textarea id="body" aria-label="협업방에 공유할 글" maxlength="32000" required placeholder="이 작업방에 공유할 글"></textarea>
+<button id="send">협업방에 공유</button><small id="result" role="status"></small></form>
+<script type="module" src="live.js"></script>
+</html>

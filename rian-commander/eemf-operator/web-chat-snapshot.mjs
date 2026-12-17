@@ -5,28 +5,29 @@ import {chmodSync, existsSync, lstatSync, mkdtempSync, renameSync, rmSync, statf
 import {join} from 'node:path';
 
 const hasTable=(db,name)=>!!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
-function verify(path) {
+function verify(path,table) {
   const info=lstatSync(path);
   if(!info.isFile() || (info.mode&0o077)!==0)throw Error('WEB_CHAT_SNAPSHOT_PERMISSIONS');
   const copy=new DatabaseSync(path,{readOnly:true});
   try {
     if(copy.prepare('PRAGMA integrity_check').get().integrity_check!=='ok' ||
-       !hasTable(copy,'agent_room_messages') || hasTable(copy,'agent_web_links'))
+       !hasTable(copy,'agent_room_messages') || hasTable(copy,table))
       throw Error('WEB_CHAT_SNAPSHOT_INVALID');
     return copy.prepare('SELECT COUNT(*) AS n FROM agent_room_messages').get().n;
   } finally {copy.close();}
 }
 
-export async function beforeWebChatMigration(filename) {
+export async function beforeWebChatMigration(filename,live=false) {
+  const table=live?'agent_web_live':'agent_web_links';
   // Do not initialize a blank database if an existing lab volume is missing.
   if(!lstatSync(filename).isFile())throw Error('WEB_CHAT_LAB_DB_REQUIRED');
   const source=new DatabaseSync(filename,{readOnly:true});
-  const target=filename+'.before-web-chat-v1';
+  const target=filename+(live?'.before-web-live-v2':'.before-web-chat-v1');
   try {
-    if(hasTable(source,'agent_web_links'))return 'already-migrated';
+    if(hasTable(source,table))return 'already-migrated';
     if(!hasTable(source,'agent_room_messages'))throw Error('WEB_CHAT_LAB_ROOMS_REQUIRED');
     if(existsSync(target)){
-      verify(target);
+      verify(target,table);
       return 'retained';
     }
     const {bavail,bsize}=statfsSync(filename);
@@ -38,7 +39,7 @@ export async function beforeWebChatMigration(filename) {
       const dest=join(temp,'copy');
       await backup(source,dest);
       chmodSync(dest,0o600);
-      if(verify(dest)!==source.prepare('SELECT COUNT(*) AS n FROM agent_room_messages').get().n)
+      if(verify(dest,table)!==source.prepare('SELECT COUNT(*) AS n FROM agent_room_messages').get().n)
         throw Error('WEB_CHAT_SNAPSHOT_COUNT');
       renameSync(dest,target);
     } finally {rmSync(temp,{recursive:true,force:true});}

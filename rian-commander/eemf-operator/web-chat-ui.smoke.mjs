@@ -27,14 +27,18 @@ async function setup(t){
     if(u.origin===f.origin && u.pathname.startsWith('/v2/rooms')) {
       if(u.pathname.endsWith('/events'))return route.fulfill({status:204,body:''});
       const headers=await req.allHeaders();
+      // Simulate the extension's host permission only in this intercepted browser.
+      const cross=u.pathname.endsWith('/web-live') ? {'access-control-allow-origin':popupHost,
+        'access-control-allow-methods':'POST','access-control-allow-headers':'authorization, content-type'}:{};
+      if(req.method()==='OPTIONS')return route.fulfill({status:204,headers:cross,body:''});
       const res=await fetch(f.base+u.pathname+u.search,{method:req.method(),redirect:'error',
-        headers:{cookie:headers.cookie||'',origin:headers.origin||'','content-type':'application/json'},body:req.postData()||undefined});
+        headers:{...(headers.authorization?{authorization:headers.authorization}:{}),cookie:headers.cookie||'',origin:headers.origin||'','content-type':'application/json'},body:req.postData()||undefined});
       return route.fulfill({status:res.status,contentType:res.headers.get('content-type'),
-        headers:{'content-security-policy':res.headers.get('content-security-policy')||''},body:await res.text()});
+        headers:{...cross,'content-security-policy':res.headers.get('content-security-policy')||''},body:await res.text()});
     }
-    if(u.origin===popupHost && /^\/(popup\.(html|css|js)|handoff\.js)$/.test(u.pathname)){
+    if(u.origin===popupHost && /^\/((popup|live)\.(html|css|js)|handoff\.js|live-api\.mjs)$/.test(u.pathname)){
       const path=u.pathname.slice(1);
-      const type=path.endsWith('.js')?'application/javascript':path.endsWith('.css')?'text/css':'text/html';
+      const type=path.endsWith('js')?'application/javascript':path.endsWith('.css')?'text/css':'text/html';
       return route.fulfill({contentType:type+'; charset=utf-8',body:sourceFile(path).replace(extension.origin,f.origin)});
     }
     if(extension.site(u.href))return route.fulfill({contentType:'text/html; charset=utf-8',
@@ -230,5 +234,53 @@ test('The owner can release just one item to the approved OAuth client, revoke i
   await p.waitForSelector('#web-url');
   assert.equal(f.list().links.length,0);
   assert.equal(f.list().head,2);
+  assert.deepEqual(errors,[]);
+});
+
+test('Pair a simulated Chrome panel, exchange both ways, replay once and erase on SPA navigation',async t=>{
+  const {f,p,ctx,errors}=await setup(t);
+  await preview(p,f);
+  await p.click('[data-web="back"]');
+  await p.click('.web-live summary');
+  await p.click('[data-web="pair-panel"]');
+  await p.waitForSelector('#live-code');
+  const code=await p.inputValue('#live-code');
+  assert.match(code,/^rp1_/);
+  const panel=await ctx.newPage();
+  await panel.addInitScript(url=>{
+    const tab={url,id:17,active:true};
+    window.chrome ||= {};
+    window.chrome.tabs={query:async()=>[tab],get:async()=>tab,
+      onActivated:{addListener:fn=>window.active=fn},onUpdated:{addListener:fn=>window.changed=fn}};
+    window.chrome.sidePanel={setOptions:async o=>window.options=o,open:async o=>window.opened=o};
+    window.chrome.storage={session:{get:async k=>k?{[k]:JSON.parse(sessionStorage.getItem(k)||'null')}:{},
+      set:async o=>Object.entries(o).forEach(([k,v])=>sessionStorage.setItem(k,JSON.stringify(v))),
+      remove:async k=>sessionStorage.removeItem(k)}};
+  },url);
+  await panel.goto(popupHost+'/popup.html');
+  await panel.click('button');
+  assert.equal(await panel.evaluate(()=>window.opened.tabId),17);
+  const path=await panel.evaluate(()=>window.options.path);
+  assert.ok(!path.includes(url));
+  await panel.goto(popupHost+'/'+path);
+  await panel.fill('#code',code);
+  await panel.click('#pair button');
+  await panel.waitForSelector('#body');
+  await p.fill('#live-note','첫 글 <b>테스트</b>');
+  await p.click('[data-web="live-note"]');
+  await panel.waitForSelector('#feed article');
+  assert.equal(await panel.locator('#feed b').count(),0);
+  assert.match(await panel.innerText('#feed'),/첫 글/);
+  await panel.fill('#body','정상 수신 확인');
+  await panel.click('#send');
+  await panel.waitForSelector('#feed article.own');
+  assert.equal(f.list().head,5);
+  await panel.reload();
+  await panel.waitForSelector('#feed article.own');
+  assert.equal(await panel.locator('#feed article').count(),2);
+  assert.ok(!await panel.evaluate(()=>JSON.stringify(sessionStorage).includes('정상 수신')));
+  await panel.evaluate(()=>window.changed(17,{url:'https://gemini.google.com/app/otherproject'}));
+  assert.equal(await panel.innerText('#feed'),'');
+  assert.ok(await panel.isHidden('#write'));
   assert.deepEqual(errors,[]);
 });

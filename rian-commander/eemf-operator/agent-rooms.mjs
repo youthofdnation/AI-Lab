@@ -34,7 +34,7 @@ export {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const IDENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/;
-const SENSITIVE = /-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+\S+|\b(?:gh[pousr]_|github_pat_|sk-[A-Za-z0-9_-]{12})|(?:password|api[_-]?key|access[_-]?token|client[_-]?secret)\s*[:=]\s*\S+|https?:\/\/[^\s/]+@/i;
+const SENSITIVE = /-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+\S+|\b(?:r[ps]1_[A-Za-z0-9_-]{43}|gh[pousr]_|github_pat_|sk-[A-Za-z0-9_-]{12})|(?:password|api[_-]?key|access[_-]?token|client[_-]?secret)\s*[:=]\s*\S+|https?:\/\/[^\s/]+@/i;
 export const MAX_MESSAGE_CHARS = 200_000;
 export const MAX_TASK_PROMPT_CHARS = 64_000;
 export const MAX_AI_AUTO_HOPS = 3;
@@ -1069,14 +1069,16 @@ export class AgentRooms {
     return this.#readRoomRow(this.#db().prepare('SELECT * FROM agent_rooms WHERE id=?').get(roomId));
   }
 
+  validateMessage(body) {return safeText(body,MAX_MESSAGE_CHARS,'INVALID_MESSAGE_BODY');}
+
   // 6. Inter-AI messaging & full-body result sharing (with dedup + AI loop prevention)
-  postMessage(actor, roomId, {fromId, toId = null, kind = 'chat', body, taskId = null, artifactId = null, artifactVersion = null, recordMemory = false, idempotencyKey = null, autoHopDepth = 0}) {
+  postMessage(actor, roomId, {fromId, toId = null, kind = 'chat', body, taskId = null, artifactId = null, artifactVersion = null, recordMemory = false, idempotencyKey = null, autoHopDepth = 0, webOrigin = null}) {
     const room = this.#assertRoom(actor, roomId);
     check(typeof fromId === 'string' && fromId.trim().length > 0 && fromId.length <= 80, 'INVALID_SENDER');
     check(MESSAGE_KINDS.includes(kind), 'INVALID_MESSAGE_KIND');
     check(Number.isInteger(autoHopDepth) && autoHopDepth >= 0, 'INVALID_LOOP_DEPTH');
     check(autoHopDepth <= MAX_AI_AUTO_HOPS, 'AI_LOOP_LIMIT_REACHED');
-    const cleanBody = safeText(body, MAX_MESSAGE_CHARS, 'INVALID_MESSAGE_BODY');
+    const cleanBody = this.validateMessage(body);
 
     const now = this.#now();
     if (idempotencyKey) {
@@ -1088,7 +1090,7 @@ export class AgentRooms {
       }
     }
     // Rapid duplicate guard (same sender, target, kind, exact body within 15s)
-    const recent = this.#db().prepare('SELECT * FROM agent_room_messages WHERE room_id=? AND from_id=? AND kind=? AND created>=? ORDER BY seq DESC LIMIT 5')
+    const recent = webOrigin ? [] : this.#db().prepare('SELECT * FROM agent_room_messages WHERE room_id=? AND from_id=? AND kind=? AND created>=? ORDER BY seq DESC LIMIT 5')
       .all(roomId, fromId, kind, now - 15);
     for (const r of recent) {
       if ((r.to_id || null) === (toId || null) && (r.task_id || null) === (taskId || null)) {
@@ -1107,6 +1109,10 @@ export class AgentRooms {
         id,room_id,seq,from_id,to_id,kind,task_id,artifact_id,artifact_version,memory_revision,auto_hop_depth,body_cipher,body_iv,body_tag,created
       ) VALUES(?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?)`)
         .run(id, roomId, nextSeq, fromId, toId || null, kind, taskId || null, artifactId || null, artifactVersion ?? null, autoHopDepth, enc.cipher, enc.iv, enc.tag, now);
+      if (webOrigin) {
+        this.#db().prepare('INSERT INTO agent_web_origin(message_id,identity_hash,channel,event_hash) VALUES(?,?,?,?)')
+          .run(id,webOrigin.identity,webOrigin.channel,webOrigin.eventHash);
+      }
       if (idempotencyKey) {
         this.#db().prepare('INSERT OR IGNORE INTO agent_room_idempotency(scope_key,room_id,kind,target_id,created) VALUES(?,?,?,?,?)')
           .run(`msg:${roomId}:${sha(String(idempotencyKey))}`, roomId, 'message', id, now);

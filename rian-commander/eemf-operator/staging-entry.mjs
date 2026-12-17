@@ -12,7 +12,9 @@ if(!filename.startsWith('/data/')||filename.includes('..'))throw Error('STAGING_
 const config=stagingConfigFromEnv(process.env);
 if(config.agentRoomsEnabled && config.publicOrigin==='https://rian-memory-lab-staging.up.railway.app') {
   const {beforeWebChatMigration}=await import('./web-chat-snapshot.mjs');
-  console.log('RIAN_STAGE_WEB_CHAT_SNAPSHOT',await beforeWebChatMigration(filename));
+  const original=await beforeWebChatMigration(filename);
+  console.log('RIAN_STAGE_WEB_CHAT_SNAPSHOT',original);
+  if(original==='already-migrated')console.log('RIAN_STAGE_WEB_LIVE_SNAPSHOT',await beforeWebChatMigration(filename,true));
 }
 const store=new StagingSqlite({filename,encryptionKeyHex:process.env.RIAN_STAGE_STORAGE_KEY||''});
 const bootSequence=store.bootSequence();
