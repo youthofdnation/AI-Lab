@@ -1,11 +1,10 @@
 import {createHash,randomBytes,generateKeyPairSync,sign} from 'node:crypto';
 import {encodeCBOR} from '@levischuck/tiny-cbor';
 
-const origin='https://center.example.test';
 const b64=x=>Buffer.from(x).toString('base64url');
-export function syntheticPasskey(){
+export function syntheticPasskey(origin='https://center.example.test'){
   const {publicKey,privateKey}=generateKeyPairSync('ec',{namedCurve:'prime256v1'});
-  const jwk=publicKey.export({format:'jwk'}),id=randomBytes(32),rpHash=createHash('sha256').update('center.example.test').digest();
+  const jwk=publicKey.export({format:'jwk'}),id=randomBytes(32),rpHash=createHash('sha256').update(new URL(origin).hostname).digest();
   const cose=Buffer.from(encodeCBOR(new Map([[1,2],[3,-7],[-1,1],[-2,Buffer.from(jwk.x,'base64url')],[-3,Buffer.from(jwk.y,'base64url')]])));
   const clientData=(type,challenge,clientOrigin=origin)=>Buffer.from(JSON.stringify({type,challenge,origin:clientOrigin,crossOrigin:false}));
   return {

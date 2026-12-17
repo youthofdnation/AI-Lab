@@ -9,7 +9,7 @@ import {DirectOwnerOAuth} from './direct-owner-oauth.mjs';
 import {memoryFlowCookie} from './project-memory-oauth.mjs';
 import {planReadPolicy} from './read-policy-scope.mjs';
 
-const CLIENT=readFileSync(new URL('./owner-center-client.js',import.meta.url));
+const CLIENT=Buffer.concat(['owner-device.js','owner-center-client.js'].map(file=>readFileSync(new URL(file,import.meta.url))));
 const BROWSER=readFileSync(new URL('./node_modules/@simplewebauthn/browser/dist/bundle/index.umd.min.js',import.meta.url));
 const JSON_HEADERS={'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'};
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -37,9 +37,52 @@ function exact(v,keys,required=[]){
   if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).some(k=>!keys.includes(k))||required.some(k=>!Object.hasOwn(v,k)))
     throw Error('INVALID_BODY');
 }
+// Both cookie-based UIs must check the same RP, origin, user verification and counter.
+export function ownerAssertions(auth,publicOrigin){
+  const rpID=new URL(publicOrigin).hostname;
+  const authenticationOptions=async credentials=>generateAuthenticationOptions({rpID,userVerification:'required',
+    allowCredentials:credentials.map(k=>({id:k.id,transports:k.transports}))});
+  const verifyAssertion=async(response,challenge,tenant=null,owner=null)=>{
+    const credential=auth.credential(response?.id);
+    if(!credential||(tenant!==null&&(credential.tenant!==tenant||credential.owner!==owner)))throw Error('PASSKEY_NOT_REGISTERED');
+    const verified=await verifyAuthenticationResponse({response,expectedChallenge:challenge,expectedOrigin:publicOrigin,
+      expectedRPID:rpID,requireUserVerification:true,credential:{id:credential.id,publicKey:credential.publicKey,
+        counter:credential.counter,transports:credential.transports}});
+    if(!verified.verified)throw Error('PASSKEY_VERIFICATION_FAILED');
+    auth.advanceCounter(credential,verified.authenticationInfo.newCounter);
+    return credential;
+  };
+  return {authenticationOptions,verifyAssertion};
+}
+
+const authStyle=`
+  .auth{padding:16px 18px;margin:16px 0;background:#12243c;border:1px solid #345071;border-radius:14px}
+  .auth strong{display:flex;align-items:center;gap:9px;color:#a2ddff;font-size:15px}
+  .auth strong svg{width:21px;height:21px;flex:none}
+  .auth select{max-width:100%;color:#eaf3ff;background:#0b182b;border:1px solid #506788;min-height:44px}
+  .auth label{display:flex;align-items:center;flex-wrap:wrap;gap:10px 16px}
+  .auth p{font-size:15px;margin:8px 0 0;word-break:keep-all;overflow-wrap:anywhere}
+  .auth details{margin-top:10px;font-size:14px}
+  summary{cursor:pointer;padding:8px 0}
+  a{color:#91cdff}
+  button{min-height:44px;font-weight:600;background:#205fd1}
+  button:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #9eeccb;outline-offset:3px}
+  .owner-login{max-width:510px;margin:6vh auto}
+  .owner-login h1{font-size:1.6rem;margin-bottom:10px}
+  .owner-login #passkey-login{width:100%;margin:0;font-size:17px;min-height:50px}
+  .owner-login #notice:empty{display:none}
+  .owner-login #lab-recovery{margin-top:16px;color:#bdcbe1}
+  .owner-login #lab-recovery input{display:block;margin-bottom:12px}
+  main{overflow-wrap:anywhere}input[type=file]{max-width:100%}pre{white-space:pre-wrap}
+  @media(max-width:540px){
+    main,.owner-login{margin:0 auto;padding:20px 14px}h1{font-size:1.5rem}h2{font-size:1.18rem}
+    section,article,.auth{padding:14px}.grid{grid-template-columns:minmax(0,1fr)}
+    .auth select{width:100%}button{max-width:100%}button[data-action=approve-memory]{width:100%;margin:10px 0 0}
+  }
+`;
 function html(content,status=200){
   return new Response('<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'+
-    '<title>RIAN Commander 권한 관리</title><style>body{margin:0;background:#0b1423;color:#edf3ff;font:16px system-ui}main{max-width:1000px;margin:3vh auto;padding:24px}section,article{background:#172840;border:1px solid #344b67;border-radius:12px;padding:18px;margin:14px 0}h1,h2,h3{margin-top:0}p,li,small{color:#c4d0e3;line-height:1.5}button,input,select{font:inherit;padding:9px;border-radius:7px}button{background:#367afa;color:white;border:0;cursor:pointer;margin:4px}button:disabled{opacity:.6}input[type=password],input[type=text]{width:min(100%,430px);box-sizing:border-box}label{display:block;margin:8px 0}label.inline{display:inline-block;margin-right:12px}code{overflow-wrap:anywhere}#notice:not(:empty){position:sticky;top:.5rem;z-index:1;background:#172840;border:1px solid currentColor;border-radius:7px;padding:12px}#passkey-receipt{border-left:3px solid #8fe6b0;padding:8px 12px}#passkey-receipt:empty{display:none}[role=alert]{color:#ffbd83}[role=status]{color:#8fe6b0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px}.muted{color:#9ab0cb}</style>'+content+
+    '<title>RIAN Commander 권한 관리</title><style>body{margin:0;background:#0b1423;color:#edf3ff;font:16px system-ui}main{max-width:1000px;margin:3vh auto;padding:24px}section,article{background:#172840;border:1px solid #344b67;border-radius:12px;padding:18px;margin:14px 0}h1,h2,h3{margin-top:0}p,li,small{color:#c4d0e3;line-height:1.5}button,input,select{font:inherit;padding:9px;border-radius:7px}button{background:#367afa;color:white;border:0;cursor:pointer;margin:4px}button:disabled{opacity:.6}input[type=password],input[type=text]{width:min(100%,430px);box-sizing:border-box}label{display:block;margin:8px 0}label.inline{display:inline-block;margin-right:12px}code{overflow-wrap:anywhere}#notice:not(:empty){position:sticky;top:.5rem;z-index:1;background:#172840;border:1px solid currentColor;border-radius:7px;padding:12px}#passkey-receipt{border-left:3px solid #8fe6b0;padding:8px 12px}#passkey-receipt:empty{display:none}[role=alert]{color:#ffbd83}[role=status]{color:#8fe6b0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px}.muted{color:#9ab0cb}'+authStyle+'</style>'+content+
     '<script src="/v2/permissions/vendor.js" defer></script><script src="/v2/permissions/app.js" defer></script></html>',
     {status,headers:{'content-type':'text/html; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff',
       'referrer-policy':'no-referrer','content-security-policy':"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}});
@@ -143,18 +186,7 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
     if(new Set(previews.map(p=>p.name.toLowerCase())).size!==previews.length)throw Error('DUPLICATE_DESTINATION_NAME');
     return {previews,digest:sha(JSON.stringify(previews.map(transferDigest)))};
   };
-  const authenticationOptions=async credentials=>generateAuthenticationOptions({rpID,userVerification:'required',
-    allowCredentials:credentials.map(k=>({id:k.id,transports:k.transports}))});
-  const verifyAssertion=async(response,challenge,tenant=null,owner=null)=>{
-    const credential=auth.credential(response?.id);
-    if(!credential||(tenant!==null&&(credential.tenant!==tenant||credential.owner!==owner)))throw Error('PASSKEY_NOT_REGISTERED');
-    const verified=await verifyAuthenticationResponse({response,expectedChallenge:challenge,expectedOrigin:publicOrigin,
-      expectedRPID:rpID,requireUserVerification:true,credential:{id:credential.id,publicKey:credential.publicKey,
-        counter:credential.counter,transports:credential.transports}});
-    if(!verified.verified)throw Error('PASSKEY_VERIFICATION_FAILED');
-    auth.advanceCounter(credential,verified.authenticationInfo.newCounter);
-    return credential;
-  };
+  const {authenticationOptions,verifyAssertion}=ownerAssertions(auth,publicOrigin);
 
   async function api(request,path,s){
     const x=await body(request);
@@ -525,6 +557,13 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
           '<p>장치 간 전송 경로와 상태 조회, 요청 등록 및 취소에 사용됩니다. 파일 전송은 해당 요청의 승인 범위를 따릅니다.</p>'+
           '<button id="consent-transfer" data-id="'+escapeHtml(pending.id)+'">이 앱의 전송 연결 승인</button><p role="status" id="notice"></p></main>');
       }
+      const devicePicker='<div class="auth"><strong><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 4 5.5V12c0 4 4 8 8 10 4-2 8-6 8-10V5.5Z"/><path d="m8 12 3 3 5-6"/></svg><span data-method-label>본인 인증</span></strong>'+
+        '<div id="memory-desktop" hidden><label>인증 방법 <select id="memory-auth-device">'+
+        '<option value="key">USB 보안키</option><option value="local">Windows Hello · Touch ID</option>'+
+        '<option value="hybrid">연결된 휴대전화</option><option value="auto">브라우저에서 선택</option></select></label>'+
+        (memory?'<details><summary>휴대전화에서 직접 열기</summary><p>휴대전화에서 로그인하면 그 기기에만 적용됩니다.</p>'+
+          '<code id="memory-address"></code><br><button id="memory-share" type="button" hidden>주소만 공유</button></details>':'')+
+        '</div><p id="memory-auth-info" aria-live="polite"></p></div>';
       if(directOAuth&&!s){
         const pair=pending?directOAuth.startPhone(transferFlow(request),formSecret):null;
         const pairingUrl=pair?publicOrigin+phonePage+'#'+pair.user_code:null;
@@ -533,16 +572,12 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
           '<div style="max-width:200px">'+await QRCode.toString(pairingUrl,{type:'svg',margin:4,errorCorrectionLevel:'M'})+'</div>'+
           '<p>연결 코드 <strong id="desktop-code">'+pair.user_code+'</strong></p><a href="'+escapeHtml(pairingUrl)+'" target="_blank" rel="noopener">휴대전화용 페이지</a></div>':
           directOAuth.browserRequest(transferFlow(request))?'<div id="phone-pair"><strong id="desktop-code"></strong></div>':'')+
-        '<button id="passkey-login" type="button">이 기기에 저장된 패스키로 로그인</button>'+
+        devicePicker+'<button id="passkey-login" type="button">이 기기에 저장된 패스키로 로그인</button>'+
         (googleOwner?'<p><a href="/v2/permissions/google/start">Google로 로그인</a></p>':'')+
         '<details><summary>암호를 사용한 계정 복구</summary><form method="POST" action="/v2/permissions/login"><label>소유자 복구 암호 <input type="password" name="password" autocomplete="current-password" required></label><button>복구 인증</button></form></details><p id="notice" role="status"></p></section></main>');
       }
-      const devicePicker=memory?'<p id="memory-auth-info" aria-live="polite"></p><div id="memory-desktop" hidden>'+
-        '<label>PC 인증 방식 <select id="memory-auth-device"><option value="auto">브라우저에서 선택</option><option value="hybrid">연결된 휴대전화</option></select></label>'+
-        '<details><summary>휴대전화에서 직접 열기</summary><p>아래 주소에는 인증정보가 없습니다. 휴대전화에서 직접 로그인해도 PC에 로그인되지는 않습니다.</p>'+
-        '<code id="memory-address"></code><br><button id="memory-share" type="button" hidden>주소만 공유</button></details></div>':'';
       if(memory&&!s){
-        return html('<main><h1>공동 기억 로그인</h1><section>'+devicePicker+
+        return html('<main class="owner-login"><h1>공동 기억 로그인</h1><p>RIAN Commander · 권한센터</p><section>'+devicePicker+
           '<button id="passkey-login" data-memory="1" type="button">패스키로 로그인</button><p id="notice" role="status" aria-live="polite"></p>'+
           (googleOwner?'<p><a href="/v2/permissions/google/start">Google 계정으로 소유자 확인</a></p>':'')+
           '<details id="lab-recovery"><summary>최초 인증 또는 계정 복구</summary><form method="POST" action="/v2/permissions/login"><label for="password">소유자 복구 암호</label><input id="password" name="password" type="password" minlength="16" autocomplete="current-password" required><button type="submit">소유자 확인</button></form></details></section></main>');
@@ -550,14 +585,14 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       if(memory&&s){
         const method=({password:'복구 암호',passkey:'패스키',google:'Google'})[s.method];
         const roomsBanner=agentRoomsEnabled?'<section><h2>AI 협업 작업방 (Agent Rooms)</h2><p>ChatGPT · Claude Code · Codex · Antigravity(Gemini)가 직접 소통하고 공동 기억을 공유하는 작업방입니다.</p><p><a href="/v2/rooms" style="display:inline-block;background:#367afa;color:#fff;padding:10px 16px;border-radius:8px;text-decoration:none;font-weight:600">Agent Rooms 열기</a></p></section>':'';
-        return html('<main><h1>공동 기억 권한센터</h1><p id="passkey-receipt" role="status" aria-atomic="true">로그인 완료 · '+escapeHtml(method)+' · '+escapeHtml(s.owner)+'</p>'+roomsBanner+
-          '<details><summary>패스키 인증 방식 및 휴대전화 연결</summary>'+devicePicker+'</details>'+
-          '<div id="notice" role="status" aria-atomic="true"></div><div id="center" data-memory="1"></div></main>');
+        return html('<main><h1>공동 기억 권한센터</h1><p id="passkey-receipt" role="status" aria-atomic="true">로그인 완료 · '+escapeHtml(method)+' · '+escapeHtml(s.owner)+'</p>'+(agentRoomsEnabled?'<p><a href="/v2/rooms#mobile">PC에 작업 요청</a>　<a href="/v2/rooms">AI 협업 작업방</a></p>':'')+devicePicker+
+          '<div id="notice" role="status" aria-atomic="true"></div><div id="center" data-memory="1"></div>'+roomsBanner+'</main>');
       }
-      return html(s?'<main><h1>RIAN Commander 권한 관리센터</h1><p class="muted">승인 대기 요청을 자동 확인합니다. 새 링크가 필요하지 않습니다.</p><div id="notice" role="status" aria-atomic="true"></div><p id="passkey-receipt" role="status" aria-atomic="true"></p><div id="center"></div></main>':
-        '<main><h1>RIAN Commander 권한 관리센터</h1><section><p>최초 소유자 인증 후 패스키를 등록할 수 있습니다. 이후 Windows Hello, Touch ID 또는 호환 모바일 인증으로 로그인하고 승인합니다.</p>'+
-        (googleOwner?'<p><a href="/v2/permissions/google/start">휴대폰 Google 계정으로 소유자 확인</a></p>':'')+
-        '<form method="POST" action="/v2/permissions/login"><label for="password">소유자 복구 암호</label><input id="password" name="password" type="password" minlength="16" autocomplete="current-password" required><button type="submit">암호로 최초 인증 또는 복구</button></form><p>등록된 패스키가 있다면 아래 버튼을 사용하세요.</p><button id="passkey-login" type="button">패스키로 로그인</button><p id="notice" role="status"></p></section></main>');
+      return html(s?'<main><h1>RIAN Commander 권한 관리센터</h1><p class="muted">승인 대기 요청을 자동 확인합니다. 새 링크가 필요하지 않습니다.</p>'+devicePicker+'<div id="notice" role="status" aria-atomic="true"></div><p id="passkey-receipt" role="status" aria-atomic="true"></p><div id="center"></div></main>':
+        '<main class="owner-login"><h1>RIAN Commander 권한 관리센터</h1><section>'+devicePicker+
+        '<button id="passkey-login" type="button">패스키로 로그인</button><p id="notice" role="status"></p>'+
+        (googleOwner?'<p><a href="/v2/permissions/google/start">Google 계정으로 소유자 확인</a></p>':'')+
+        '<details id="lab-recovery"><summary>최초 인증 또는 계정 복구</summary><form method="POST" action="/v2/permissions/login"><label for="password">소유자 복구 암호</label><input id="password" name="password" type="password" minlength="16" autocomplete="current-password" required><button type="submit">소유자 확인</button></form></details></section></main>');
     }
     if(method==='GET'&&path==='/v2/permissions/api/state'){
       if(!s)return fail('OWNER_LOGIN_REQUIRED',401);

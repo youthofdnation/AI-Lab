@@ -3,18 +3,18 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 import {setImmediate as tick} from 'node:timers/promises';
-const script=readFileSync(new URL('./owner-center-client.js',import.meta.url),'utf8');
+const script=['owner-device.js','owner-center-client.js'].map(file=>readFileSync(new URL(file,import.meta.url),'utf8')).join('\n');
 const base='/v2/permissions';
 function browser({active=false,blocked=false,phone=true,fragment=phone?'#phone':'',
   ua=phone?'Android':'Windows NT 10.0',platform=phone?'Android':'Windows',saved='',dropped=false,
-  sign=async()=>({id:'test-only'})}={}){
+  localStorage,sign=async()=>({id:'test-only'})}={}){
   const requests=[],navigations=[],calls=[];
   const button={dataset:{memory:'1'},addEventListener(_,cb){this.click=cb;}};
   const notice={setAttribute(){}};
   const desktop={hidden:true},routeInfo={},address={},shared=[];
   const picker={value:'auto',addEventListener(_,cb){this.change=cb;}};
   const share={hidden:true,addEventListener(_,cb){this.click=cb;}};
-  const ctx={
+  const ctx={localStorage,
     navigator:{userAgent:ua,userAgentData:{mobile:phone,platform},share:async data=>shared.push(data),
       locks:{request:async(name,options,fn)=>fn(blocked?null:{name})}},
     sessionStorage:{getItem:()=>saved,setItem:(_,v)=>{saved=v;}},
@@ -172,5 +172,78 @@ test('aborted additional registration leaves owner session and existing key alon
     assert.ok(b.requests.includes('passkey-event/register/desktop-hybrid/'+code));
     assert.ok(!b.requests.some(p=>/verify|revoke|logout|approve/.test(p)));
     assert.equal(b.navigations.length,0);
+  }
+});
+
+test('desktop defaults to a security key for registration, login and project grants',async()=>{
+  const b=browser({phone:false});await tick();
+  assert.equal(b.picker.value,'key');
+  assert.match(b.button.textContent,/보안키/);
+  assert.equal(b.calls.length,0);
+  const options={challenge:'original',rp:{id:'example.test'},excludeCredentials:[{id:'first'}]};
+  const create=b.ctx.deviceOptions(options,{register:true});
+  assert.equal(create.authenticatorSelection.authenticatorAttachment,'cross-platform');
+  assert.equal(create.authenticatorSelection.residentKey,'required');
+  assert.equal(create.authenticatorSelection.userVerification,'required');
+  assert.equal(create.excludeCredentials[0].id,'first');
+  assert.equal(options.authenticatorSelection,undefined);
+  await b.button.click();
+  await b.ctx.memoryCeremony('approve',{memory_id:'first'});
+  for(const request of [create,...b.calls])assert.deepEqual([...request.hints],['security-key']);
+  for(const request of b.calls){
+    assert.equal(request.rpId,'example.test');
+    assert.equal(request.challenge,'opaque');
+    assert.equal(request.userVerification,'required');
+    assert.equal(request.allowCredentials[0].id,'test-only');
+  }
+  assert.equal(b.calls.length,2);
+  assert.equal(b.requests.filter(x=>x==='approve/verify').length,1);
+});
+test('a local desktop choice survives reload without storing an assertion or grant',async()=>{
+  const stores=new Map(),localStorage={getItem:key=>stores.get(key),setItem:(k,v)=>stores.set(k,v)};
+  const b=browser({phone:false,localStorage});await tick();
+  b.picker.value='local';b.picker.change();
+  assert.deepEqual([...stores],[['rian-owner-picker-v2','local']]);
+  const c=browser({phone:false,localStorage});await tick();
+  assert.equal(c.picker.value,'local');
+  assert.equal(c.calls.length,0);
+  await c.button.click();
+  assert.deepEqual([...c.calls[0].hints],['client-device']);
+  assert.equal(c.ctx.deviceOptions({},{register:true}).authenticatorSelection.authenticatorAttachment,'platform');
+  assert.equal(c.requests.some(x=>x.startsWith('approve/')),false);
+  assert.equal(stores.size,1);
+  const d=browser({phone:false,localStorage:{getItem(){throw Error();},setItem(){throw Error();}}});await tick();
+  assert.equal(d.picker.value,'key');
+  d.picker.value='local';d.picker.change();
+  assert.equal(d.ctx.selectedRoute(),'desktop-local');
+});
+test('phone enrollment and approvals use platform verification despite a desktop key preference',async()=>{
+  for(const ua of ['Android','iPhone']){
+    const b=browser({phone:true,ua,platform:ua,fragment:'',localStorage:{getItem:()=>'key'}});await tick();
+    assert.equal(b.desktop.hidden,true);
+    assert.match(b.button.textContent,/지문/);
+    const create=b.ctx.deviceOptions({authenticatorSelection:{userVerification:'discouraged'}},{register:true});
+    assert.equal(create.authenticatorSelection.authenticatorAttachment,'platform');
+    assert.equal(create.authenticatorSelection.userVerification,'required');
+    assert.deepEqual([...create.hints],['client-device']);
+    await b.ctx.memoryCeremony('approve',{memory_id:'test'});
+    assert.deepEqual([...b.calls[0].hints],['client-device']);
+    assert.equal(b.calls[0].userVerification,'required');
+    assert.equal(b.requests.filter(x=>x==='approve/verify').length,1);
+  }
+});
+test('device choice applies to job and file approvals and cancellation never grants or retries',async()=>{
+  for(const phone of [false,true]){
+    const b=browser({phone,sign:async()=>{throw Object.assign(Error('opaque'),{name:'NotAllowedError'});}});
+    await tick();
+    await b.ctx.approveJob('one');
+    await b.ctx.approveTransfer('two');
+    await tick();
+    assert.equal(b.calls.length,2);
+    assert.equal(b.requests.filter(x=>x==='approve/options').length,2);
+    assert.equal(b.requests.includes('approve/verify'),false);
+    assert.match(b.notice.textContent,/취소/);
+    assert.equal(b.picker.disabled,false);
+    for(const call of b.calls)assert.deepEqual([...call.hints],[phone?'client-device':'security-key']);
   }
 });

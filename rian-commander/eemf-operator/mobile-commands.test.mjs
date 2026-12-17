@@ -70,3 +70,53 @@ test('The actual project-scoped MCP endpoint accepts explicit mobile dispatch an
   assert.equal(status.tasks[0].task_id,r.task_id);
   assert.notEqual(status.room_id,f.room);
 });
+
+test('browser dispatch requires the current owner signature bound to exactly one command',async t=>{
+  const f=await fixture(t);
+  const {OwnerCenterStore}=await import('./owner-center-store.mjs');
+  const {syntheticPasskey}=await import('./test-passkey.mjs');
+  const key=syntheticPasskey(f.origin);
+  const auth=new OwnerCenterStore({store:f.store,rpID:new URL(f.origin).hostname});
+  const session=()=>'__Host-rian_owner='+auth.createSession({tenant:'first',owner:'ann',method:'password'}).token;
+  const cookie=session(),another=session();
+  const post=async(path,data,token=cookie,origin=f.origin)=>{
+    const r=await fetch(f.base+'/v2/'+path,{method:'POST',body:JSON.stringify(data),
+      headers:{cookie:token,origin,'content-type':'application/json'}});
+    return {status:r.status,...await r.json()};
+  };
+  const path='rooms/api/mobile',prepare=path+'/options';
+  const data={...draft(),project_id:'project-a',confirm:true,sandbox:'read-only'};
+  assert.equal((await post(prepare,data,cookie,'https://other.example.test')).status,403);
+  assert.equal((await post(prepare,data)).error,'MOBILE_KEY_REQUIRED');
+  assert.equal((await post(path,data)).error,'MOBILE_PROOF_REQUIRED');
+  const r=await post('permissions/api/register/options',{});
+  assert.equal((await post('permissions/api/register/verify',{
+    challenge_id:r.challenge_id,response:key.registration(r.optionsJSON.challenge)
+  })).registered,true);
+  let counter=0;
+  async function sign(extra={}){
+    const x=await post(prepare,data);
+    assert.equal(x.optionsJSON.userVerification,'required');
+    assert.equal(x.optionsJSON.allowCredentials[0].id,key.id);
+    return {...data,challenge_id:x.challenge_id,response:key.assertion(x.optionsJSON.challenge,++counter,extra)};
+  }
+  for(const edit of [{fleet_device_id:'bridge-b'},{workspace_path:'another'},{sandbox:'workspace-write'},
+                     {prompt:'different'},{target_provider:'antigravity'},{idempotency_key:randomUUID()}]){
+    const signed=await sign();
+    assert.equal((await post(path,{...signed,...edit})).error,'MOBILE_SCOPE_CHANGED');
+    assert.equal((await post(path,signed)).error,'MOBILE_PROOF_REJECTED');
+  }
+  assert.equal((await post(path,await sign({uv:false}))).error,'MOBILE_PROOF_REJECTED');
+  assert.equal((await post(path,await sign({clientOrigin:'https://wrong.example.test'}))).error,'MOBILE_PROOF_REJECTED');
+  assert.equal((await post(path,await sign(),another)).error,'MOBILE_PROOF_REJECTED');
+  const expired=await sign();f.advance(301);
+  assert.equal((await post(path,expired)).error,'MOBILE_PROOF_REJECTED');
+  heartbeat(f,'bridge-a');
+  assert.equal(claim(f,'bridge-a'),null);
+  const signed=await sign();
+  const [one,two]=await Promise.all([post(path,signed),post(path,signed)]);
+  assert.deepEqual([one.status,two.status].sort(),[201,403]);
+  assert.equal((await post(path,await sign())).task_id,(one.status===201?one:two).task_id);
+  assert.equal(claim(f,'bridge-a').task.prompt,data.prompt);
+  assert.equal(claim(f,'bridge-a'),null);
+});

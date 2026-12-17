@@ -46,6 +46,12 @@
   const badge = (v, custom = null) => '<span class="badge ' + badgeClass(v) + '">' + esc(custom || label(v)) + '</span>';
   const notice = (msg, error = false) => { $('notice').textContent = msg; $('notice').classList.toggle('error', error); };
   const readableError = code => ({
+    MOBILE_KEY_REQUIRED: '먼저 권한센터에서 패스키를 등록해 주세요. 실행하지 않았습니다.',
+    MOBILE_PROOF_REQUIRED: '새로고침 후 기기에서 인증해 주세요.',
+    MOBILE_PROOF_REJECTED: '인증이 만료됐거나 유효하지 않습니다. 요청을 다시 확인해 주세요.',
+    MOBILE_SCOPE_CHANGED: '대상 또는 명령이 달라져 실행을 중단했습니다.',
+    MOBILE_BUSY: '다른 탭에서 인증 중입니다. 완료 후 다시 눌러 주세요.',
+    MOBILE_UNSUPPORTED: '패스키를 지원하는 브라우저에서 열어 주세요.',
     MOBILE_TARGET_REQUIRED: '승인할 PC가 현재 온라인인지 확인하세요. 다른 장치로 보내지 않았습니다.',
     MOBILE_WORKSPACE_REQUIRED: '선택한 PC의 현재 작업 폴더를 다시 확인하세요.',
     MOBILE_REQUEST_CONFLICT: '앞서 보낸 요청과 내용이 다릅니다. 작업 이력을 확인하세요.',
@@ -587,6 +593,32 @@
 
   let phoneWorkers=[],recording=null,phoneEpoch=0,phoneRequest=null,lastRoom=null,phonePending=false;
   const phoneForm=$('phone-form'),phoneStatus=$('phone-status'),phoneText=$('phone-text');
+  initOwnerDevice(null,msg=>{phoneStatus.textContent=msg;},'');
+  function reviewCommand(){
+    const worker=$('phone-worker'),mode=$('phone-mode');
+    $('phone-review').textContent=worker.value?[
+      worker.selectedOptions[0].text,$('phone-folder').value,$('phone-provider').value,
+      mode.selectedOptions[0].text,phoneText.value.trim()].filter(Boolean).join(' · '):'';
+  }
+  phoneForm.addEventListener('input',reviewCommand);
+  phoneForm.addEventListener('change',reviewCommand);
+  async function signCommand(command){
+    if(!window.SimpleWebAuthnBrowser?.browserSupportsWebAuthn())throw Error('MOBILE_UNSUPPORTED');
+    const work=async()=>{
+      const method=selectedMethod();
+      phoneStatus.textContent=waitingFor(method);
+      const options=await api('/v2/rooms/api/mobile/options',{method:'POST',body:command});
+      const response=await window.SimpleWebAuthnBrowser.startAuthentication({
+        optionsJSON:deviceOptions(options.optionsJSON,{method})
+      });
+      return {...command,challenge_id:options.challenge_id,response};
+    };
+    if(!navigator.locks?.request)return work();
+    return navigator.locks.request('rian-owner-passkey',{ifAvailable:true},lock=>{
+      if(!lock)throw Error('MOBILE_BUSY');
+      return work();
+    });
+  }
   function options(id,hint,values){
     const el=$(id),old=el.value;
     el.replaceChildren(new Option(hint,''));
@@ -601,6 +633,7 @@
       Object.hasOwn(names,k)&&v.authOk&&v.executable_verified!==false).map(([k])=>[k,names[k]]));
   }
   async function loadPhone(){
+    if(phonePending)return;
     const epoch=++phoneEpoch;
     try{
       const [fleet,list]=await Promise.all([api('/v2/rooms/api/providers'),api('/v2/rooms/api/rooms')]);
@@ -610,7 +643,7 @@
       options('phone-project','프로젝트 선택',projects.map(x=>[x,x]));
       if(projects.length===1)$('phone-project').value=projects[0];
       options('phone-worker','실행할 PC 선택',phoneWorkers.map(b=>[b.worker_id,b.hostname+' · '+b.worker_id]));
-      phoneChoices();
+      phoneChoices();reviewCommand();
       if(!phoneWorkers.length)phoneStatus.textContent='사용 가능한 PC가 없습니다.';
     }catch(e){phoneStatus.textContent=readableError(e.message);}
   }
@@ -637,7 +670,7 @@
     rec.onresult=e=>{
       if(recording!==rec||activeView!=='mobile')return;
       const text=e.results[0][0].transcript;
-      phoneText.value=(phoneText.value+' '+text).trim();phoneText.focus();
+      phoneText.value=(phoneText.value+' '+text).trim();phoneText.focus();reviewCommand();
       phoneStatus.textContent='입력한 문장과 작업 대상을 확인하세요.';
     };
     rec.onerror=()=>{if(recording===rec)phoneStatus.textContent='키보드의 마이크로 입력해 주세요.';};
@@ -654,20 +687,25 @@
     data.prompt=data.prompt.trim();
     if(!data.prompt||!phoneForm.reportValidity())return;
     const signature=JSON.stringify(data);
-    if(!confirm([data.project_id,data.fleet_device_id,data.workspace_path,data.target_provider,
-      $('phone-mode').selectedOptions[0].text,data.prompt,'이 PC에서만 실행할까요?'].join('\n')))return;
+    reviewCommand();
+    ++phoneEpoch; // An earlier fleet refresh must not change the target during verification.
     if(phoneRequest?.signature!==signature)phoneRequest={signature,id:crypto.randomUUID()};
     phonePending=true;
     for(const el of phoneForm.elements)el.disabled=true;
     try{
-      const r=await api('/v2/rooms/api/mobile',{method:'POST',body:{...data,confirm:true,idempotency_key:phoneRequest.id}});
+      const approved=await signCommand({...data,confirm:true,idempotency_key:phoneRequest.id});
+      phoneStatus.textContent='서명을 확인하고 있습니다.';
+      const r=await api('/v2/rooms/api/mobile',{method:'POST',body:approved});
       phoneRequest=null;lastRoom=r.room_id;
-      phoneText.value='';$('phone-mode').value='read-only';
+      phoneText.value='';$('phone-mode').value='read-only';reviewCommand();
       $('phone-result').hidden=false;
       phoneStatus.textContent='작업 접수 · '+r.fleet_device_id;
       await loadRooms();
       if(activeView==='mobile'){switchView('rooms');await openRoom(r.room_id);}
-    }catch(e){phoneStatus.textContent=readableError(e.message);}
+    }catch(e){
+      phoneStatus.textContent=interrupted(e)?'인증을 마치지 않아 실행 요청을 보내지 않았습니다. '+retryAdvice():
+        e instanceof TypeError?'연결이 끊겼습니다. 재시도 전에 작업방에서 접수 여부를 확인하세요.':readableError(e.message);
+    }
     finally{phonePending=false;for(const el of phoneForm.elements)el.disabled=false;}
   };
 

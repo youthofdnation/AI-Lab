@@ -8,10 +8,12 @@ import {createHash} from 'node:crypto';
 import {callRoomTool} from './agent-rooms-mcp.mjs';
 import {readFileSync} from 'node:fs';
 import {OwnerCenterStore} from './owner-center-store.mjs';
+import {ownerAssertions} from './owner-center.mjs';
 import {probeAllAdapters} from './agent-room-adapters.mjs';
 import {MAX_MESSAGE_CHARS, UI_CATEGORIES} from './agent-rooms.mjs';
 
 const CLIENT_JS = Buffer.concat([
+  readFileSync(new URL('./owner-device.js', import.meta.url)),
   readFileSync(new URL('./agent-rooms-view.js', import.meta.url)),
   Buffer.from('\n'),
   readFileSync(new URL('./web-chat-panel.js', import.meta.url)),
@@ -306,7 +308,15 @@ small,.muted{font-size:12px;color:var(--muted)}
       <label>권한<select name="sandbox" id="phone-mode"><option value="read-only">읽기 전용</option><option value="workspace-write">작업 폴더 수정 허용</option></select></label>
       <label>작업 내용<textarea id="phone-text" name="prompt" required maxlength="4000" placeholder="예) 이 폴더의 프로젝트 이름과 실행 방법을 확인해 줘"></textarea></label>
       <small>휴대폰 키보드의 마이크로 입력할 수 있습니다. 아래 음성 입력은 브라우저의 음성 인식 서비스를 사용합니다. 전송 전에 내용을 확인하세요.</small>
-      <div class="row"><button type="button" class="secondary" id="phone-mic">음성 입력</button><button type="submit" id="phone-submit">선택한 PC에서 실행</button></div>
+      <div id="memory-desktop" hidden><label>인증 방법<select id="memory-auth-device">
+        <option value="key">USB 보안키</option><option value="local">Windows Hello · Touch ID</option>
+        <option value="hybrid">연결된 휴대전화</option><option value="auto">브라우저에서 선택</option>
+      </select></label></div>
+      <small id="memory-auth-info"></small>
+      <small id="phone-review" aria-live="polite" style="white-space:pre-wrap;overflow-wrap:anywhere"></small>
+      <div class="row"><button type="button" class="secondary" id="phone-mic">음성 입력</button>
+        <button type="submit" id="phone-submit"><span data-method-label>패스키</span> 인증 후 1회 실행</button>
+        <a href="/v2/permissions" target="_blank" rel="noopener">패스키 등록·관리</a></div>
       <p id="phone-status" role="status"></p>
       <button type="button" id="phone-result" hidden>실행 결과 보기</button>
     </form>
@@ -417,6 +427,7 @@ small,.muted{font-size:12px;color:var(--muted)}
     </div>
   </section>
 </main>
+<script src="/v2/permissions/vendor.js" defer></script>
 <script src="/v2/rooms/app.js" defer></script>
 </body>
 </html>`, {
@@ -434,6 +445,7 @@ small,.muted{font-size:12px;color:var(--muted)}
 export function createAgentRoomsHandler({store, directory, rooms, runner, memory = null, approvers = [], publicOrigin, clock = () => Date.now()}) {
   const rpID = new URL(publicOrigin).hostname;
   const authStore = new OwnerCenterStore({store, clock, rpID});
+  const {authenticationOptions,verifyAssertion}=ownerAssertions(authStore,publicOrigin);
   const sameOrigin = req => req.headers.get('origin') === publicOrigin
     || (req.headers.get('origin') === 'null' && req.headers.get('sec-fetch-site') === 'same-origin');
 
@@ -595,7 +607,7 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
         });
         return json(joined, 201);
       }
-      if (method === 'POST' && path === '/v2/rooms/api/mobile') {
+      if (method === 'POST' && (path === '/v2/rooms/api/mobile' || path === '/v2/rooms/api/mobile/options')) {
         const body=await readJson(request);
         const {project_id,fleet_device_id,workspace_path,target_provider,prompt,idempotency_key,sandbox}=body;
         if(body.confirm!==true || !['read-only','workspace-write'].includes(sandbox) ||
@@ -603,6 +615,34 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
           !UUID.test(idempotency_key||'') || !['codex','claude-code','antigravity','ollama-local'].includes(target_provider))
           return fail('MOBILE_CONFIRM_REQUIRED',400);
         if(!project_id || !rooms.listRooms(actor,{projectId:project_id,limit:1}).length)return fail('ROOM_NOT_FOUND',404);
+        // Browser commands require a fresh owner assertion. Service callers retain their own
+        // authenticated API. A cookie alone, a login proof, or confirm:true cannot authorize a run.
+        const preparing=path.endsWith('/options');
+        if(preparing&&auth.via!=='cookie')return fail('OWNER_LOGIN_REQUIRED',403);
+        if(auth.via==='cookie'){
+          if(![project_id,fleet_device_id,workspace_path,idempotency_key].every(v=>typeof v==='string'&&v.trim()))
+            return fail('MOBILE_CONFIRM_REQUIRED',400);
+          const {tenant,owner,sha:sessionSha}=auth.session;
+          const binding={kind:'approve_mobile',tenant,owner,sessionSha};
+          // Store only the digest. The full command remains in the normal dispatch path.
+          const scopeHash=createHash('sha256').update(JSON.stringify([project_id,fleet_device_id,
+            workspace_path,target_provider,sandbox,prompt,idempotency_key])).digest('hex');
+          if(preparing){
+            const keys=authStore.credentials(tenant,owner);
+            if(!keys.length)return fail('MOBILE_KEY_REQUIRED',403);
+            const options=await authenticationOptions(keys);
+            const challenge=authStore.createChallenge({...binding,challenge:options.challenge,scopeHash,requestId:idempotency_key});
+            return json({challenge_id:challenge.id,optionsJSON:options});
+          }
+          if(!body.challenge_id||!body.response)return fail('MOBILE_PROOF_REQUIRED',403);
+          try{
+            const proof=authStore.consumeChallenge({...binding,id:body.challenge_id});
+            if(proof.scope_hash!==scopeHash)return fail('MOBILE_SCOPE_CHANGED',403);
+            await verifyAssertion(body.response,proof.challenge,tenant,owner);
+            if(authStore.session(cookie(request,'__Host-rian_owner'))?.sha!==sessionSha)
+              return fail('UNAUTHENTICATED',401);
+          }catch{return fail('MOBILE_PROOF_REJECTED',403);}
+        }
         const key=createHash('sha256').update(JSON.stringify([project_id,fleet_device_id,workspace_path])).digest('hex').slice(0,20);
         const result=await callRoomTool({rooms,actor,scopedProjectId:project_id,publicOrigin,
           callerProvider:'owner',callerClientId:'owner',name:'rian_v2_room_dispatch',

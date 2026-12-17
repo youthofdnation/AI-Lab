@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
 import {setImmediate as settle} from 'node:timers/promises';
 
-const client=readFileSync(new URL('./owner-center-client.js',import.meta.url),'utf8');
+const client=['owner-device.js','owner-center-client.js'].map(file=>readFileSync(new URL(file,import.meta.url),'utf8')).join('\n');
 const key=id=>({id,id_suffix:id.slice(-8),created_at:1796778000});
 
 async function openPage({keys=[],register,verify,memory=false}={}){
