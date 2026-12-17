@@ -30,6 +30,7 @@
     unsupported: '자동 응답 미지원',
   };
 
+  let webPanel;
   let activeView = 'rooms';
   let selected = null, rendered = null, current = null, es = null;
   let refreshing = false, dirty = false, busy = false, lastTimeline = '';
@@ -48,6 +49,10 @@
     AI_NOT_CONNECTED: '선택한 AI가 연결되어 있지 않습니다. 로컬 브리지 또는 장치 상태를 확인하세요.',
     AI_NOT_AVAILABLE: '이 AI는 아직 작업방에서 응답할 수 없습니다.',
     ROOM_NOT_ACCEPTING_TASKS: '작업방이 일시 정지 또는 중단되어 있습니다.',
+    ROOM_SELECTION_REQUIRED: '프로젝트에 여러 작업방이 있습니다. 작업방을 직접 선택해 주세요.',
+    ROOM_WORKSPACE_MISMATCH: '선택한 작업방의 작업공간이 다릅니다. 별도 작업방을 선택하거나 생성하세요.',
+    PROJECT_SCOPE_MISMATCH: '승인된 프로젝트 범위가 아닙니다.',
+    WORKSPACE_SCOPE_BLOCKED: '승인된 작업공간을 확인하지 못해 실행을 차단했습니다.',
     UNAUTHENTICATED: '로그인 시간이 만료되었습니다. 연결 및 권한 설정에서 다시 로그인하세요.',
     OWNER_LOGIN_REQUIRED: '로그인이 필요합니다.',
     PAID_API_DISABLED: '유료 API는 기본 비활성화되어 있습니다. 구독 CLI 또는 무료/로컬 AI를 사용하세요.',
@@ -114,7 +119,9 @@
   const eligible = p => connected(p) && (['JOINED', 'ACTIVE'].includes(p.invite_state) || (p.invite_state === 'ERROR' && p.health_code === 'TIMEOUT' && !p.capabilities?.includes('continuity-v1')));
   const broadcastTargets = room => [...new Set(room.participants.filter(p => eligible(p) && p.sandbox === 'read-only').map(p => p.provider))];
   const displayTime = ts => Number.isFinite(Number(ts)) ? new Date(Number(ts) * 1000).toLocaleString('ko-KR', {month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'}) : '';
+  const webSenders = new Map([['web:chatgpt-web','ChatGPT 웹'],['web:claude-web','Claude 웹'],['web:gemini-web','Gemini 웹']]);
   const nameFor = (id, room) => {
+    if (webSenders.has(id)) return webSenders.get(id);
     const p = (room?.participants || []).find(x => x.participant_id === id);
     return p ? p.display_name : String(id || '').startsWith('owner:') ? '나' : id === 'system' ? '시스템' : '협업 메시지';
   };
@@ -353,9 +360,10 @@
     const {rooms} = await api('/v2/rooms/api/rooms');
     $('rooms-list').innerHTML = rooms.length ? rooms.map(r =>
       '<button class="room-link" data-open-room="' + esc(r.room_id) + '" aria-current="' + (r.room_id === selected) + '">' +
-      '<strong>' + esc(r.name) + '</strong><small>' + esc(presentation(r).label || label(r.state)) + ' · AI ' + Number(r.counts?.participants || 0) + '명 · ' + Number(r.counts?.tasks_done || 0) + '/' + Number(r.counts?.tasks_total || 0) + '</small></button>'
+      '<strong>' + esc(r.name) + '</strong><small>' + esc(r.project_id) + ' · ' + esc(presentation(r).label || label(r.state)) + ' · AI ' + Number(r.counts?.participants || 0) + '명 · ' + Number(r.counts?.tasks_done || 0) + '/' + Number(r.counts?.tasks_total || 0) + '</small></button>'
     ).join('') : '<div class="empty">작업방이 없습니다.</div>';
-    if (!selected && rooms.length) await openRoom(rooms[0].room_id);
+    if (!selected && rooms.length === 1) await openRoom(rooms[0].room_id);
+    else if (!selected && rooms.length > 1) notice('프로젝트와 작업방을 선택해 주세요.');
   }
 
   function shell() {
@@ -388,6 +396,7 @@
   async function openRoom(roomId) {
     if (selected === roomId && rendered === roomId) return;
     if (selected && $('ask-body')) drafts.set(selected, {body: $('ask-body').value, target: $('ask-target').value});
+    webPanel?.close();
     selected = roomId; current = null; rendered = null; lastTimeline = '';
     if (es) { es.close(); es = null; }
     try {
@@ -500,7 +509,12 @@
   }
 
   function renderRoom(room) {
-    if (rendered !== room.room_id) { shell(); rendered = room.room_id; lastTimeline = ''; }
+    if (rendered !== room.room_id) {
+      shell(); rendered = room.room_id; lastTimeline = '';
+      webPanel=globalThis.createWebChatPanel($('room-detail'),room,api,
+        ()=>selected===room.room_id && rendered===room.room_id,refresh);
+    }
+    webPanel.tick(room.messages?.at(-1)?.seq || 0);
     current = room;
     const coord = room.participants.find(p => p.participant_id === room.coordinator_id);
     const result = presentation(room);
@@ -512,7 +526,7 @@
     }).join('');
     $('room-heading').innerHTML =
       '<div class="row-between"><div class="row"><h2>' + esc(room.name) + '</h2>' + badge(result.state, result.label) + '</div>' +
-        '<div class="row"><button type="button" class="secondary" data-copy-room-link="1">작업방 링크 복사</button><button type="button" data-goto-invite="1">+ AI 초대</button></div></div>' +
+        '<div class="row"><button type="button" data-web-open="1">웹 대화 이어가기</button><button type="button" class="secondary" data-copy-room-link="1">작업방 링크 복사</button><button type="button" data-goto-invite="1">+ AI 초대</button></div></div>' +
       '<div class="muted">총괄 ' + esc(coord?.display_name || '미지정') + ' · 프로젝트 ' + esc(room.project_id) + ' · 공동 기억 rev ' + Number(room.memory_head_revision || 0) + (room.workspace_path ? ' · 작업공간 ' + esc(room.workspace_path) : '') + '</div>' +
       '<div class="roster-strip">' + (roster || '<small>참여 AI 없음</small>') + '</div>';
 
@@ -612,6 +626,7 @@
   $('room-detail').addEventListener('click', async ev => {
     const b = ev.target.closest('button');
     if (!b || !current || (b.type === 'submit' && b.closest('form')) || busy) return;
+    if (b.dataset.webOpen) { webPanel.show(); return; }
     if (b.dataset.gotoInvite) { switchView('providers'); return; }
     if (b.dataset.copyRoomLink) {
       const link = location.origin + '/v2/rooms';

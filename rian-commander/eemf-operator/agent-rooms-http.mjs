@@ -12,6 +12,8 @@ import {MAX_MESSAGE_CHARS, UI_CATEGORIES} from './agent-rooms.mjs';
 const CLIENT_JS = Buffer.concat([
   readFileSync(new URL('./agent-rooms-view.js', import.meta.url)),
   Buffer.from('\n'),
+  readFileSync(new URL('./web-chat-panel.js', import.meta.url)),
+  Buffer.from('\n'),
   readFileSync(new URL('./agent-rooms-client.js', import.meta.url)),
 ]);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -234,6 +236,29 @@ small,.muted{font-size:12px;color:var(--muted)}
   .nav-tab{padding:6px 9px;font-size:12px}
 }
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
+/* Owner-only web chat continuity */
+.web-chat-dialog{width:min(630px,calc(100vw - 24px));max-height:90dvh;border:1px solid var(--line);border-radius:18px;color:var(--ink);padding:clamp(14px,3vw,24px);overflow:auto;box-shadow:0 18px 62px #122a3640}
+.web-chat-dialog::backdrop{background:#152a3a59}
+.web-chat-dialog h2{font-size:19px}
+.web-chat-dialog h3{font-size:16px}
+.web-chat-dialog a{font-weight:650;text-decoration:underline;text-underline-offset:3px}
+.web-sites{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin:18px 0 14px}
+.web-sites button{display:grid;gap:2px;background:#fff;color:var(--ink);border:1px solid var(--line);padding:9px 3px}
+.web-sites button[aria-pressed=true]{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
+.web-body,.web-step{display:grid;gap:12px;grid-template-columns:minmax(0,1fr);font-size:14px}
+.web-step{padding:14px;background:#f4f8f9;border-radius:12px;gap:6px}
+.web-body summary{cursor:pointer;color:var(--accent);font-weight:650}
+.web-body details{padding:10px 0;border-block:1px solid var(--line)}
+.web-chat-dialog :is(label,p,small){overflow-wrap:anywhere;line-height:1.55;margin:0}
+.web-body label{margin-block:6px}
+.web-url{font-size:12px;color:var(--muted)}
+.web-check{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:space-between}
+.web-check input{display:inline-block;width:auto;vertical-align:middle;margin:0 4px 2px 0}
+.web-feedback:not(:empty){margin-top:12px;color:var(--accent);font-size:13px}
+.web-feedback.web-error{color:var(--danger)}
+#web-transcript{min-height:clamp(145px,26vh,290px);font-size:13px;line-height:1.6}
+#web-instruction{min-height:105px;font-size:12px}
+@media(max-width:530px){.web-chat-dialog button{font-size:13px}.web-chat-dialog .row{gap:7px}.web-body{gap:10px}}
 </style>
 </head>
 <body>
@@ -268,7 +293,7 @@ small,.muted{font-size:12px;color:var(--muted)}
           <form id="create-room-form">
             <label>작업방 이름 <input name="name" required maxlength="120" placeholder="예: RIAN P0 통합 협업"></label>
             <label>목표 <textarea name="goal" rows="3" required placeholder="함께 해결할 업무 목표를 입력하세요"></textarea></label>
-            <label>프로젝트 ID <input name="project_id" required placeholder="lab-sample" value="lab-sample"></label>
+            <label>프로젝트 ID <input name="project_id" required maxlength="80" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,79}" placeholder="예: project-alpha"></label><small>같은 프로젝트 ID의 작업방은 공동 기억을 공유합니다. 분리하려면 다른 ID를 사용하세요.</small>
             <label>작업공간 경로 (선택) <input name="workspace_path" placeholder="예: C:\\DEV\\AI\\..."></label>
             <button type="submit">작업방 만들기</button>
           </form>
@@ -459,6 +484,7 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
       }
       if (method === 'POST' && path === '/v2/rooms/api/bridge/claim') {
         const body = await readJson(request);
+        if (auth.scopedProjectId && body.project_id && body.project_id !== auth.scopedProjectId) return fail('PROJECT_SCOPE_MISMATCH', 403);
         const claimed = rooms.claimNextPendingTask(actor, {
           workerId: body.worker_id,
           providers: body.providers || [],
@@ -468,6 +494,7 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
       }
       if (method === 'POST' && path === '/v2/rooms/api/bridge/progress') {
         const body = await readJson(request);
+        rooms.assertRoomProject(actor, body.room_id, auth.scopedProjectId);
         const out = rooms.bridgeProgress(actor, body.room_id, body.task_id, {
           workerId: body.worker_id,
           progressPct: body.progress_pct ?? null,
@@ -477,6 +504,7 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
       }
       if (method === 'POST' && path === '/v2/rooms/api/bridge/complete') {
         const body = await readJson(request);
+        rooms.assertRoomProject(actor, body.room_id, auth.scopedProjectId);
         const out = rooms.bridgeComplete(actor, body.room_id, body.task_id, {
           workerId: body.worker_id,
           ok: body.ok === true,
@@ -550,6 +578,13 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
       if (method === 'GET' && sub === '') {
         const includeContent = url.searchParams.get('include_content') === '1';
         return json({room: rooms.getRoom(actor, roomId, {includeArtifactContent: includeContent})});
+      }
+
+      // No links on room summaries, bridge claims, public events or generic MCP tools.
+      if (sub === 'web-chats') {
+        if (method === 'GET') return json(rooms.webChats.list(actor,roomId,url.searchParams.get('project_id')));
+        if (method === 'POST') return json(rooms.webChats.owner(actor,roomId,await readJson(request)));
+        return fail('METHOD_NOT_ALLOWED',405);
       }
 
       if (method === 'GET' && sub === 'invites') {
@@ -877,6 +912,7 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
       const status = code.includes('NOT_FOUND') ? 404
         : code === 'UNAUTHENTICATED' ? 401
         : code === 'CROSS_ORIGIN_BLOCKED' || code === 'PAID_API_DISABLED' ? 403
+        : ['WEB_ALREADY_LINKED','WEB_LINK_STALE','WEB_REPLY_CONFLICT','WEB_GRANT_UNAVAILABLE'].includes(code) ? 409
         : code.startsWith('INVITE_') || code === 'DUPLICATE_PARTICIPANT_JOIN' || code === 'AI_LOOP_LIMIT_REACHED' ? 409
         : 400;
       return fail(code.slice(0, 80), status);
