@@ -8,10 +8,13 @@
   ];
   const messages={
     INVALID_WEB_URL:'선택한 서비스의 개인 대화 주소만 입력해 주세요. 공유 링크나 검색어가 붙은 주소는 사용할 수 없습니다.',
+    WEB_PROJECT_PINNED:'다른 프로젝트에 사용한 대화입니다. 이 프로젝트 전용 대화 주소를 입력하세요.',
     WEB_ALREADY_LINKED:'같은 작업방에 연결이 있거나 이 대화가 다른 작업방에 연결되어 있습니다.',
     WEB_LINK_STALE:'대화 연결 또는 확인 범위가 바뀌었습니다. 새로고침해 주세요.',
     INVALID_WEB_START:'첫 메시지 번호를 확인해 주세요.',
     WEB_GRANT_UNAVAILABLE:'웹 연결의 승인이 만료되었거나 이미 공유 중입니다.',
+    LIVE_INVALID:'연결 정보를 확인한 후 다시 시도해 주세요.',
+    LIVE_SCOPE_REQUIRED:'전용 작업방만 공개 대화를 포함할 수 있습니다.',
     WEB_HISTORY_GAP:'메시지 번호가 연속되지 않습니다. 원문을 확인해 주세요.',
     WEB_REPLY_CONFLICT:'같은 요청으로 다른 내용이 등록되었습니다.',
     SENSITIVE_INPUT:'민감한 값이 포함되어 있습니다. 해당 내용을 제외해 주세요.',
@@ -55,6 +58,30 @@
           name+'<small>'+(l?(count?'새 기록 '+count+'건':'대기 없음'):'미연결')+'</small></button>';
       }).join('');
     }
+    const clientName=mode=>mode==='panel'?'Chrome 패널':'승인된 연결기';
+    function liveHtml(l){
+      const destinations=state.links.flatMap(x=>(x.live||[]).filter(c=>c.expires*1000>Date.now()).map(c=>
+        services.find(y=>y[0]===x.provider)[1]+' '+clientName(c.mode)+(c.paired?'':' (등록 대기)')));
+      const connections=(l.live||[]).map(c=>
+        '<div class="row-between"><small>'+clientName(c.mode)+' · '+(c.paired?'연결됨':'등록 대기')+' · '+
+        (c.scope==='room'?'공개 대화 포함':'공유 글만')+' · '+esc(new Date(c.expires*1000).toLocaleString('ko-KR'))+' 만료</small>'+
+        button('stop-'+c.mode,'중지')+'</div>').join('');
+      return '<details class="web-live"><summary>실시간 동기화 · '+esc(room.project_id)+'</summary>'+
+        '<div class="web-step"><strong>'+esc(room.name)+'</strong><small>연결한 대화 옆의 리안 패널에서 새 글을 주고받습니다. AI 사이트 본문과 확인 위치는 그대로 유지합니다.</small>'+
+        connections+
+        '<small>프로젝트 '+esc(room.project_id)+' · 작업방 '+esc(room.room_id)+'</small>'+
+        '<label>패널에서 받을 내용<select id="live-scope"><option value="shared">연결 후 실시간 공유 글만</option><option value="room">전용 작업방의 새 공개 대화 포함</option></select></label>'+
+        '<small>여러 업무가 섞인 방은 공유 글만 선택하세요. 과거 기록, 개별 지시, 장치 명령은 자동 전송하지 않습니다.</small>'+
+        '<label><input type="checkbox" id="live-month"> 이 서비스의 무인 연결기를 최대 30일간 허용</label>'+
+        '<div class="row">'+button('pair-panel','패널 연결 코드 발급',true)+button('pair-connector','연결기 코드 발급')+'</div>'+
+        '<small>해당 서비스의 대화에서 Chrome 확장으로 패널을 열고 코드를 입력하세요. 연결기는 별도 실행하며 공유 글만 받습니다. 기본 연결 시간은 8시간입니다. API 연결 시 사용료가 발생할 수 있습니다.</small>'+
+        '<div id="live-secret" hidden><label>일회용 코드 · 5분 이내 사용<input type="password" readonly autocomplete="off" id="live-code"></label>'+
+        button('live-copy','연결 코드 복사')+'<small>코드를 대화에 붙여넣지 마세요.</small></div></div>'+
+        '<small>이 방의 공유 대상 · '+esc(destinations.join(', ')||'없음')+'</small>'+
+        '<small>실시간 공유 글은 선택한 서비스 외에도 이 작업방의 모든 연결된 패널과 연결기에 전달됩니다.</small>'+
+        '<label>실시간 공유 글<textarea maxlength="32000" id="live-note" placeholder="이 작업방의 연결된 패널과 연결기에 공유합니다"></textarea></label>'+
+        button('live-note','작업방에 공유',true)+'</details>';
+    }
     function draw() {
       const [,name,home,hint]=selected();
       const l=link();
@@ -81,11 +108,13 @@
         (l.release?'<div class="web-step"><b>지정한 커넥터에서 #'+l.release.through+'까지 가져올 수 있습니다.</b>'+
           '<small>'+esc(l.release.client_id)+' · '+esc(utcTime(l.release.until))+'까지 · 웹 대화에서 아래 요청을 보내세요.</small>'+
           '<textarea id="web-instruction" readonly aria-label="커넥터 요청문"></textarea><div class="row">'+button('instruction','요청문 복사')+button('withdraw','공유 중지')+'</div></div>':'')+
+        (!page?liveHtml(l):'')+
         '<details><summary>웹 답변을 협업방에 추가</summary><label>이 대화의 답변만 붙여넣기<textarea id="web-reply" aria-describedby="web-reply-note"></textarea></label>'+
         '<p id="web-reply-note" class="muted">최대 32,000자까지 참가자와 공유합니다. 원격 작업은 시작하지 않습니다.</p>'+button('reply','답변 추가')+'</details>'+
         '<div class="row-between"><small>로컬 AI 실행 이력과 웹 대화는 별도입니다.</small>'+button('unlink','연결 해제')+'</div>';
       if(page) {
         const field=$('#web-transcript');
+        if(!field)return;
         field.value=page.text;
         Object.assign(field.dataset,{digest:page.digest,from:page.from,through:page.through});
       }
@@ -98,13 +127,14 @@
         (!l.release && page.from!==page.through?'<details class="web-range"><summary>전달 범위 줄이기</summary>'+
           '<label>마지막 메시지 번호<input type="number" required id="web-end" min="'+page.from+'" max="'+page.through+'" value="'+page.through+'"></label>'+
           button('limit','이 번호까지 미리보기')+'</details>':'')+
-        '<textarea id="web-transcript" aria-label="전달할 대화 원문" readonly></textarea>'+
+        (page.omitted?.length?'<p class="muted">같은 대화에서 가져온 '+page.omitted.map(n=>'#'+Number(n)).join(', ')+' 원문은 재전송에서 제외했습니다. 연결한 대화에서 확인 후 위치를 저장하세요.</p>':'')+
+        (page.text?'<textarea id="web-transcript" aria-label="전달할 대화 원문" readonly></textarea>'+
         '<p class="muted">공유할 내용을 확인하세요. Chrome 확장으로 초안을 넣거나, 원문을 복사하거나 TXT를 첨부할 수 있습니다. 전송은 웹에서 직접 합니다.</p>'+
         '<div class="row">'+button('copy','원문 복사',true)+button('download','TXT 저장')+openLink(l.url,'대화 열기')+'</div>'+
         (l.clients.length && !l.release?'<details><summary>웹 커넥터로 가져오기</summary>'+
           '<label>승인된 커넥터<select id="web-client">'+l.clients.map(c=>'<option value="'+esc(c.id)+'">'+esc(c.id)+(c.reply?' · 답변 가능':' · 읽기')+'</option>').join('')+
           '</select></label><small>선택한 커넥터에 최대 15분간 이 범위를 제공합니다. 개별 채팅까지 구분할 수 없으므로 연결한 웹 대화에서만 요청하세요.</small>'+
-          '<div class="row">'+button('release','이 범위 공유')+'</div></details>':'')+
+          '<div class="row">'+button('release','이 범위 공유')+'</div></details>':''):'')+
         '<div class="web-check"><label><input type="checkbox" id="web-visible"> 웹에서 #'+page.through+'까지 직접 확인했습니다.</label>'+
         '<button type="button" data-web="confirm" disabled>확인 위치 저장</button></div>';
     }
@@ -130,10 +160,51 @@
       if(!state && next.links.length===1)provider=next.links[0].provider;
       state=next; page=null; draw();
     }
-    function editing() { return !!($('#web-reply')?.value || $('#web-url')?.value || $('#web-start')?.dataset.edited); }
+    function editing() { return !!($('#live-note')?.value || $('#web-reply')?.value || $('#web-url')?.value || $('#web-start')?.dataset.edited); }
     async function act(key,active) {
       const l=link();
       if(key==='reload') return load(active);
+      if(key==='live-copy'){
+        const field=$('#live-code');
+        if(!field?.value || Date.now()>=Number(field.dataset.until))return note('코드를 다시 발급해 주세요.',true);
+        await navigator.clipboard.writeText(field.value);
+        if(active())note('코드를 복사했습니다. 연결할 패널 또는 연결기에서만 사용하세요.');
+        return;
+      }
+      if(key==='live-note'){
+        const field=$('#live-note');
+        const body=field.value;
+        if(!body.trim()){field.focus();return;}
+        field.dataset.requestId ||= crypto.randomUUID();
+        const result=await post('live_note',{body,request_id:field.dataset.requestId});
+        if(active()){
+          if(field.value===body){field.value='';delete field.dataset.requestId;}
+          note('실시간 공유 글 #'+result.seq+'을 저장했습니다.');refresh();
+        }
+        return;
+      }
+      if(key.startsWith('pair-')||key.startsWith('stop-')){
+        const mode=key.split('-')[1],pair=key.startsWith('pair-');
+        const scope=mode==='connector'?'shared':$('#live-scope').value;
+        const long_lived=pair && mode==='connector' && $('#live-month').checked;
+        const subject=room.project_id+' / '+room.name+' / '+selected()[1]+' '+clientName(mode);
+        const action=pair?'연결 코드를 발급할까요? 이전 연결은 종료되고 발급 이후 '+(scope==='room'?'이 전용 작업방의 공개 대화도':'명시한 공유 글만')+
+          ' 동기화합니다. '+(mode==='connector'?(long_lived?'30일 동안 ':'8시간 동안 ')+'연결기가 받는 글은 외부 서비스로 전달될 수 있습니다.':''):'연결을 중지할까요?';
+        if(!confirm(subject+'\n'+action))return;
+        const result=await post(pair?'live_start':'live_stop',{mode,scope,long_lived,confirm:true,dedicated_room:scope==='room'});
+        if(!active())return;
+        await load(active);
+        if(!active()||link()?.link_id!==l.link_id)return;
+        $('.web-live').open=true;
+        if(pair){
+          const input=$('#live-code');
+          input.value=result.code;
+          input.dataset.until=String(result.expires*1000);
+          $('#live-secret').hidden=false;
+          note('코드 발급 완료 · #'+(result.started+1)+'부터 동기화합니다.');
+        }else note('연결을 중지했습니다.');
+        return;
+      }
       if(key==='preview'||key==='limit'){
         const end=key==='limit'?$('#web-end'):null;
         if(end && !end.reportValidity())return;
@@ -178,7 +249,7 @@
         if(!first.value || !first.reportValidity())return;
         extra={url:$('#web-url').value,start_after:first.valueAsNumber-1};
       } else if(key==='unlink'){
-        if(!confirm('이 작업방의 연결과 확인 위치만 해제할까요? 웹 대화와 협업방 원문은 유지됩니다.'))return;
+        if(!confirm('연결을 중지하고 확인 위치를 지울까요? 원문은 유지되며 이 주소는 같은 프로젝트에서만 다시 쓸 수 있습니다.'))return;
       } else if(key==='withdraw'){
         extra={release_id:l.release.release_id};
       } else if(key==='confirm'||key==='release') {
@@ -195,7 +266,7 @@
           withdraw:'커넥터 공유를 중지했습니다.',unlink:'연결을 해제했습니다.'})[key]);
       }
     }
-    dialog.addEventListener('input',e=>{if(e.target.id==='web-reply')delete e.target.dataset.requestId;if(e.target.id==='web-start')e.target.dataset.edited='1';});
+    dialog.addEventListener('input',e=>{if(['web-reply','live-note'].includes(e.target.id))delete e.target.dataset.requestId;if(e.target.id==='web-start')e.target.dataset.edited='1';});
     dialog.addEventListener('change',lock);
     const mayDiscard=()=>!editing() || confirm('입력한 초안을 지우고 계속할까요?');
     dialog.addEventListener('cancel',e=>{if(!mayDiscard())e.preventDefault();});
@@ -205,7 +276,7 @@
       e.stopPropagation();
       if(b.classList.contains('ghost')){if(mayDiscard())dialog.close();return;}
       if(busy)return;
-      if(!['copy','download','instruction','bind','reply'].includes(b.dataset.web) && !mayDiscard())return;
+      if(!['copy','download','instruction','bind','reply','live-note','live-copy'].includes(b.dataset.web) && !mayDiscard())return;
       if(b.dataset.site){provider=b.dataset.site;page=null;note('');draw();lock();return;}
       run(active=>act(b.dataset.web,active));
     });
@@ -221,6 +292,10 @@
         run(load);
         poll=setInterval(()=>{
           if(!valid()||!dialog.open){clearInterval(poll);return;}
+          const secret=$('#live-code');
+          if(secret?.value && Date.now()>=Number(secret.dataset.until)){
+            secret.value='';$('#live-secret').hidden=true;
+          }
           if(link()?.release && link().release.until<=Date.now()/1000){
             const field=$('#web-instruction');
             if(field)field.value='공유가 만료되었습니다. 목록에서 새로고침해 주세요.';
@@ -233,7 +308,7 @@
           state.head=latest; tabs();
           if(link()&&$('#web-pending'))$('#web-pending').textContent=latest-link().after;
           if(!link() && !editing() && document.activeElement!==$('#web-start') && !$('#web-start')?.dataset.edited)draw();
-          if(!page && link() && !editing() && !$('[data-web="preview"]'))draw();
+          if(!page && link() && !$('.web-live')?.open && !editing() && !$('[data-web="preview"]'))draw();
         }
       },
       close(){if(dialog.open)dialog.close();clearInterval(poll);}

@@ -45,3 +45,16 @@ test('Refuse a missing lab DB, wrong schema and corrupted restore point before m
   assert.equal(readFileSync(copy,'utf8'),'broken');
   assert.equal(live.prepare("SELECT 1 FROM sqlite_schema WHERE name='agent_web_links'").get(),undefined);
 });
+
+test('Existing link schema gets an independent v2 restore point before creating live grants',async t=>{
+  const {db}=example(t);
+  const live=new DatabaseSync(db);
+  t.after(()=>live.close());
+  live.exec('CREATE TABLE agent_room_messages(seq INTEGER); CREATE TABLE agent_web_links(id TEXT)');
+  assert.equal(await beforeWebChatMigration(db),'already-migrated');
+  assert.equal(await beforeWebChatMigration(db,true),'created');
+  assert.equal(await beforeWebChatMigration(db,true),'retained');
+  assert.equal(statSync(db+'.before-web-live-v2').mode&0o777,0o600);
+  live.exec('CREATE TABLE agent_web_live(id TEXT)');
+  assert.equal(await beforeWebChatMigration(db,true),'already-migrated');
+});

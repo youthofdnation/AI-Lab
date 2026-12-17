@@ -72,7 +72,7 @@ async function destination(tab) {
     const outcome=await run(tab.id,putDraft,draft.target,draft.provider,draft.text);
     if(outcome==='draft' || outcome==='verify') {
       await store.set({[key]:{...token,draftUntil:0}});
-      $('choices').firstElementChild?.remove();
+      [...$('choices').children].find(b=>b.textContent==='빈 입력창에 초안 넣기')?.remove();
     }
     status(messages[outcome] || blocked,outcome!=='draft');
   });
@@ -96,7 +96,16 @@ export async function init(){
   if(!tab?.url)throw Error();
   const where=new URL(tab.url);
   if(where.origin===origin && where.pathname==='/v2/rooms')return start(tab);
-  if(site(tab.url))return destination(tab);
+  if(site(tab.url)){
+    if(!chrome.sidePanel)return destination(tab);
+    header(labels[site(tab.url)],'현재 대화 주소에 연결된 리안 협업방을 엽니다.');
+    const target=await fingerprint([tab.url]);
+    await chrome.sidePanel.setOptions({tabId:tab.id,path:'live.html?tab='+tab.id+'&target='+target,enabled:true});
+    // Open directly on the click so Chrome retains the user gesture.
+    button('실시간 패널 열기',()=>chrome.sidePanel.open({tabId:tab.id}));
+    if(await fresh('tab-'+tab.id))await destination(tab);
+    return;
+  }
   throw Error();
 }
 init().catch(()=>{header('협업방에서 시작하세요',blocked);});

@@ -253,7 +253,9 @@ small,.muted{font-size:12px;color:var(--muted)}
 .web-body label{margin-block:6px}
 .web-url{font-size:12px;color:var(--muted)}
 .web-check{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:space-between}
-.web-check input{display:inline-block;width:auto;vertical-align:middle;margin:0 4px 2px 0}
+.web-live[open]{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
+.web-live .web-step{gap:9px}
+.web-live input[type=checkbox],.web-check input{display:inline-block;width:auto;vertical-align:middle;margin:0 4px 2px 0}
 .web-feedback:not(:empty){margin-top:12px;color:var(--accent);font-size:13px}
 .web-feedback.web-error{color:var(--danger)}
 #web-transcript{min-height:clamp(145px,26vh,290px);font-size:13px;line-height:1.6}
@@ -453,6 +455,20 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
         status: 200,
         headers: {'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff'},
       });
+    }
+
+    // One-use pairing and per-link sessions only. Neither an owner cookie nor a
+    // bridge token is usable here. The extension sends no ambient credentials.
+    if (path==='/v2/rooms/api/web-live') {
+      if (method!=='POST') return fail('METHOD_NOT_ALLOWED',405);
+      const m=/^Bearer (r[ps]1_[A-Za-z0-9_-]{43})$/.exec(request.headers.get('authorization')||'');
+      if(!m)return fail('LIVE_UNAUTHORIZED',401);
+      try { return json(rooms.webChats.live.handle(directory,m[1],await readJson(request))); }
+      catch(e){
+        const code=String(e.message);
+        if(!/^(LIVE_[A-Z_]+|WEB_REPLY_CONFLICT|WEB_HISTORY_GAP|SENSITIVE_INPUT)$/.test(code))return fail('LIVE_INVALID',400);
+        return fail(code,code==='LIVE_UNAUTHORIZED'?401:code==='SENSITIVE_INPUT'||code==='LIVE_INVALID'?400:409);
+      }
     }
 
     const isBridgePath = path.startsWith('/v2/rooms/api/bridge/');

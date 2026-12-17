@@ -1,0 +1,20 @@
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;height:100dvh;display:flex;flex-direction:column;color:#142537;background:#f4f7fa;font:14px/1.55 system-ui,sans-serif;overflow-wrap:anywhere}
+header,section,form{background:white;padding:14px 16px}
+header{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #dde6ee}
+b{color:#106154;letter-spacing:.12em}
+strong{font-size:17px}
+small,p{display:block;color:#506175;font-size:12px;margin:5px 0 0}
+#status{color:#126653}
+#status.error,#result{color:#903612}
+main{flex:1;overflow:auto;padding:8px 14px}
+article{background:white;margin:10px 0;padding:12px 14px;border:1px solid #dce4eb;border-radius:12px;white-space:pre-wrap}
+article.own{background:#e0f5ef;border-color:#bbdfd3}
+article small{margin:0 0 6px}
+button{font:inherit;font-weight:650;border:0;border-radius:8px;padding:9px 12px;cursor:pointer;color:white;background:#0e6558}
+button:disabled{opacity:.55;cursor:default}
+#stop{background:#f1f4f6;color:#445468;font-size:12px}
+input,textarea{font:inherit;width:100%;padding:10px;border-radius:8px;border:1px solid #bbcbd7;margin:8px 0;resize:vertical}
+textarea{height:76px;max-height:32vh}
+#send,#pair button{width:100%}
