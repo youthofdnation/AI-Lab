@@ -73,11 +73,18 @@ function listWorkspaceHints(roots) {
     try {
       const dirs = readdirSync(root, {withFileTypes: true})
         .filter(d => d.isDirectory() && !d.name.startsWith('.'))
-        .map(d => d.name)
-        .filter(n => /^(youngmin|rian|salpion|foundation|ai-lab)/i.test(n))
-        .sort()
+        .map(d => {
+          const full = resolve(root, d.name);
+          let mtime = 0;
+          try { mtime = statSync(full).mtimeMs || 0; } catch {}
+          const priority = /^(youngmin-r5|youngmin-base-110m|youngmin-intelligence-lab|youngmin-brain-growth|rian-commander-agent-rooms|rian-commander-p0-collab-exec)$/i.test(d.name) ? 2
+            : /^(youngmin|rian-commander|foundation|rian-ai)/i.test(d.name) ? 1 : 0;
+          return {name: d.name, full, priority, mtime};
+        })
+        .filter(x => x.priority > 0 || /^(salpion|ai-lab)/i.test(x.name))
+        .sort((a, b) => (b.priority - a.priority) || (b.mtime - a.mtime) || a.name.localeCompare(b.name))
         .slice(0, 18);
-      for (const name of dirs) hints.push(resolve(root, name));
+      for (const item of dirs) hints.push(item.full);
     } catch { /* ignore unreadable dirs */ }
   }
   return hints.slice(0, 20);
