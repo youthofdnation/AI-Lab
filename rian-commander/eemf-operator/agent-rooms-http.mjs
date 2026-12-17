@@ -645,6 +645,9 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
           linkedJobId: body.linked_job_id || null,
           linkedTransferId: body.linked_transfer_id || null,
           fleetDeviceId: body.fleet_device_id || null,
+          sandbox: body.sandbox || null,
+          workspacePath: body.workspace_path || null,
+          timeoutMs: body.timeout_ms || null,
           idempotencyKey: body.idempotency_key || null,
         });
         return json({task}, 201);
@@ -693,12 +696,12 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
         }
 
         const local = room.participants.filter(p => rooms.registry.isLocalImmediate(p.provider) && !p.capabilities?.includes('room-collab-only'));
-        const eligible = p => ['JOINED', 'ACTIVE'].includes(p.invite_state) || (p.invite_state === 'ERROR' && p.health_code === 'TIMEOUT' && !p.capabilities?.includes('continuity-v1'));
+        const eligible = p => ['JOINED', 'ACTIVE'].includes(p.invite_state) || (p.invite_state === 'ERROR' && !p.capabilities?.includes('continuity-v1'));
         const workers = rooms.listBridgeWorkers(actor).filter(b => b.online);
         const connected = p => workers.some(b => {
           if (body.fleet_device_id && b.worker_id !== body.fleet_device_id && b.hostname.toLowerCase() !== String(body.fleet_device_id).toLowerCase()) return false;
           const info = b.providers?.[p.provider];
-          if (info?.authOk !== true) return false;
+          if (info?.authOk !== true || info?.executable_verified === false) return false;
           return !p.capabilities?.includes('continuity-v1') || info.continuity_bindings?.some(x => x.room_id === roomId && x.participant_id === p.participant_id);
         });
         let selected;

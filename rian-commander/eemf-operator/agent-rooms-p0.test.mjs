@@ -15,6 +15,7 @@ import {StagingSqlite} from './staging-sqlite.mjs';
 import {hashApprovalPassword} from './long-job-http.mjs';
 import {createStagingService} from './staging-server.mjs';
 import {ProviderRegistry} from './agent-room-providers.mjs';
+import {classifyProviderError} from './agent-rooms.mjs';
 import {callRoomTool, roomToolDefinitions} from './agent-rooms-mcp.mjs';
 
 const sha = s => createHash('sha256').update(s).digest('hex');
@@ -226,4 +227,95 @@ test('Full-body sharing (>22,000 chars), dedup, AI loop guard, device targeting,
     assert.ok(html.includes(menu), `UI missing menu: ${menu}`);
   }
   assert.ok(pCodex && pAgy);
+});
+
+test('P0/P1: accurate error classification, per-task sandbox/workspace override, expired/unverified exclusion & multi-PC failover', async t => {
+  // 1. classifyProviderError must NOT misclassify ordinary "not found" as CLI_UNAVAILABLE
+  const notFoundOut = classifyProviderError({exitCode: 1, stdout: 'Error: module foo not found in workspace', stderr: ''});
+  assert.equal(notFoundOut.code, 'EXECUTION_FAILED');
+  assert.match(notFoundOut.summary, /exit=1/);
+
+  const tooLong = classifyProviderError({exitCode: 1, spawnErrorCode: 'ENAMETOOLONG', stderr: 'spawn agy.exe ENAMETOOLONG'});
+  assert.equal(tooLong.code, 'SPAWN_ARGUMENT_ERROR');
+
+  const missingBin = classifyProviderError({exitCode: 127, spawnErrorCode: 'ENOENT', stderr: 'CLI_UNAVAILABLE: codex missing'});
+  assert.equal(missingBin.code, 'CLI_UNAVAILABLE');
+
+  const redacted = classifyProviderError({exitCode: 1, stderr: 'failed with Bearer sk-123456789012345678901234567890'});
+  assert.doesNotMatch(redacted.summary, /sk-1234567890/);
+  assert.match(redacted.summary, /\[REDACTED\]/);
+
+  // 2. Per-task sandbox + workspace_path override on existing read-only participant & room
+  const env = await startEnv();
+  t.after(() => env.close());
+  const base = env.origin + '/v2/rooms/api';
+  const room = (await (await fetch(base + '/rooms', {
+    method: 'POST', headers: env.headers,
+    body: JSON.stringify({project_id: 'synth-p0', name: 'P0/P1 Recovery Test', goal: 'verify sandbox, workspace & multi-PC failover', workspace_path: 'rian-commander-agent-rooms'}),
+  })).json()).room;
+
+  await fetch(base + '/rooms/' + room.room_id + '/participants', {
+    method: 'POST', headers: env.headers,
+    body: JSON.stringify({provider: 'claude-code', display_name: 'Claude Code', role: 'researcher', sandbox: 'read-only', auto_join: true}),
+  });
+
+  const actor = env.svc.directory.authenticate(`Bearer ${env.ownerToken}`);
+  const dispatched = await callRoomTool({
+    rooms: env.svc.agentRooms, actor, scopedProjectId: 'synth-p0', callerProvider: 'chatgpt-web',
+    name: 'rian_v2_room_dispatch',
+    args: {
+      room_id: room.room_id, target_provider: 'claude-code', kind: 'implement',
+      title: 'Youngmin workspace write task', prompt: 'Modify target file safely',
+      sandbox: 'workspace-write', workspace_path: 'youngmin-brain-growth', timeout_ms: 300000,
+    },
+  });
+  assert.ok(dispatched.task_id);
+  const roomAfter = (await (await fetch(base + '/rooms/' + room.room_id, {headers: env.headers})).json()).room;
+  const createdTask = roomAfter.tasks.find(x => x.task_id === dispatched.task_id);
+  assert.equal(createdTask.sandbox, 'workspace-write');
+  assert.equal(createdTask.workspace_path, 'youngmin-brain-growth');
+  assert.equal(createdTask.timeout_ms, 300000);
+
+  // 3. Multi-PC failover: expired/unverified excluded; failing worker A auto-fails over to healthy worker B
+  await fetch(base + '/bridge/heartbeat', {method: 'POST', headers: env.headers, body: JSON.stringify({
+    worker_id: 'PC-EXPIRED', hostname: 'DESKTOP-EXP',
+    providers: {'claude-code': {authOk: true, executable_verified: true, loginExpiresAt: '2020-01-01T00:00:00Z'}},
+  })});
+  await fetch(base + '/bridge/heartbeat', {method: 'POST', headers: env.headers, body: JSON.stringify({
+    worker_id: 'PC-UNVERIFIED', hostname: 'DESKTOP-BAD',
+    providers: {'claude-code': {authOk: true, executable_verified: false}},
+  })});
+  await fetch(base + '/bridge/heartbeat', {method: 'POST', headers: env.headers, body: JSON.stringify({
+    worker_id: 'PC-EEM', hostname: 'DESKTOP-EEMFO3L',
+    providers: {'claude-code': {authOk: true, executable_verified: true, loginExpiresAt: '2099-01-01T00:00:00Z'}},
+  })});
+  await fetch(base + '/bridge/heartbeat', {method: 'POST', headers: env.headers, body: JSON.stringify({
+    worker_id: 'MAC-STUDIO', hostname: 'jarvis-mac-controller',
+    providers: {'claude-code': {authOk: true, executable_verified: true, loginExpiresAt: '2099-01-01T00:00:00Z'}},
+  })});
+
+  assert.equal((await (await fetch(base + '/bridge/claim', {method: 'POST', headers: env.headers, body: JSON.stringify({worker_id: 'PC-EXPIRED', providers: ['claude-code']})})).json()).claimed, null);
+  assert.equal((await (await fetch(base + '/bridge/claim', {method: 'POST', headers: env.headers, body: JSON.stringify({worker_id: 'PC-UNVERIFIED', providers: ['claude-code']})})).json()).claimed, null);
+
+  const claimA = (await (await fetch(base + '/bridge/claim', {method: 'POST', headers: env.headers, body: JSON.stringify({worker_id: 'PC-EEM', providers: ['claude-code']})})).json()).claimed;
+  assert.equal(claimA.task.task_id, dispatched.task_id);
+  assert.equal(claimA.task.sandbox, 'workspace-write');
+  assert.equal(claimA.task.workspace_path, 'youngmin-brain-growth');
+  assert.equal((await (await fetch(base + '/bridge/claim', {method: 'POST', headers: env.headers, body: JSON.stringify({worker_id: 'MAC-STUDIO', providers: ['claude-code']})})).json()).claimed, null);
+
+  const failRes = await (await fetch(base + '/bridge/complete', {
+    method: 'POST', headers: env.headers,
+    body: JSON.stringify({worker_id: 'PC-EEM', room_id: room.room_id, task_id: dispatched.task_id, ok: false, error_code: 'CLI_UNAVAILABLE', error_detail: 'WindowsApps binary rotated'}),
+  })).json();
+  assert.equal(failRes.failover_to, 'MAC-STUDIO');
+
+  assert.equal((await (await fetch(base + '/bridge/claim', {method: 'POST', headers: env.headers, body: JSON.stringify({worker_id: 'PC-EEM', providers: ['claude-code']})})).json()).claimed, null);
+
+  const claimB = (await (await fetch(base + '/bridge/claim', {method: 'POST', headers: env.headers, body: JSON.stringify({worker_id: 'MAC-STUDIO', providers: ['claude-code']})})).json()).claimed;
+  assert.equal(claimB.task.task_id, dispatched.task_id);
+  const okB = await (await fetch(base + '/bridge/complete', {
+    method: 'POST', headers: env.headers,
+    body: JSON.stringify({worker_id: 'MAC-STUDIO', room_id: room.room_id, task_id: dispatched.task_id, ok: true, text: 'Completed on MAC-STUDIO after failover'}),
+  })).json();
+  assert.equal(okB.task.state, 'COMPLETED');
 });

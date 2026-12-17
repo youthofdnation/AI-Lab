@@ -95,36 +95,53 @@ const sanitizeForMemory = (text, max = 3800) => {
  * availability, timeout, or cancellation codes so the UI & orchestrator can
  * display actionable status and trigger handoff without guessing.
  */
-export function classifyProviderError({exitCode = 0, stderr = '', stdout = '', timedOut = false, aborted = false, hookEvent = null} = {}) {
+export function classifyProviderError({exitCode = 0, spawnErrorCode = null, stderr = '', stdout = '', timedOut = false, aborted = false, hookEvent = null} = {}) {
+  const safeExcerpt = (raw, max = 240) => {
+    const clean = String(raw || '')
+      .replace(new RegExp(SENSITIVE.source, 'gi'), '[REDACTED]')
+      .replace(/[\u0000-\u001f]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return clean.length > max ? clean.slice(0, max - 3) + '...' : clean;
+  };
+  const stderrHint = safeExcerpt(stderr, 220);
+  const tailHint = stderrHint || safeExcerpt(stdout, 180);
+
   if (aborted) {
-    return {code: 'CANCELLED', category: 'cancelled', retryable: false, handoffSuggested: false, summary: '사용자 중단 또는 작업 취소됨'};
+    return {code: 'CANCELLED', category: 'cancelled', retryable: false, handoffSuggested: false, summary: '사용자 중단 또는 작업 취소됨', detail: ''};
   }
   if (timedOut) {
-    return {code: 'TIMEOUT', category: 'timeout', retryable: true, handoffSuggested: true, summary: 'AI 실행 제한시간 초과'};
+    return {code: 'TIMEOUT', category: 'timeout', retryable: true, handoffSuggested: true, summary: `AI 실행 제한시간 초과${stderrHint ? ` (${stderrHint})` : ''}`, detail: stderrHint};
   }
   if (hookEvent) {
     const cls = classifyClaudeStop(hookEvent);
     if (cls === 'CLAUDE_RATE_LIMIT') {
-      return {code: 'RATE_LIMITED', category: 'quota', retryable: false, handoffSuggested: true, summary: 'Claude Code 사용량 한도(rate_limit) 도달'};
+      return {code: 'RATE_LIMITED', category: 'quota', retryable: false, handoffSuggested: true, summary: 'Claude Code 사용량 한도(rate_limit) 도달', detail: stderrHint};
     }
     if (cls === 'OWNER_ATTENTION_REQUIRED') {
-      return {code: 'AUTH_ERROR', category: 'auth', retryable: false, handoffSuggested: true, summary: 'Claude Code 인증 또는 계정 확인 필요'};
+      return {code: 'AUTH_ERROR', category: 'auth', retryable: false, handoffSuggested: true, summary: 'Claude Code 인증 또는 계정 확인 필요', detail: stderrHint};
     }
+  }
+  if (spawnErrorCode === 'ENAMETOOLONG' || spawnErrorCode === 'EINVAL') {
+    return {code: 'SPAWN_ARGUMENT_ERROR', category: 'error', retryable: true, handoffSuggested: true, summary: `CLI 호출 인자 오류 (${spawnErrorCode})${stderrHint ? `: ${stderrHint}` : ''}`, detail: stderrHint};
+  }
+  if (spawnErrorCode === 'ENOENT' || spawnErrorCode === 'EACCES') {
+    return {code: 'CLI_UNAVAILABLE', category: 'availability', retryable: false, handoffSuggested: true, summary: `공식 CLI 바이너리 실행 불가 (${spawnErrorCode})${stderrHint ? `: ${stderrHint}` : ''}`, detail: stderrHint};
   }
   const combined = `${stderr || ''}\n${stdout || ''}`.slice(0, 8000);
   if (/(?:usage limit|quota exceeded|rate[ _-]?limit|too many requests|429\b|hit your limit|out of extra usage|resource_exhausted|credit balance|limit reached|resets at)/i.test(combined)) {
-    return {code: 'QUOTA_EXCEEDED', category: 'quota', retryable: false, handoffSuggested: true, summary: '구독 사용량 한도 또는 요청 제한 도달'};
+    return {code: 'QUOTA_EXCEEDED', category: 'quota', retryable: false, handoffSuggested: true, summary: `구독 사용량 한도 또는 요청 제한 도달${tailHint ? ` (${tailHint})` : ''}`, detail: tailHint};
   }
   if (/(?:failed to authenticate|not logged in|please log in|login required|authentication[ _-]?failed|invalid_grant|token expired|unauthorized|401\b|403\b|re-authenticate|session expired|auth.*required|account_on_hold|reached its time limit|sign in again)/i.test(combined)) {
-    return {code: 'AUTH_ERROR', category: 'auth', retryable: false, handoffSuggested: true, summary: '구독 인증 만료 또는 재로그인 필요'};
+    return {code: 'AUTH_ERROR', category: 'auth', retryable: false, handoffSuggested: true, summary: `구독 인증 만료 또는 재로그인 필요${tailHint ? ` (${tailHint})` : ''}`, detail: tailHint};
   }
-  if (/(?:ENOENT|Application Control policy|not found|not recognized|CLI_UNAVAILABLE)/i.test(combined)) {
-    return {code: 'CLI_UNAVAILABLE', category: 'availability', retryable: false, handoffSuggested: true, summary: '공식 CLI 실행 불가 또는 미탐지'};
+  if (exitCode === 127 || /(?:ENOENT|Application Control policy|is not recognized as an internal or external command|command not found|cannot find the file specified|CLI_UNAVAILABLE)/i.test(stderr || '') || /\bCLI_UNAVAILABLE\b/.test(combined)) {
+    return {code: 'CLI_UNAVAILABLE', category: 'availability', retryable: false, handoffSuggested: true, summary: `공식 CLI 실행 불가 또는 미탐지 (exit=${exitCode})${stderrHint ? `: ${stderrHint}` : ''}`, detail: stderrHint};
   }
   if (exitCode !== 0) {
-    return {code: 'EXECUTION_FAILED', category: 'error', retryable: true, handoffSuggested: true, summary: `CLI 비정상 종료 (exit=${exitCode})`};
+    return {code: 'EXECUTION_FAILED', category: 'error', retryable: true, handoffSuggested: true, summary: `CLI 비정상 종료 (exit=${exitCode})${tailHint ? `: ${tailHint}` : ''}`, detail: tailHint};
   }
-  return {code: 'OK', category: 'ok', retryable: false, handoffSuggested: false, summary: '정상'};
+  return {code: 'OK', category: 'ok', retryable: false, handoffSuggested: false, summary: '정상', detail: ''};
 }
 
 export class AgentRooms {
@@ -339,6 +356,12 @@ export class AgentRooms {
     this.#ensureColumn('agent_room_participants', 'response_mode', "TEXT NOT NULL DEFAULT ''");
     this.#ensureColumn('agent_room_participants', 'external_session_label', "TEXT NOT NULL DEFAULT ''");
     this.#ensureColumn('agent_room_messages', 'auto_hop_depth', 'INTEGER NOT NULL DEFAULT 0');
+    this.#ensureColumn('agent_room_tasks', 'sandbox', 'TEXT');
+    this.#ensureColumn('agent_room_tasks', 'workspace_path_cipher', 'BLOB');
+    this.#ensureColumn('agent_room_tasks', 'workspace_path_iv', 'BLOB');
+    this.#ensureColumn('agent_room_tasks', 'workspace_path_tag', 'BLOB');
+    this.#ensureColumn('agent_room_tasks', 'timeout_ms', 'INTEGER');
+    this.#ensureColumn('agent_room_tasks', 'failed_workers_json', "TEXT NOT NULL DEFAULT '[]'");
   }
 
   #ensureColumn(table, column, def) {
@@ -480,6 +503,10 @@ export class AgentRooms {
       linked_job_id: r.linked_job_id,
       linked_transfer_id: r.linked_transfer_id,
       fleet_device_id: r.fleet_device_id,
+      sandbox: r.sandbox || null,
+      workspace_path: r.workspace_path_cipher ? this.#dec(r.workspace_path_cipher, r.workspace_path_iv, r.workspace_path_tag, `task:ws:${r.id}`) : null,
+      timeout_ms: Number.isFinite(Number(r.timeout_ms)) && Number(r.timeout_ms) > 0 ? Number(r.timeout_ms) : null,
+      failed_workers: JSON.parse(r.failed_workers_json || '[]'),
       memory_revision: r.memory_revision,
       created_at: r.created,
       started_at: r.started,
@@ -902,12 +929,19 @@ export class AgentRooms {
   }
 
   // 5. Task creation, wave assignment, and progress tracking
-  createTask(actor, roomId, {title, kind = 'custom', prompt, assigneeId = null, dependsOn = [], wave = 1, parentTaskId = null, linkedJobId = null, linkedTransferId = null, fleetDeviceId = null, idempotencyKey = null}) {
+  createTask(actor, roomId, {title, kind = 'custom', prompt, assigneeId = null, dependsOn = [], wave = 1, parentTaskId = null, linkedJobId = null, linkedTransferId = null, fleetDeviceId = null, sandbox = null, workspacePath = null, timeoutMs = null, idempotencyKey = null}) {
     const room = this.#assertRoom(actor, roomId);
     const cleanTitle = safeText(title, 160, 'INVALID_TASK_TITLE');
     check(TASK_KINDS.includes(kind), 'INVALID_TASK_KIND');
     const cleanPrompt = safeText(prompt, MAX_TASK_PROMPT_CHARS, 'INVALID_TASK_PROMPT');
     check(Number.isInteger(wave) && wave >= 1 && wave <= 20, 'INVALID_WAVE');
+    if (sandbox !== null && sandbox !== undefined) check(SANDBOX_MODES.includes(sandbox), 'INVALID_SANDBOX');
+    const cleanWs = workspacePath !== null && workspacePath !== undefined && String(workspacePath).trim()
+      ? safeText(String(workspacePath), 500, 'INVALID_WORKSPACE_PATH')
+      : null;
+    const cleanTimeout = timeoutMs !== null && timeoutMs !== undefined
+      ? Math.min(600_000, Math.max(15_000, Math.round(Number(timeoutMs) || 0)))
+      : null;
     check(Array.isArray(dependsOn) && dependsOn.length <= 16 && dependsOn.every(d => typeof d === 'string' && UUID.test(d)), 'INVALID_DEPENDS_ON');
     if (assigneeId) {
       const p = this.#db().prepare("SELECT id, provider, capabilities_json FROM agent_room_participants WHERE id=? AND room_id=? AND invite_state!='REMOVED'").get(assigneeId, roomId);
@@ -927,12 +961,15 @@ export class AgentRooms {
     const now = this.#now();
     this.#store.transaction(() => {
       const encPrompt = this.#enc(cleanPrompt, `task:prompt:${id}`);
+      const encWs = cleanWs ? this.#enc(cleanWs, `task:ws:${id}`) : {cipher: null, iv: null, tag: null};
       this.#db().prepare(`INSERT INTO agent_room_tasks(
         id,room_id,parent_task_id,title,kind,assignee_id,depends_on_json,wave,state,progress_pct,progress_stage,
-        prompt_cipher,prompt_iv,prompt_tag,linked_job_id,linked_transfer_id,fleet_device_id,created,updated
-      ) VALUES(?,?,?,?,?,?,?,?,'PENDING',0,'PENDING',?,?,?,?,?,?,?,?)`)
+        prompt_cipher,prompt_iv,prompt_tag,linked_job_id,linked_transfer_id,fleet_device_id,
+        sandbox,workspace_path_cipher,workspace_path_iv,workspace_path_tag,timeout_ms,failed_workers_json,created,updated
+      ) VALUES(?,?,?,?,?,?,?,?,'PENDING',0,'PENDING',?,?,?,?,?,?,?,?,?,?,?,'[]',?,?)`)
         .run(id, roomId, parentTaskId || null, cleanTitle, kind, assigneeId || null, JSON.stringify(dependsOn), wave,
-          encPrompt.cipher, encPrompt.iv, encPrompt.tag, linkedJobId || null, linkedTransferId || null, fleetDeviceId || null, now, now);
+          encPrompt.cipher, encPrompt.iv, encPrompt.tag, linkedJobId || null, linkedTransferId || null, fleetDeviceId || null,
+          sandbox || null, encWs.cipher, encWs.iv, encWs.tag, cleanTimeout, now, now);
       if (idempotencyKey) {
         this.#db().prepare('INSERT OR IGNORE INTO agent_room_idempotency(scope_key,room_id,kind,target_id,created) VALUES(?,?,?,?,?)')
           .run(`task:${roomId}:${sha(String(idempotencyKey))}`, roomId, 'task', id, now);
@@ -1406,6 +1443,16 @@ export class AgentRooms {
     }));
   }
 
+  #isProviderReadyOnBridge(info, nowSec) {
+    if (!info || info.authOk !== true) return false;
+    if (info.executable_verified === false) return false;
+    if (info.loginExpiresAt) {
+      const exp = Date.parse(info.loginExpiresAt);
+      if (Number.isFinite(exp) && Math.floor(exp / 1000) <= nowSec) return false;
+    }
+    return true;
+  }
+
   /**
    * Atomically claims the oldest eligible PENDING task assigned to one of `providers`
    * for execution by a connected local PC CLI bridge daemon (outbound-only).
@@ -1421,6 +1468,23 @@ export class AgentRooms {
       const registered=this.#db().prepare('SELECT * FROM agent_room_bridges WHERE worker_id=? AND tenant=? AND owner=?').get(workerId,actor.tenantId,actor.id);
       if(!registered||now-registered.last_seen>60)return null;
       const ready=JSON.parse(registered.providers_json||'{}');
+
+      // Reclaim orphaned RUNNING tasks whose claiming worker went offline (>120s) without completing
+      const orphans = this.#db().prepare(`
+        SELECT c.task_id, c.room_id, c.worker_id, t.failed_workers_json
+        FROM agent_room_bridge_claims c
+        JOIN agent_room_tasks t ON t.id = c.task_id
+        JOIN agent_room_bridges b ON b.worker_id = c.worker_id
+        WHERE c.tenant = ? AND c.owner = ? AND t.state = 'RUNNING' AND (? - b.last_seen) > 120
+      `).all(actor.tenantId, actor.id, now);
+      for (const orph of orphans) {
+        const fw = JSON.parse(orph.failed_workers_json || '[]');
+        if (!fw.includes(orph.worker_id)) fw.push(orph.worker_id);
+        this.#db().prepare("UPDATE agent_room_tasks SET state='PENDING', progress_pct=0, progress_stage='REQUEUED_WORKER_OFFLINE', failed_workers_json=?, updated=? WHERE id=? AND state='RUNNING'")
+          .run(JSON.stringify(fw.slice(-10)), now, orph.task_id);
+        this.#db().prepare('DELETE FROM agent_room_bridge_claims WHERE task_id=?').run(orph.task_id);
+      }
+
       const rows = this.#db().prepare(`
         SELECT t.*, p.provider AS p_provider, p.display_name AS p_name, p.role AS p_role,
                p.model AS p_model, p.effort AS p_effort, p.sandbox AS p_sandbox, p.capabilities_json AS p_capabilities,
@@ -1434,10 +1498,13 @@ export class AgentRooms {
       `).all(actor.tenantId, actor.id, projectId || null, projectId || null);
 
       for (const row of rows) {
-        if (!allowed.has(row.p_provider)||ready[row.p_provider]?.authOk!==true) continue;
+        if (!allowed.has(row.p_provider) || !this.#isProviderReadyOnBridge(ready[row.p_provider], now)) continue;
         // Never allow room-collab-only invited participants to execute on local PC bridges
         const pCaps = JSON.parse(row.p_capabilities || '[]');
         if (pCaps.includes('room-collab-only')) continue;
+        // Skip workers that already failed this task (prevents ping-pong failover loops)
+        const failedWorkers = JSON.parse(row.failed_workers_json || '[]');
+        if (Array.isArray(failedWorkers) && failedWorkers.includes(workerId)) continue;
         // Respect explicit Windows/Mac target device selection when specified on the task
         if (row.fleet_device_id && row.fleet_device_id !== workerId && row.fleet_device_id.toLowerCase() !== String(registered.hostname || '').toLowerCase()) {
           continue;
@@ -1526,10 +1593,45 @@ export class AgentRooms {
     if (!ok) {
       const code = errorCode || 'EXECUTION_FAILED';
       const detail = errorDetail || '로컬 AI 브리지 실행 실패';
+      const now = this.#now();
+      const failedWorkers = Array.isArray(task.failed_workers) ? [...task.failed_workers] : [];
+      if (!failedWorkers.includes(workerId)) failedWorkers.push(workerId);
+
+      // P1 Multi-PC Failover: if worker-local failure (CLI_UNAVAILABLE/AUTH_ERROR/QUOTA_EXCEEDED/RATE_LIMITED)
+      // and another online healthy non-expired bridge can execute this provider (and task isn't strictly pinned to this device),
+      // re-queue cleanly to PENDING so the backup PC claims it without duplicate execution.
+      const failoverEligible = ['CLI_UNAVAILABLE', 'AUTH_ERROR', 'QUOTA_EXCEEDED', 'RATE_LIMITED'].includes(code)
+        && participant
+        && !(participant.capabilities || []).includes('continuity-v1');
+      if (failoverEligible) {
+        const altBridges = this.listBridgeWorkers(actor, {maxAgeSeconds: 60}).filter(b =>
+          b.online
+          && b.worker_id !== workerId
+          && !failedWorkers.includes(b.worker_id)
+          && this.#isProviderReadyOnBridge(b.providers?.[participant.provider], now)
+        );
+        if (altBridges.length > 0 && (!task.fleet_device_id || task.fleet_device_id === workerId)) {
+          this.#store.transaction(() => {
+            this.#db().prepare("UPDATE agent_room_tasks SET state='PENDING', progress_pct=0, progress_stage=?, fleet_device_id=NULL, failed_workers_json=?, error_code=NULL, error_detail=NULL, updated=? WHERE id=?")
+              .run(`FAILOVER_FROM_${workerId.slice(0, 24)}`, JSON.stringify(failedWorkers.slice(-10)), now, taskId);
+            this.#db().prepare('DELETE FROM agent_room_bridge_claims WHERE task_id=?').run(taskId);
+          });
+          this.postMessage(actor, roomId, {
+            fromId: participant.participant_id,
+            kind: 'system',
+            taskId,
+            body: `[다중 PC 자동 전환] ${workerId}에서 ${code}(${detail}) 발생 → 온라인 대체 장치(${altBridges[0].hostname}/${altBridges[0].worker_id})로 작업을 재할당했습니다.`,
+            recordMemory: true,
+          });
+          return {task: this.getRoom(actor, roomId, {includeArtifactContent: false}).tasks.find(t => t.task_id === taskId), artifact: null, failover_to: altBridges[0].worker_id};
+        }
+      }
+
       const pState = (code === 'QUOTA_EXCEEDED' || code === 'RATE_LIMITED') ? 'QUOTA_LIMITED' : code === 'AUTH_ERROR' ? 'AUTH_ERROR' : 'ERROR';
       if (participant) {
         this.setParticipantHealth(actor, roomId, participant.participant_id, {inviteState: pState, healthCode: code, healthMessage: detail});
       }
+      this.#db().prepare('UPDATE agent_room_tasks SET failed_workers_json=? WHERE id=?').run(JSON.stringify(failedWorkers.slice(-10)), taskId);
       const failed = this.updateTaskProgress(actor, roomId, taskId, {
         state: 'FAILED',
         progressPct: Math.min(99,Math.max(0,task.progress_pct||0)),

@@ -54,6 +54,7 @@ export function roomToolDefinitions() {
             role: {type: 'string', enum: ['coordinator', 'researcher', 'implementer', 'reviewer', 'specialist']},
             model: {type: 'string', maxLength: 100},
             sandbox: {type: 'string', enum: ['read-only', 'workspace-write']},
+            timeout_ms: {type: 'integer', minimum: 15000, maximum: 600000, description: 'Optional execution timeout in milliseconds (15s-600s).'},
             wave: {type: 'integer', minimum: 1, maximum: 20},
             depends_on: {type: 'array', items: {type: 'string'}, maxItems: 16},
             idempotency_key: {type: 'string', maxLength: 120},
@@ -270,7 +271,9 @@ function summarizeRoomForMcp(room, {bridges, publicOrigin}) {
       worker_id: b.worker_id,
       hostname: b.hostname,
       age_seconds: b.age_seconds,
-      ready_providers: Object.entries(b.providers || {}).filter(([, v]) => v?.authOk).map(([k]) => k),
+      workspace_hints: b.workspace_hints || [],
+      ready_providers: Object.entries(b.providers || {}).filter(([, v]) => v?.authOk && v?.executable_verified !== false).map(([k]) => k),
+      provider_versions: Object.fromEntries(Object.entries(b.providers || {}).filter(([, v]) => v?.installed).map(([k, v]) => [k, v.version || ''])),
     })),
     participants: room.participants.map(p => ({
       participant_id: p.participant_id,
@@ -298,6 +301,8 @@ function summarizeRoomForMcp(room, {bridges, publicOrigin}) {
       result_text: t.result?.text ? String(t.result.text) : null,
       result_full_length: t.result?.fullLength || (t.result?.text ? String(t.result.text).length : 0),
       fleet_device_id: t.fleet_device_id || null,
+      sandbox: t.sandbox || null,
+      workspace_path: t.workspace_path || null,
       artifact_key: t.result?.artifactKey || null,
       artifact_version: t.result?.artifactVersion || null,
       finished_at: t.finished_at,
@@ -431,11 +436,12 @@ export async function callRoomTool({
       : null;
 
     const targetRole = args.role || (kind === 'research' ? 'researcher' : kind === 'implement' ? 'implementer' : kind === 'review' ? 'reviewer' : 'specialist');
+    const requestedSandbox = args.sandbox || (kind === 'implement' ? 'workspace-write' : 'read-only');
     const targetP = rooms.findOrInviteParticipant(actor, room.room_id, {
       provider: targetProv,
       role: targetRole,
       model: args.model || '',
-      sandbox: args.sandbox || (kind === 'implement' ? 'workspace-write' : 'read-only'),
+      sandbox: requestedSandbox,
     });
 
     const task = rooms.createTask(actor, room.room_id, {
@@ -446,6 +452,9 @@ export async function callRoomTool({
       dependsOn: args.depends_on || [],
       wave: args.wave || 1,
       fleetDeviceId: args.fleet_device_id || null,
+      sandbox: requestedSandbox,
+      workspacePath: args.workspace_path || null,
+      timeoutMs: args.timeout_ms || null,
       idempotencyKey: args.idempotency_key || null,
     });
 

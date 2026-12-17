@@ -15,7 +15,7 @@
  *  - Child CLI processes strip paid API key env vars so existing subscriptions are used.
  */
 import {execFileSync} from 'node:child_process';
-import {readFileSync, existsSync, statSync, realpathSync} from 'node:fs';
+import {readFileSync, existsSync, statSync, realpathSync, readdirSync} from 'node:fs';
 import {cpus, freemem, hostname, loadavg, platform, totalmem} from 'node:os';
 import {resolve, isAbsolute} from 'node:path';
 import {createDefaultAdapterRegistry, probeAllAdapters} from './agent-room-adapters.mjs';
@@ -61,17 +61,42 @@ export function collectHostTelemetry({activeTaskId = null} = {}) {
   };
 }
 
-function resolveWorkspace(roomWorkspace, approvedRoot) {
-  const root = resolve(approvedRoot);
-  if (!roomWorkspace) return root;
-  const candidate = isAbsolute(roomWorkspace) ? resolve(roomWorkspace) : resolve(root, roomWorkspace);
-  const normRoot = root.toLowerCase();
-  const normCand = candidate.toLowerCase();
-  if ((normCand === normRoot || normCand.startsWith(normRoot + '\\') || normCand.startsWith(normRoot + '/'))
-      && existsSync(candidate) && statSync(candidate).isDirectory()) {
-    return candidate;
+function normalizeApprovedRoots(approvedRoot, approvedRoots = null) {
+  const list = Array.isArray(approvedRoots) && approvedRoots.length ? approvedRoots : [approvedRoot];
+  return [...new Set(list.filter(Boolean).map(r => resolve(String(r).trim())))];
+}
+
+function listWorkspaceHints(roots) {
+  const hints = [...roots];
+  for (const root of roots) {
+    if (!existsSync(root)) continue;
+    try {
+      const dirs = readdirSync(root, {withFileTypes: true})
+        .filter(d => d.isDirectory() && !d.name.startsWith('.'))
+        .map(d => d.name)
+        .filter(n => /^(youngmin|rian|salpion|foundation|ai-lab)/i.test(n))
+        .sort()
+        .slice(0, 18);
+      for (const name of dirs) hints.push(resolve(root, name));
+    } catch { /* ignore unreadable dirs */ }
   }
-  return root;
+  return hints.slice(0, 20);
+}
+
+function resolveWorkspace(requestedWorkspace, approvedRoot, approvedRoots = null) {
+  const roots = normalizeApprovedRoots(approvedRoot, approvedRoots);
+  const primary = roots[0];
+  if (!requestedWorkspace) return primary;
+  for (const root of roots) {
+    const candidate = isAbsolute(requestedWorkspace) ? resolve(requestedWorkspace) : resolve(root, requestedWorkspace);
+    const normRoot = root.toLowerCase();
+    const normCand = candidate.toLowerCase();
+    if ((normCand === normRoot || normCand.startsWith(normRoot + '\\') || normCand.startsWith(normRoot + '/'))
+        && existsSync(candidate) && statSync(candidate).isDirectory()) {
+      return candidate;
+    }
+  }
+  return primary;
 }
 
 function buildBridgePrompt({room, task, participant}) {
@@ -133,23 +158,28 @@ export class AgentRoomBridge {
   #token;
   #workerId;
   #approvedRoot;
+  #approvedRoots;
   #adapters;
   #pollMs;
   #heartbeatMs;
+  #reprobeMs;
   #stopping = false;
   #lastProbe = {};
+  #lastProbeAt = 0;
   #lastHeartbeatAt = 0;
   #sessions = null;
 
-  constructor({baseUrl, token, workerId = null, approvedRoot = process.cwd(), adapters = null, pollMs = 2000, heartbeatMs = 15000, sessionManifestPath = null, sessionStatePath = null}) {
+  constructor({baseUrl, token, workerId = null, approvedRoot = process.cwd(), approvedRoots = null, adapters = null, pollMs = 2000, heartbeatMs = 15000, reprobeMs = 120000, sessionManifestPath = null, sessionStatePath = null}) {
     this.#baseUrl = String(baseUrl || '').replace(/\/+$/, '');
     this.#token = String(token || '').trim();
     if (!this.#baseUrl || !this.#token) throw Error('BRIDGE_URL_AND_TOKEN_REQUIRED');
     this.#workerId = (workerId || `bridge-${hostname()}`).replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 64);
-    this.#approvedRoot = resolve(approvedRoot);
+    this.#approvedRoots = normalizeApprovedRoots(approvedRoot, approvedRoots);
+    this.#approvedRoot = this.#approvedRoots[0];
     this.#adapters = adapters || createDefaultAdapterRegistry();
     this.#pollMs = pollMs;
     this.#heartbeatMs = heartbeatMs;
+    this.#reprobeMs = reprobeMs;
     if(sessionManifestPath&&sessionStatePath)this.#sessions=new LocalSessionRegistry({manifestPath:sessionManifestPath,statePath:sessionStatePath,secret:this.#token,workerId:this.#workerId,approvedRoot:this.#approvedRoot});
     else if(sessionManifestPath||sessionStatePath)throw Error('SESSION_LOCAL_CONFIG_INCOMPLETE');
   }
@@ -175,12 +205,18 @@ export class AgentRoomBridge {
   probeLocalProviders() {
     const raw = probeAllAdapters(this.#adapters);
     const local = {};
+    const checkedAt = Math.floor(Date.now() / 1000);
     for (const k of ['claude-code', 'codex', 'antigravity', 'ollama-local']) {
       if (raw[k]) {
+        const execVerified = raw[k].executableVerified !== undefined ? !!raw[k].executableVerified : !!(raw[k].installed && raw[k].authOk);
         local[k] = {
           continuity_bindings: this.#sessions?.readyBindings(k,raw[k].version||'')||[],
           installed: !!raw[k].installed,
-          authOk: !!raw[k].authOk,
+          authOk: !!raw[k].authOk && execVerified,
+          executable_verified: execVerified,
+          binary_source: raw[k].binarySource || 'unknown',
+          loginExpiresAt: raw[k].loginExpiresAt || null,
+          checked_at: checkedAt,
           version: raw[k].version || '',
           availableModels: raw[k].availableModels || [],
           healthCode: raw[k].healthCode || 'UNKNOWN',
@@ -189,28 +225,30 @@ export class AgentRoomBridge {
       }
     }
     this.#lastProbe = local;
+    this.#lastProbeAt = Date.now();
     return local;
   }
 
   readyProviders() {
-    return Object.entries(this.#lastProbe).filter(([, v]) => v.authOk).map(([k]) => k);
+    return Object.entries(this.#lastProbe).filter(([, v]) => v.authOk && v.executable_verified !== false).map(([k]) => k);
   }
 
   async sendHeartbeat(forceProbe = false, {activeTaskId = null} = {}) {
-    if (forceProbe || !Object.keys(this.#lastProbe).length) this.probeLocalProviders();
+    const staleProbe = (Date.now() - this.#lastProbeAt) >= this.#reprobeMs;
+    if (forceProbe || staleProbe || !Object.keys(this.#lastProbe).length) this.probeLocalProviders();
     for(const [provider,info] of Object.entries(this.#lastProbe))info.continuity_bindings=this.#sessions?.readyBindings(provider,info.version)||[];
     const out = await this.#post('/v2/rooms/api/bridge/heartbeat', {
       worker_id: this.#workerId,
       hostname: hostname(),
       providers: this.#lastProbe,
-      workspace_hints: [this.#approvedRoot],
+      workspace_hints: listWorkspaceHints(this.#approvedRoots),
       telemetry: collectHostTelemetry({activeTaskId}),
     });
     this.#lastHeartbeatAt = Date.now();
     return out;
   }
 
-  async executeClaimed(claimed, {timeoutMs = 180_000} = {}) {
+  async executeClaimed(claimed, {timeoutMs = null} = {}) {
     const {room, task, participant} = claimed;
     const adapter = this.#adapters.get(participant.provider);
     if (!adapter) {
@@ -227,12 +265,17 @@ export class AgentRoomBridge {
 
     let cwd,session=null;
     const continuity=participant.capabilities?.includes(SESSION_CAPABILITY)===true;
+    const requestedWorkspace = task.workspace_path || room.workspace_path || null;
+    const effectiveSandbox = continuity
+      ? (participant.sandbox || 'read-only')
+      : (task.sandbox || participant.sandbox || 'read-only');
+    const effectiveTimeoutMs = timeoutMs || task.timeout_ms || (task.kind === 'implement' ? 300_000 : 240_000);
     try{
-      cwd=resolveWorkspace(room.workspace_path,this.#approvedRoot);
+      cwd=resolveWorkspace(requestedWorkspace,this.#approvedRoot,this.#approvedRoots);
       if(continuity){
         if(!this.#sessions)throw Error('SESSION_OWNER_BINDING_REQUIRED');
-        if(!room.workspace_path)throw Error('SESSION_WORKSPACE_REQUIRED');
-        const requested=isAbsolute(room.workspace_path)?resolve(room.workspace_path):resolve(this.#approvedRoot,room.workspace_path);
+        if(!requestedWorkspace)throw Error('SESSION_WORKSPACE_REQUIRED');
+        const requested=isAbsolute(requestedWorkspace)?resolve(requestedWorkspace):resolve(this.#approvedRoot,requestedWorkspace);
         if(realpathSync(requested)!==realpathSync(cwd))throw Error('SESSION_WORKSPACE_SCOPE');
         session=this.#sessions.acquire({room,participant,task,cwd,version:this.#lastProbe[participant.provider]?.version||''});
       }
@@ -242,17 +285,20 @@ export class AgentRoomBridge {
     }
     const fullPrompt = buildBridgePrompt({room, task, participant});
     const controller = new AbortController();
+    const execStartedAt = Date.now();
     let pct = 15;
     let stage = `RUNNING_${participant.provider.toUpperCase()}`;
 
     const hbTimer = setInterval(async () => {
       try {
+        const elapsedSec = Math.max(1, Math.round((Date.now() - execStartedAt) / 1000));
+        const livePct = Math.min(92, Math.max(pct, 15 + Math.min(60, Math.floor(elapsedSec / 3))));
         const reply = await this.#post('/v2/rooms/api/bridge/progress', {
           worker_id: this.#workerId,
           room_id: room.room_id,
           task_id: task.task_id,
-          progress_pct: pct,
-          progress_stage: stage,
+          progress_pct: livePct,
+          progress_stage: `${stage} (${elapsedSec}s)`,
         });
         if (reply?.cancel) controller.abort();
       } catch { /* transient network error: keep task alive */ }
@@ -266,17 +312,17 @@ export class AgentRoomBridge {
         cwd,
         model: participant.model || '',
         effort: participant.effort || '',
-        sandbox: participant.sandbox || 'read-only',
+        sandbox: effectiveSandbox,
         session:session?{mode:session.mode,sessionId:session.sessionId}:null,
-        timeoutMs,
+        timeoutMs: effectiveTimeoutMs,
         signal: controller.signal,
         onProgress: ({pct: nextPct, stage: nextStage}) => {
           if (typeof nextPct === 'number') pct = nextPct;
           if (nextStage) stage = nextStage;
         },
       });
-    } catch {
-      res={ok:false,error:{code:'EXECUTION_FAILED',summary:'로컬 AI 실행 실패'}};
+    } catch (err) {
+      res={ok:false,error:{code:'EXECUTION_FAILED',summary:`로컬 AI 실행 예외: ${String(err?.message || 'unknown').slice(0, 180)}`}};
     } finally {
       clearInterval(hbTimer);
     }
@@ -317,13 +363,20 @@ export class AgentRoomBridge {
         };
 
     await this.#post('/v2/rooms/api/bridge/complete', completePayload);
+    // Immediately re-probe local CLIs & sync heartbeat if availability/auth error occurred
+    if (!res.ok && ['CLI_UNAVAILABLE', 'AUTH_ERROR'].includes(res.error?.code)) {
+      try { await this.sendHeartbeat(true); } catch {}
+    }
     console.log(JSON.stringify({
       event: 'BRIDGE_TASK_FINISHED',
       at: Math.floor(Date.now() / 1000),
       room_id: room.room_id,
       task_id: task.task_id,
       provider: participant.provider,
+      sandbox: effectiveSandbox,
+      cwd,
       ok: !!res.ok,
+      error_code: res.ok ? null : (res.error?.code || 'EXECUTION_FAILED'),
       duration_ms: res.durationMs || 0,
     }));
     return res;
@@ -388,7 +441,10 @@ if (import.meta.url === `file:///${process.argv[1]?.replace(/\\/g, '/')}` || pro
   const tokenFile = process.env.RIAN_ROOMS_BRIDGE_TOKEN_FILE || '';
   const token = (tokenFile && existsSync(tokenFile) ? readFileSync(tokenFile, 'utf8').trim() : '') || process.env.RIAN_ROOMS_BRIDGE_TOKEN || '';
   const approvedRoot = process.env.RIAN_ROOMS_WORKSPACE_ROOT || 'C:\\DEV\\AI';
-  const bridge = new AgentRoomBridge({baseUrl:url,token,approvedRoot,sessionManifestPath:process.env.RIAN_ROOMS_SESSION_BINDINGS_FILE||null,sessionStatePath:process.env.RIAN_ROOMS_SESSION_STATE_FILE||null});
+  const approvedRoots = process.env.RIAN_ROOMS_WORKSPACE_ROOTS
+    ? process.env.RIAN_ROOMS_WORKSPACE_ROOTS.split(/[;,]/).map(s => s.trim()).filter(Boolean)
+    : null;
+  const bridge = new AgentRoomBridge({baseUrl:url,token,approvedRoot,approvedRoots,sessionManifestPath:process.env.RIAN_ROOMS_SESSION_BINDINGS_FILE||null,sessionStatePath:process.env.RIAN_ROOMS_SESSION_STATE_FILE||null});
   process.once('SIGINT', () => bridge.stop());
   process.once('SIGTERM', () => bridge.stop());
   bridge.runForever().catch(err => {
