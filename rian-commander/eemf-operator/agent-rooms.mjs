@@ -7,6 +7,7 @@
  * All tables are additive and keep PRAGMA user_version=3 for rollback compatibility.
  */
 import {createHash, randomBytes, randomUUID} from 'node:crypto';
+import {WebChatLinks} from './web-chat-links.mjs';
 import {classifyClaudeStop, inspectWorktree} from './agent-handoff.mjs';
 import {
   DEFAULT_PROVIDER_REGISTRY,
@@ -351,6 +352,7 @@ export class AgentRooms {
         created INTEGER NOT NULL
       );
     `);
+    this.webChats = new WebChatLinks(store, this, clock);
     this.#ensureColumn('agent_room_bridges', 'telemetry_json', "TEXT NOT NULL DEFAULT '{}'");
     this.#ensureColumn('agent_room_participants', 'connection_mode', "TEXT NOT NULL DEFAULT ''");
     this.#ensureColumn('agent_room_participants', 'response_mode', "TEXT NOT NULL DEFAULT ''");
@@ -392,6 +394,13 @@ export class AgentRooms {
     const row = this.#db().prepare('SELECT * FROM agent_rooms WHERE id=? AND tenant=? AND owner=?').get(roomId, actor.tenantId, actor.id);
     check(row, 'ROOM_NOT_FOUND');
     return row;
+  }
+
+  // Check an authenticated project's boundary before reading or mutating room data.
+  assertRoomProject(actor, roomId, expectedProjectId = null) {
+    const room = this.#assertRoom(actor, roomId);
+    check(!expectedProjectId || room.project_id === expectedProjectId, 'ROOM_NOT_FOUND');
+    return room.project_id;
   }
 
   #emit(roomId, type, payload = {}) {
@@ -759,7 +768,7 @@ export class AgentRooms {
     return this.#readInviteRow(this.#db().prepare('SELECT * FROM agent_room_invites WHERE id=?').get(inviteId));
   }
 
-  joinByInvite(actor, {inviteCode, roomId = null, externalSessionLabel = '', displayName = null} = {}) {
+  joinByInvite(actor, {inviteCode, roomId = null, expectedProjectId = null, externalSessionLabel = '', displayName = null} = {}) {
     this.#directory.assertOwner(actor);
     const cleanCode = typeof inviteCode === 'string' ? inviteCode.trim().toUpperCase() : '';
     check(/^RIAN-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}$/.test(cleanCode), 'INVALID_INVITE_CODE');
@@ -776,6 +785,8 @@ export class AgentRooms {
       check(inv.uses_count < inv.max_uses, 'INVITE_ALREADY_USED');
       const room = this.#db().prepare('SELECT * FROM agent_rooms WHERE id=? AND tenant=? AND owner=?').get(inv.room_id, actor.tenantId, actor.id);
       check(room, 'ROOM_NOT_FOUND');
+      // Reject before consuming an invitation or inserting a participant.
+      check(!expectedProjectId || room.project_id === expectedProjectId, 'PROJECT_SCOPE_MISMATCH');
 
       if (cleanLabel) {
         const dup = this.#db().prepare("SELECT id FROM agent_room_participants WHERE room_id=? AND provider=? AND external_session_label=? AND invite_state!='REMOVED'")
@@ -1360,9 +1371,14 @@ export class AgentRooms {
   findOrCreateProjectRoom(actor, {projectId, name = null, goal = null, workspacePath = null}) {
     this.#directory.assertOwner(actor);
     check(typeof projectId === 'string' && IDENT.test(projectId), 'INVALID_PROJECT_ID');
-    const existing = this.#db().prepare("SELECT * FROM agent_rooms WHERE tenant=? AND owner=? AND project_id=? AND state!='STOPPED' ORDER BY updated DESC LIMIT 1")
-      .get(actor.tenantId, actor.id, projectId);
-    if (existing) return this.#readRoomRow(existing);
+    const candidates = this.#db().prepare("SELECT * FROM agent_rooms WHERE tenant=? AND owner=? AND project_id=? AND state!='STOPPED' ORDER BY updated DESC LIMIT 2")
+      .all(actor.tenantId, actor.id, projectId);
+    check(candidates.length <= 1, 'ROOM_SELECTION_REQUIRED');
+    if (candidates.length) {
+      const existing = this.#readRoomRow(candidates[0]);
+      check(!workspacePath || existing.workspace_path === workspacePath, 'ROOM_WORKSPACE_MISMATCH');
+      return existing;
+    }
     return this.createRoom(actor, {
       projectId,
       name: name || `${projectId} AI 협업방`,
@@ -1437,7 +1453,10 @@ export class AgentRooms {
       online: (now - r.last_seen) <= maxAgeSeconds,
       age_seconds: Math.max(0, now - r.last_seen),
       last_seen: r.last_seen,
-      providers: JSON.parse(r.providers_json || '{}'),
+      // Keep projected readiness consistent with the claim path, including
+      // expiration between two heartbeats. Never mutate stored probe evidence.
+      providers: Object.fromEntries(Object.entries(JSON.parse(r.providers_json || '{}')).map(([key,info]) =>
+        [key, {...info, authOk: this.#isProviderReadyOnBridge(info, now)}])),
       workspace_hints: JSON.parse(r.workspace_hints_json || '[]'),
       telemetry: JSON.parse(r.telemetry_json || '{}'),
     }));
@@ -1474,9 +1493,11 @@ export class AgentRooms {
         SELECT c.task_id, c.room_id, c.worker_id, t.failed_workers_json
         FROM agent_room_bridge_claims c
         JOIN agent_room_tasks t ON t.id = c.task_id
-        JOIN agent_room_bridges b ON b.worker_id = c.worker_id
+        JOIN agent_room_bridges b ON b.worker_id = c.worker_id AND b.tenant=c.tenant AND b.owner=c.owner
+        JOIN agent_rooms r ON r.id=t.room_id AND r.id=c.room_id AND r.tenant=c.tenant AND r.owner=c.owner
         WHERE c.tenant = ? AND c.owner = ? AND t.state = 'RUNNING' AND (? - b.last_seen) > 120
-      `).all(actor.tenantId, actor.id, now);
+          AND r.state NOT IN ('PAUSED','STOPPED') AND (? IS NULL OR r.project_id=?)
+      `).all(actor.tenantId, actor.id, now, projectId || null, projectId || null);
       for (const orph of orphans) {
         const fw = JSON.parse(orph.failed_workers_json || '[]');
         if (!fw.includes(orph.worker_id)) fw.push(orph.worker_id);
@@ -1610,9 +1631,9 @@ export class AgentRooms {
           && !failedWorkers.includes(b.worker_id)
           && this.#isProviderReadyOnBridge(b.providers?.[participant.provider], now)
         );
-        if (altBridges.length > 0 && (!task.fleet_device_id || task.fleet_device_id === workerId)) {
+        if (altBridges.length > 0 && !task.fleet_device_id) {
           this.#store.transaction(() => {
-            this.#db().prepare("UPDATE agent_room_tasks SET state='PENDING', progress_pct=0, progress_stage=?, fleet_device_id=NULL, failed_workers_json=?, error_code=NULL, error_detail=NULL, updated=? WHERE id=?")
+            this.#db().prepare("UPDATE agent_room_tasks SET state='PENDING', progress_pct=0, progress_stage=?, failed_workers_json=?, error_code=NULL, error_detail=NULL, updated=? WHERE id=?")
               .run(`FAILOVER_FROM_${workerId.slice(0, 24)}`, JSON.stringify(failedWorkers.slice(-10)), now, taskId);
             this.#db().prepare('DELETE FROM agent_room_bridge_claims WHERE task_id=?').run(taskId);
           });

@@ -334,7 +334,8 @@ export class ProjectMemory {
     check(this.#grant(client.id).expires > this.#now(), 'ACCESS_DENIED');
     const {target, clientId, provider, permissions} = client;
     const actor = this.#directory.ownerFromVerifiedSession(target.tenantId, target.ownerId);
-    return {actor, target, clientId, provider, permissions};
+    return {actor, target, clientId, provider, permissions,
+      webProvider: client.redirectUri ? provider+'-web' : null};
   }
 
   dispatch(header,operation) {

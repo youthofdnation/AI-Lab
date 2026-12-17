@@ -17,7 +17,7 @@
 import {execFileSync} from 'node:child_process';
 import {readFileSync, existsSync, statSync, realpathSync, readdirSync} from 'node:fs';
 import {cpus, freemem, hostname, loadavg, platform, totalmem} from 'node:os';
-import {resolve, isAbsolute} from 'node:path';
+import {resolve, isAbsolute, relative, sep} from 'node:path';
 import {createDefaultAdapterRegistry, probeAllAdapters} from './agent-room-adapters.mjs';
 import {LocalSessionRegistry,SESSION_CAPABILITY} from './agent-room-sessions.mjs';
 
@@ -63,7 +63,11 @@ export function collectHostTelemetry({activeTaskId = null} = {}) {
 
 function normalizeApprovedRoots(approvedRoot, approvedRoots = null) {
   const list = Array.isArray(approvedRoots) && approvedRoots.length ? approvedRoots : [approvedRoot];
-  return [...new Set(list.filter(Boolean).map(r => resolve(String(r).trim())))];
+  const roots = [...new Set(list.map(r => {
+    if (typeof r !== 'string' || !r.trim()) throw Error('WORKSPACE_SCOPE_BLOCKED');
+    return resolve(r.trim());
+  }))];
+  return roots;
 }
 
 function listWorkspaceHints(roots) {
@@ -90,20 +94,26 @@ function listWorkspaceHints(roots) {
   return hints.slice(0, 20);
 }
 
-function resolveWorkspace(requestedWorkspace, approvedRoot, approvedRoots = null) {
+export function resolveWorkspace(requestedWorkspace, approvedRoot, approvedRoots = null) {
   const roots = normalizeApprovedRoots(approvedRoot, approvedRoots);
-  const primary = roots[0];
-  if (!requestedWorkspace) return primary;
-  for (const root of roots) {
-    const candidate = isAbsolute(requestedWorkspace) ? resolve(requestedWorkspace) : resolve(root, requestedWorkspace);
-    const normRoot = root.toLowerCase();
-    const normCand = candidate.toLowerCase();
-    if ((normCand === normRoot || normCand.startsWith(normRoot + '\\') || normCand.startsWith(normRoot + '/'))
-        && existsSync(candidate) && statSync(candidate).isDirectory()) {
-      return candidate;
-    }
+  const explicit = requestedWorkspace != null && requestedWorkspace !== '';
+  if (explicit && (typeof requestedWorkspace !== 'string' || !requestedWorkspace.trim())) {
+    throw Error('WORKSPACE_SCOPE_BLOCKED');
   }
-  return primary;
+  // Only an omitted target may select the primary root. Resolve directory links
+  // on disk, and reject identical relative names found in distinct roots.
+  const matches = new Set();
+  for (const path of explicit ? roots : roots.slice(0,1)) {
+    try {
+      const root = realpathSync(path);
+      const candidate = explicit ? realpathSync(resolve(root, requestedWorkspace)) : root;
+      const rel = relative(root, candidate);
+      if (isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) continue;
+      if (statSync(root).isDirectory() && statSync(candidate).isDirectory()) matches.add(candidate);
+    } catch { /* unavailable root or missing target */ }
+  }
+  if (matches.size !== 1) throw Error('WORKSPACE_SCOPE_BLOCKED');
+  return [...matches][0];
 }
 
 function buildBridgePrompt({room, task, participant}) {
@@ -287,8 +297,9 @@ export class AgentRoomBridge {
         session=this.#sessions.acquire({room,participant,task,cwd,version:this.#lastProbe[participant.provider]?.version||''});
       }
     }catch(e){
-      await this.#post('/v2/rooms/api/bridge/complete',{worker_id:this.#workerId,room_id:room.room_id,task_id:task.task_id,ok:false,error_code:'SESSION_BINDING_BLOCKED',error_detail: /^SESSION_[A-Z_]+$/.test(e.message)?e.message:'SESSION_PREFLIGHT_FAILED'});
-      return {ok:false,errorCode:'SESSION_BINDING_BLOCKED'};
+      const errorCode = e.message === 'WORKSPACE_SCOPE_BLOCKED' ? 'WORKSPACE_SCOPE_BLOCKED' : 'SESSION_BINDING_BLOCKED';
+      await this.#post('/v2/rooms/api/bridge/complete',{worker_id:this.#workerId,room_id:room.room_id,task_id:task.task_id,ok:false,error_code:errorCode,error_detail: errorCode === 'WORKSPACE_SCOPE_BLOCKED' ? errorCode : /^SESSION_[A-Z_]+$/.test(e.message)?e.message:'SESSION_PREFLIGHT_FAILED'});
+      return {ok:false,errorCode};
     }
     const fullPrompt = buildBridgePrompt({room, task, participant});
     const controller = new AbortController();
