@@ -14,7 +14,11 @@ if(config.agentRoomsEnabled && config.publicOrigin==='https://rian-memory-lab-st
   const {beforeWebChatMigration}=await import('./web-chat-snapshot.mjs');
   const original=await beforeWebChatMigration(filename);
   console.log('RIAN_STAGE_WEB_CHAT_SNAPSHOT',original);
-  if(original==='already-migrated')console.log('RIAN_STAGE_WEB_LIVE_SNAPSHOT',await beforeWebChatMigration(filename,true));
+  if(original==='already-migrated'){
+    const live=await beforeWebChatMigration(filename,true);
+    console.log('RIAN_STAGE_WEB_LIVE_SNAPSHOT',live);
+    if(live==='already-migrated')console.log('RIAN_STAGE_MOBILE_SNAPSHOT',await beforeWebChatMigration(filename,'mobile'));
+  }
 }
 const store=new StagingSqlite({filename,encryptionKeyHex:process.env.RIAN_STAGE_STORAGE_KEY||''});
 const bootSequence=store.bootSequence();

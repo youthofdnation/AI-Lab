@@ -47,7 +47,7 @@ export function roomToolDefinitions() {
             kind: {type: 'string', enum: TASK_KINDS, description: 'Task kind: research, implement, review, aggregate, or custom.'},
             room_id: {type: 'string', description: 'Existing room UUID. Required if multiple active rooms exist in the project. With one active room it can be omitted.'},
             project_id: {type: 'string', description: 'Optional project ID (restricted to authenticated project when using collaboration MCP).'},
-            room_name: {type: 'string', maxLength: 120},
+            room_name: {type: 'string', maxLength: 120, description:'For phone or voice commands use mobile:<label> without room_id, an explicitly approved exact fleet_device_id, a matching workspace hint and a stable idempotency_key. Default read-only. Do not transfer another room’s content.'},
             room_goal: {type: 'string', maxLength: 4000},
             workspace_path: {type: 'string', maxLength: 500, description: 'Optional project workspace folder name or path hint on the local PC.'},
             fleet_device_id: {type: 'string', maxLength: 80, description: 'Optional target registered Windows/Mac device or bridge worker ID.'},
@@ -264,6 +264,7 @@ function summarizeRoomForMcp(room, {bridges, publicOrigin}) {
     name: room.name,
     goal: room.goal,
     workspace_path: room.workspace_path,
+    mobile_worker: room.mobile_worker || null,
     state: room.state,
     room_ui_url: publicOrigin ? `${publicOrigin}/v2/rooms` : null,
     memory_head_revision: room.memory_head_revision,
@@ -421,6 +422,12 @@ export async function callRoomTool({
     if (args.room_id) {
       room = readRoom(args.room_id, {includeArtifactContent: false});
       assertRoomScope(room, scopedProjectId);
+      if(args.room_name?.startsWith('mobile:') && (!room.mobile_worker||room.name!==args.room_name))throw Error('ROOM_NOT_FOUND');
+    } else if (args.room_name?.startsWith('mobile:')) {
+      if(!args.idempotency_key)throw Error('MOBILE_REQUEST_ID_REQUIRED');
+      if(!projectId || (!scopedProjectId && !args.project_id))throw Error('INVALID_PROJECT_ID');
+      const mobile=rooms.mobileRoom(actor,{projectId,name:args.room_name,worker:args.fleet_device_id,workspace:args.workspace_path,provider:targetProv});
+      room=readRoom(mobile.room_id,{includeArtifactContent:false});
     } else {
       const created = rooms.findOrCreateProjectRoom(actor, {
         projectId,
@@ -431,6 +438,12 @@ export async function callRoomTool({
       room = readRoom(created.room_id, {includeArtifactContent: false});
     }
 
+    if(room.mobile_worker){
+      if(args.fleet_device_id!==room.mobile_worker)throw Error('MOBILE_TARGET_REQUIRED');
+      if(args.workspace_path && args.workspace_path!==room.workspace_path)throw Error('ROOM_WORKSPACE_MISMATCH');
+      if(!args.idempotency_key)throw Error('MOBILE_REQUEST_ID_REQUIRED');
+      rooms.checkMobileTarget(actor,room.mobile_worker,room.workspace_path,targetProv);
+    }
     // Ensure caller AI (e.g. ChatGPT) is registered in the room as coordinator if none yet
     const callerP = ROOM_PROVIDERS.includes(callerNorm)
       ? rooms.findOrInviteParticipant(actor, room.room_id, {
@@ -441,7 +454,7 @@ export async function callRoomTool({
       : null;
 
     const targetRole = args.role || (kind === 'research' ? 'researcher' : kind === 'implement' ? 'implementer' : kind === 'review' ? 'reviewer' : 'specialist');
-    const requestedSandbox = args.sandbox || (kind === 'implement' ? 'workspace-write' : 'read-only');
+    const requestedSandbox = args.sandbox || (!room.mobile_worker && kind === 'implement' ? 'workspace-write' : 'read-only');
     const targetP = rooms.findOrInviteParticipant(actor, room.room_id, {
       provider: targetProv,
       role: targetRole,
@@ -485,6 +498,7 @@ export async function callRoomTool({
       project_id: fresh.project_id,
       task_id: task.task_id,
       target_provider: targetProv,
+      fleet_device_id: freshTask.fleet_device_id,
       target_participant_id: targetP.participant_id,
       state: freshTask.state,
       progress_pct: freshTask.progress_pct,
