@@ -58,3 +58,15 @@ test('Existing link schema gets an independent v2 restore point before creating 
   live.exec('CREATE TABLE agent_web_live(id TEXT)');
   assert.equal(await beforeWebChatMigration(db,true),'already-migrated');
 });
+
+test('Snapshot before phone column is private, repeatable and skipped once migrated',async t=>{
+  const {db}=example(t);
+  const live=new DatabaseSync(db);
+  t.after(()=>live.close());
+  live.exec('CREATE TABLE agent_room_messages(seq INTEGER); CREATE TABLE agent_rooms(id TEXT)');
+  assert.equal(await beforeWebChatMigration(db,'mobile'),'created');
+  assert.equal(await beforeWebChatMigration(db,'mobile'),'retained');
+  assert.equal(statSync(db+'.before-mobile-v3').mode&0o777,0o600);
+  live.exec('ALTER TABLE agent_rooms ADD COLUMN mobile_worker TEXT');
+  assert.equal(await beforeWebChatMigration(db,'mobile'),'already-migrated');
+});

@@ -352,6 +352,7 @@ export class AgentRooms {
         created INTEGER NOT NULL
       );
     `);
+    this.#ensureColumn('agent_rooms','mobile_worker','TEXT');
     this.webChats = new WebChatLinks(store, this, clock);
     this.#ensureColumn('agent_room_bridges', 'telemetry_json', "TEXT NOT NULL DEFAULT '{}'");
     this.#ensureColumn('agent_room_participants', 'connection_mode', "TEXT NOT NULL DEFAULT ''");
@@ -433,7 +434,7 @@ export class AgentRooms {
   }
 
   #syncMemory(actor, room, {clientId = 'agent-rooms', provider = 'rian-commander', args, review = false}) {
-    if (!this.#memory) return null;
+    if (!this.#memory || room.mobile_worker) return null;
     const res = this.#memory.roomAppend(actor, room.project_id, {
       author: {client_id: clientId, provider},
       args,
@@ -456,6 +457,7 @@ export class AgentRooms {
       tenant_id: row.tenant,
       owner_id: row.owner,
       project_id: row.project_id,
+      mobile_worker: row.mobile_worker || null,
       name: row.name,
       goal: this.#dec(row.goal_cipher, row.goal_iv, row.goal_tag, `room:goal:${row.id}`),
       workspace_path: row.workspace_cipher ? this.#dec(row.workspace_cipher, row.workspace_iv, row.workspace_tag, `room:ws:${row.id}`) : null,
@@ -582,7 +584,7 @@ export class AgentRooms {
   }
 
   // 1. Create / List / Get project-scoped AI collaboration rooms
-  createRoom(actor, {projectId, name, goal, workspacePath = null}) {
+  createRoom(actor, {projectId, name, goal, workspacePath = null, mobileWorker = null}) {
     this.#directory.assertOwner(actor);
     check(typeof projectId === 'string' && IDENT.test(projectId), 'INVALID_PROJECT_ID');
     const cleanName = safeText(name, 120, 'INVALID_ROOM_NAME');
@@ -592,7 +594,7 @@ export class AgentRooms {
     const id = randomUUID();
     const now = this.#now();
     let memoryHead = 0;
-    if (this.#memory) {
+    if (this.#memory && !mobileWorker) {
       const proj = this.#memory.ensureRoomProject(actor, {projectId, projectName: cleanName});
       memoryHead = proj.revision;
     }
@@ -601,9 +603,9 @@ export class AgentRooms {
       const ws = cleanWs ? this.#enc(cleanWs, `room:ws:${id}`) : {cipher: null, iv: null, tag: null};
       this.#db().prepare(`INSERT INTO agent_rooms(
         id,tenant,owner,project_id,name,goal_cipher,goal_iv,goal_tag,workspace_cipher,workspace_iv,workspace_tag,
-        coordinator_id,state,memory_head,created,updated
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL,'IDLE',?,?,?)`)
-        .run(id, actor.tenantId, actor.id, projectId, cleanName, g.cipher, g.iv, g.tag, ws.cipher, ws.iv, ws.tag, memoryHead, now, now);
+        coordinator_id,state,memory_head,created,updated,mobile_worker
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL,'IDLE',?,?,?,?)`)
+        .run(id, actor.tenantId, actor.id, projectId, cleanName, g.cipher, g.iv, g.tag, ws.cipher, ws.iv, ws.tag, memoryHead, now, now, mobileWorker);
       this.#store.audit(actor.tenantId, actor.id, id, 'AGENT_ROOM_CREATED', now);
     });
     const row = this.#db().prepare('SELECT * FROM agent_rooms WHERE id=?').get(id);
@@ -656,7 +658,7 @@ export class AgentRooms {
       .all(roomId).map(r => this.#readHandoffRow(r));
     const invites = this.#db().prepare('SELECT * FROM agent_room_invites WHERE room_id=? ORDER BY created DESC LIMIT 30')
       .all(roomId).map(r => this.#readInviteRow(r));
-    const memorySummary = this.#memory ? this.#memory.roomResume(actor, row.project_id, {limit: 20}) : null;
+    const memorySummary = this.#memory && !row.mobile_worker ? this.#memory.roomResume(actor, row.project_id, {limit: 20}) : null;
     return {
       ...this.#readRoomRow(row),
       participants,
@@ -942,6 +944,18 @@ export class AgentRooms {
   // 5. Task creation, wave assignment, and progress tracking
   createTask(actor, roomId, {title, kind = 'custom', prompt, assigneeId = null, dependsOn = [], wave = 1, parentTaskId = null, linkedJobId = null, linkedTransferId = null, fleetDeviceId = null, sandbox = null, workspacePath = null, timeoutMs = null, idempotencyKey = null}) {
     const room = this.#assertRoom(actor, roomId);
+    if(room.mobile_worker){
+      check(room.mobile_worker===fleetDeviceId,'MOBILE_TARGET_REQUIRED');
+      check(!['STOPPED','PAUSED'].includes(room.state),'ROOM_NOT_ACCEPTING_TASKS');
+      const pinned=this.#readRoomRow(room).workspace_path;
+      check(!workspacePath || workspacePath===pinned,'ROOM_WORKSPACE_MISMATCH');
+      workspacePath=pinned;
+      check(typeof idempotencyKey==='string' && /^[a-zA-Z0-9_.:-]{8,120}$/.test(idempotencyKey),'MOBILE_REQUEST_ID_REQUIRED');
+      check(sandbox==='read-only'||sandbox==='workspace-write','INVALID_SANDBOX');
+      const member=this.#db().prepare('SELECT provider,capabilities_json FROM agent_room_participants WHERE id=? AND room_id=?').get(assigneeId,roomId);
+      check(member&&!JSON.parse(member.capabilities_json||'[]').includes('continuity-v1'),'MOBILE_PARTICIPANT_REQUIRED');
+      this.checkMobileTarget(actor,fleetDeviceId,pinned,member.provider);
+    }
     const cleanTitle = safeText(title, 160, 'INVALID_TASK_TITLE');
     check(TASK_KINDS.includes(kind), 'INVALID_TASK_KIND');
     const cleanPrompt = safeText(prompt, MAX_TASK_PROMPT_CHARS, 'INVALID_TASK_PROMPT');
@@ -964,7 +978,12 @@ export class AgentRooms {
       const prev = this.#db().prepare('SELECT target_id FROM agent_room_idempotency WHERE scope_key=?').get(scopeKey);
       if (prev) {
         const existingTask = this.#db().prepare('SELECT * FROM agent_room_tasks WHERE id=? AND room_id=?').get(prev.target_id, roomId);
-        if (existingTask) return this.#readTaskRow(existingTask);
+        if (existingTask) {
+          const prevTask=this.#readTaskRow(existingTask);
+          if(room.mobile_worker)check(prevTask.prompt===cleanPrompt && prevTask.assignee_id===assigneeId &&
+            prevTask.sandbox===sandbox && prevTask.title===cleanTitle && prevTask.kind===kind,'MOBILE_REQUEST_CONFLICT');
+          return prevTask;
+        }
       }
     }
 
@@ -1374,10 +1393,37 @@ export class AgentRooms {
   }
 
   // --- Direct AI-to-AI Bridge & MCP helpers ---
+  // Mobile commands are deliberately isolated from the project's shared transcript.
+  // Resolve an exact live registration, never a hostname supplied by another bridge.
+  checkMobileTarget(actor,worker,workspace,provider){
+    this.#directory.assertOwner(actor);
+    const b=this.listBridgeWorkers(actor).find(x=>x.worker_id===worker && x.online);
+    check(b,'MOBILE_TARGET_REQUIRED');
+    check(typeof workspace==='string' && workspace && b.workspace_hints.includes(workspace),'MOBILE_WORKSPACE_REQUIRED');
+    check(['codex','claude-code','antigravity','ollama-local'].includes(provider) &&
+      b.providers?.[provider]?.authOk===true && b.providers[provider].executable_verified!==false,'AI_NOT_CONNECTED');
+  }
+
+  mobileRoom(actor,{projectId,name,worker,workspace,provider}){
+    this.checkMobileTarget(actor,worker,workspace,provider);
+    check(typeof name==='string' && /^mobile:[a-zA-Z0-9가-힣_.-]{1,90}$/.test(name),'INVALID_ROOM_NAME');
+    const row=this.#db().prepare('SELECT * FROM agent_rooms WHERE tenant=? AND owner=? AND project_id=? AND mobile_worker IS NOT NULL AND name=?')
+      .get(actor.tenantId,actor.id,projectId,name);
+    if(row){
+      const existing=this.#readRoomRow(row);
+      check(existing.mobile_worker===worker,'MOBILE_TARGET_REQUIRED');
+      check(existing.workspace_path===workspace,'ROOM_WORKSPACE_MISMATCH');
+      check(!['PAUSED','STOPPED'].includes(existing.state),'ROOM_NOT_ACCEPTING_TASKS');
+      return existing;
+    }
+    return this.createRoom(actor,{projectId,name,goal:'Run only the current request on the selected PC. Return the result to the requester.',
+      workspacePath:workspace,mobileWorker:worker});
+  }
+
   findOrCreateProjectRoom(actor, {projectId, name = null, goal = null, workspacePath = null}) {
     this.#directory.assertOwner(actor);
     check(typeof projectId === 'string' && IDENT.test(projectId), 'INVALID_PROJECT_ID');
-    const candidates = this.#db().prepare("SELECT * FROM agent_rooms WHERE tenant=? AND owner=? AND project_id=? AND state!='STOPPED' ORDER BY updated DESC LIMIT 2")
+    const candidates = this.#db().prepare("SELECT * FROM agent_rooms WHERE tenant=? AND owner=? AND project_id=? AND mobile_worker IS NULL AND state!='STOPPED' ORDER BY updated DESC LIMIT 2")
       .all(actor.tenantId, actor.id, projectId);
     check(candidates.length <= 1, 'ROOM_SELECTION_REQUIRED');
     if (candidates.length) {
@@ -1520,9 +1566,9 @@ export class AgentRooms {
         JOIN agent_rooms r ON r.id = t.room_id
         JOIN agent_room_participants p ON p.id = t.assignee_id
         WHERE r.tenant = ? AND r.owner = ? AND r.state NOT IN ('PAUSED', 'STOPPED')
-          AND t.state = 'PENDING' AND (? IS NULL OR r.project_id = ?)
+          AND t.state = 'PENDING' AND (r.mobile_worker IS NULL OR (r.mobile_worker=? AND t.fleet_device_id=?)) AND (? IS NULL OR r.project_id = ?)
         ORDER BY t.wave ASC, t.created ASC LIMIT 40
-      `).all(actor.tenantId, actor.id, projectId || null, projectId || null);
+      `).all(actor.tenantId, actor.id, workerId, workerId, projectId || null, projectId || null);
 
       for (const row of rows) {
         if (!allowed.has(row.p_provider) || !this.#isProviderReadyOnBridge(ready[row.p_provider], now)) continue;
@@ -1575,6 +1621,11 @@ export class AgentRooms {
       progress_stage: task.progress_stage,
       worker_id: workerId,
     });
+    // Do not send other tasks, transcripts, invitations or memory to a mobile worker.
+    if(room.mobile_worker){
+      const {room_id,project_id,name,goal,workspace_path,intervention_note}=room;
+      return {room:{room_id,project_id,name,goal,workspace_path,intervention_note},task,participant};
+    }
     return {room, task, participant};
   }
 

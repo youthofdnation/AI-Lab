@@ -284,3 +284,31 @@ test('Pair a simulated Chrome panel, exchange both ways, replay once and erase o
   assert.ok(await panel.isHidden('#write'));
   assert.deepEqual(errors,[]);
 });
+
+test('Phone-sized Korean speech draft needs confirmation and exact PC selection before dispatch',async t=>{
+  const {f,p,errors}=await setup(t);
+  f.rooms.registerBridgeHeartbeat(f.actor,{workerId:'bridge-phone',hostname:'phone-target',
+    workspaceHints:['test-folder'],providers:{codex:{installed:true,authOk:true,executable_verified:true}}});
+  await p.setViewportSize({width:390,height:844});
+  await p.addInitScript(()=>{
+    window.SpeechRecognition=class {
+      start(){this.onresult({results:[[{transcript:'설치 버전을 확인해 줘'}]]});this.onend();}
+      abort(){}
+    };
+  });
+  await p.goto(f.origin+'/v2/rooms#mobile');
+  await p.selectOption('#phone-worker','bridge-phone');
+  await p.selectOption('#phone-folder','test-folder');
+  await p.selectOption('#phone-provider','codex');
+  await p.click('#phone-mic');
+  assert.equal(await p.inputValue('#phone-text'),'설치 버전을 확인해 줘');
+  assert.equal(f.rooms.listRooms(f.actor).length,1);
+  assert.ok(await p.locator('#phone-form').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  await p.click('#phone-submit');
+  await p.waitForFunction(()=>document.querySelector('#phone-status').textContent.includes('작업 접수'));
+  const mobile=f.rooms.listRooms(f.actor).find(x=>x.mobile_worker);
+  assert.equal(mobile.mobile_worker,'bridge-phone');
+  await p.waitForSelector('[data-open-room="'+mobile.room_id+'"][aria-current="true"]');
+  assert.equal(f.rooms.getRoom(f.actor,mobile.room_id).tasks[0].prompt,'설치 버전을 확인해 줘');
+  assert.deepEqual(errors,[]);
+});

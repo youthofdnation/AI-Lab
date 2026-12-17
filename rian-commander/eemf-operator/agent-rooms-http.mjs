@@ -4,6 +4,8 @@
  * Reuses existing OwnerCenterStore cookie sessions (__Host-rian_owner) and
  * TenantDirectory owner bearer tokens. Never implements a separate auth system.
  */
+import {createHash} from 'node:crypto';
+import {callRoomTool} from './agent-rooms-mcp.mjs';
 import {readFileSync} from 'node:fs';
 import {OwnerCenterStore} from './owner-center-store.mjs';
 import {probeAllAdapters} from './agent-room-adapters.mjs';
@@ -261,6 +263,13 @@ small,.muted{font-size:12px;color:var(--muted)}
 #web-transcript{min-height:clamp(145px,26vh,290px);font-size:13px;line-height:1.6}
 #web-instruction{min-height:105px;font-size:12px}
 @media(max-width:530px){.web-chat-dialog button{font-size:13px}.web-chat-dialog .row{gap:7px}.web-body{gap:10px}}
+#phone-form{margin:auto;max-width:620px;gap:14px;min-width:0}
+#phone-form label{display:grid;grid-template-columns:minmax(0,1fr);gap:6px}
+#phone-form :is(input,select,textarea){width:100%;min-width:0;max-width:100%;font-size:16px}
+#phone-form :is(select,button){min-height:44px}
+#phone-form textarea{min-height:128px}
+#phone-status{white-space:pre-wrap;overflow-wrap:anywhere}
+#phone-form [hidden]{display:none}
 </style>
 </head>
 <body>
@@ -271,6 +280,7 @@ small,.muted{font-size:12px;color:var(--muted)}
   </div>
   <nav class="main-nav" aria-label="메인 메뉴">
     <button class="nav-tab" data-view="rooms" aria-current="page">AI 협업방</button>
+    <button class="nav-tab" data-view="mobile">휴대폰 명령</button>
     <button class="nav-tab" data-view="executions">원격 실행</button>
     <button class="nav-tab" data-view="providers">연결된 AI</button>
     <button class="nav-tab" data-view="devices">등록 장치</button>
@@ -286,6 +296,21 @@ small,.muted{font-size:12px;color:var(--muted)}
 <main class="shell">
   <div id="notice" class="notice" role="status" aria-live="polite"></div>
 
+  <section id="view-mobile" class="view" aria-label="휴대폰 명령">
+    <form id="phone-form" class="card stack">
+      <div><h2>휴대폰에서 PC에 작업 요청</h2><p class="muted">작업할 PC와 폴더를 직접 선택하세요. 이전 대화와 공동 기억은 전송하지 않습니다.</p></div>
+      <label>프로젝트<select id="phone-project" name="project_id" required></select></label>
+      <label>실행 PC<select id="phone-worker" name="fleet_device_id" required></select></label>
+      <label>작업 폴더<select id="phone-folder" name="workspace_path" required></select></label>
+      <label>실행 AI<select id="phone-provider" name="target_provider" required></select></label>
+      <label>권한<select name="sandbox" id="phone-mode"><option value="read-only">읽기 전용</option><option value="workspace-write">작업 폴더 수정 허용</option></select></label>
+      <label>작업 내용<textarea id="phone-text" name="prompt" required maxlength="4000" placeholder="예) 이 폴더의 프로젝트 이름과 실행 방법을 확인해 줘"></textarea></label>
+      <small>휴대폰 키보드의 마이크로 입력할 수 있습니다. 아래 음성 입력은 브라우저의 음성 인식 서비스를 사용합니다. 전송 전에 내용을 확인하세요.</small>
+      <div class="row"><button type="button" class="secondary" id="phone-mic">음성 입력</button><button type="submit" id="phone-submit">선택한 PC에서 실행</button></div>
+      <p id="phone-status" role="status"></p>
+      <button type="button" id="phone-result" hidden>실행 결과 보기</button>
+    </form>
+  </section>
   <!-- 1. AI 협업방 -->
   <section id="view-rooms" class="view active" aria-label="AI 협업방">
     <div class="rooms-shell">
@@ -569,6 +594,22 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
           displayName: body.display_name || null,
         });
         return json(joined, 201);
+      }
+      if (method === 'POST' && path === '/v2/rooms/api/mobile') {
+        const body=await readJson(request);
+        const {project_id,fleet_device_id,workspace_path,target_provider,prompt,idempotency_key,sandbox}=body;
+        if(body.confirm!==true || !['read-only','workspace-write'].includes(sandbox) ||
+          typeof prompt!=='string'||!prompt.trim()||prompt.length>4000 ||
+          !UUID.test(idempotency_key||'') || !['codex','claude-code','antigravity','ollama-local'].includes(target_provider))
+          return fail('MOBILE_CONFIRM_REQUIRED',400);
+        if(!project_id || !rooms.listRooms(actor,{projectId:project_id,limit:1}).length)return fail('ROOM_NOT_FOUND',404);
+        const key=createHash('sha256').update(JSON.stringify([project_id,fleet_device_id,workspace_path])).digest('hex').slice(0,20);
+        const result=await callRoomTool({rooms,actor,scopedProjectId:project_id,publicOrigin,
+          callerProvider:'owner',callerClientId:'owner',name:'rian_v2_room_dispatch',
+          args:{room_name:'mobile:'+key,project_id,fleet_device_id,workspace_path,target_provider,prompt,
+            kind:sandbox==='workspace-write'?'implement':'research',sandbox,idempotency_key,
+            title:'휴대폰 명령 · '+target_provider}});
+        return json(result,201);
       }
       if (method === 'GET' && path === '/v2/rooms/api/rooms') {
         const projectId = url.searchParams.get('project_id') || null;

@@ -46,6 +46,10 @@
   const badge = (v, custom = null) => '<span class="badge ' + badgeClass(v) + '">' + esc(custom || label(v)) + '</span>';
   const notice = (msg, error = false) => { $('notice').textContent = msg; $('notice').classList.toggle('error', error); };
   const readableError = code => ({
+    MOBILE_TARGET_REQUIRED: '승인할 PC가 현재 온라인인지 확인하세요. 다른 장치로 보내지 않았습니다.',
+    MOBILE_WORKSPACE_REQUIRED: '선택한 PC의 현재 작업 폴더를 다시 확인하세요.',
+    MOBILE_REQUEST_CONFLICT: '앞서 보낸 요청과 내용이 다릅니다. 작업 이력을 확인하세요.',
+    MOBILE_CONFIRM_REQUIRED: '실행 권한과 지시 내용을 확인해 주세요.',
     AI_NOT_CONNECTED: '선택한 AI가 연결되어 있지 않습니다. 로컬 브리지 또는 장치 상태를 확인하세요.',
     AI_NOT_AVAILABLE: '이 AI는 아직 작업방에서 응답할 수 없습니다.',
     ROOM_NOT_ACCEPTING_TASKS: '작업방이 일시 정지 또는 중단되어 있습니다.',
@@ -103,6 +107,8 @@
       if (b.dataset.view === view) b.setAttribute('aria-current', 'page');
       else b.removeAttribute('aria-current');
     });
+    if (view === 'mobile')loadPhone();
+    else stopDictation();
     if (view === 'executions') loadExecutions();
     if (view === 'providers') { renderProviderCatalog(); renderActiveInvites(); }
     if (view === 'devices') renderDevices();
@@ -442,6 +448,13 @@
   function updateTargets(room) {
     const target = $('ask-target');
     if (!target) return;
+    if(room.mobile_worker){
+      target.replaceChildren(new Option('휴대폰 명령','phone'));
+      $('ask-device').replaceChildren(new Option(room.mobile_worker,room.mobile_worker));
+      $('ask-send').disabled=busy;
+      $('ask-hint').textContent='휴대폰 명령 화면에서 폴더와 실행 권한을 다시 확인합니다.';
+      return;
+    }
     const choices = room.participants.filter(p => LOCAL.has(p.provider) && !p.capabilities?.includes('room-collab-only'));
     const n = broadcastTargets(room).length;
     const coord = room.participants.find(p => p.participant_id === room.coordinator_id);
@@ -572,6 +585,92 @@
     ).join('') || '<div class="empty">산출물 없음</div>';
   }
 
+  let phoneWorkers=[],recording=null,phoneEpoch=0,phoneRequest=null,lastRoom=null,phonePending=false;
+  const phoneForm=$('phone-form'),phoneStatus=$('phone-status'),phoneText=$('phone-text');
+  function options(id,hint,values){
+    const el=$(id),old=el.value;
+    el.replaceChildren(new Option(hint,''));
+    for(const [id,label] of values)el.add(new Option(label,id));
+    if(values.some(([id])=>id===old))el.value=old;
+  }
+  function phoneChoices(){
+    const b=phoneWorkers.find(x=>x.worker_id===$('phone-worker').value);
+    const names={codex:'Codex','claude-code':'Claude Code',antigravity:'Gemini', 'ollama-local':'Ollama'};
+    options('phone-folder','작업 폴더 선택',(b?.workspace_hints||[]).map(x=>[x,x]));
+    options('phone-provider','AI 선택',Object.entries(b?.providers||{}).filter(([k,v])=>
+      Object.hasOwn(names,k)&&v.authOk&&v.executable_verified!==false).map(([k])=>[k,names[k]]));
+  }
+  async function loadPhone(){
+    const epoch=++phoneEpoch;
+    try{
+      const [fleet,list]=await Promise.all([api('/v2/rooms/api/providers'),api('/v2/rooms/api/rooms')]);
+      if(epoch!==phoneEpoch||activeView!=='mobile')return;
+      phoneWorkers=fleet.bridges.filter(x=>x.online);
+      const projects=[...new Set(list.rooms.map(x=>x.project_id))];
+      options('phone-project','프로젝트 선택',projects.map(x=>[x,x]));
+      if(projects.length===1)$('phone-project').value=projects[0];
+      options('phone-worker','실행할 PC 선택',phoneWorkers.map(b=>[b.worker_id,b.hostname+' · '+b.worker_id]));
+      phoneChoices();
+      if(!phoneWorkers.length)phoneStatus.textContent='사용 가능한 PC가 없습니다.';
+    }catch(e){phoneStatus.textContent=readableError(e.message);}
+  }
+  $('phone-worker').onchange=()=>{
+    $('phone-folder').value=$('phone-provider').value='';
+    phoneChoices();
+  };
+  $('phone-project').onchange=()=>{
+    $('phone-worker').value='';phoneChoices();
+    $('phone-mode').value='read-only';
+    phoneText.value='';phoneStatus.textContent='';$('phone-result').hidden=true;stopDictation();
+  };
+  function stopDictation(){
+    const old=recording;recording=null;
+    $('phone-mic').textContent='음성 입력';
+    if(old)old.abort();
+  }
+  const Recognition=window.SpeechRecognition||window.webkitSpeechRecognition;
+  $('phone-mic').hidden=!Recognition;
+  $('phone-mic').onclick=()=>{
+    if(recording){stopDictation();return;}
+    const rec=new Recognition();recording=rec;
+    rec.lang='ko-KR';rec.continuous=false;rec.interimResults=false;
+    rec.onresult=e=>{
+      if(recording!==rec||activeView!=='mobile')return;
+      const text=e.results[0][0].transcript;
+      phoneText.value=(phoneText.value+' '+text).trim();phoneText.focus();
+      phoneStatus.textContent='입력한 문장과 작업 대상을 확인하세요.';
+    };
+    rec.onerror=()=>{if(recording===rec)phoneStatus.textContent='키보드의 마이크로 입력해 주세요.';};
+    rec.onend=()=>{if(recording===rec){recording=null;$('phone-mic').textContent='음성 입력';}};
+    try{rec.start();$('phone-mic').textContent='듣기 중지';}
+    catch{stopDictation();phoneStatus.textContent='키보드의 마이크로 입력해 주세요.';}
+  };
+  $('phone-result').onclick=()=>{if(lastRoom){switchView('rooms');openRoom(lastRoom);}};
+  phoneForm.onsubmit=async e=>{
+    e.preventDefault();
+    if(phonePending)return;
+    stopDictation();
+    const data=Object.fromEntries(new FormData(phoneForm));
+    data.prompt=data.prompt.trim();
+    if(!data.prompt||!phoneForm.reportValidity())return;
+    const signature=JSON.stringify(data);
+    if(!confirm([data.project_id,data.fleet_device_id,data.workspace_path,data.target_provider,
+      $('phone-mode').selectedOptions[0].text,data.prompt,'이 PC에서만 실행할까요?'].join('\n')))return;
+    if(phoneRequest?.signature!==signature)phoneRequest={signature,id:crypto.randomUUID()};
+    phonePending=true;
+    for(const el of phoneForm.elements)el.disabled=true;
+    try{
+      const r=await api('/v2/rooms/api/mobile',{method:'POST',body:{...data,confirm:true,idempotency_key:phoneRequest.id}});
+      phoneRequest=null;lastRoom=r.room_id;
+      phoneText.value='';$('phone-mode').value='read-only';
+      $('phone-result').hidden=false;
+      phoneStatus.textContent='작업 접수 · '+r.fleet_device_id;
+      await loadRooms();
+      if(activeView==='mobile'){switchView('rooms');await openRoom(r.room_id);}
+    }catch(e){phoneStatus.textContent=readableError(e.message);}
+    finally{phonePending=false;for(const el of phoneForm.elements)el.disabled=false;}
+  };
+
   // Event wiring
   document.querySelector('.main-nav').addEventListener('click', ev => {
     const b = ev.target.closest('[data-view]');
@@ -598,6 +697,12 @@
     ev.preventDefault();
     if (!current || busy) return;
     const form = ev.target, id = current.room_id, path = '/v2/rooms/api/rooms/' + id, body = Object.fromEntries(new FormData(form).entries());
+    if (form.id === 'ask-form' && current.mobile_worker) {
+      switchView('mobile');
+      $('phone-text').value=body.body||'';
+      notice('PC와 폴더를 다시 확인하고 휴대폰 명령에서 실행하세요.');
+      return;
+    }
     if (form.id === 'ask-form') {
       // Auto-select mentioned participant if user typed @name
       const mentions = extractMentions(body.body);
@@ -727,6 +832,7 @@
     }
   });
 
+  if(location.hash==='#mobile')switchView('mobile');
   loadProviders();
   loadRooms().catch(e => notice(readableError(e.message), true));
   setInterval(loadProviders, 20000);
