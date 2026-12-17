@@ -7,10 +7,10 @@
  * work, read versioned artifacts, and keep ProjectMemory automatically synchronized
  * with zero manual copy-paste by the user.
  */
-import {normalizeProvider, ROOM_PROVIDERS, TASK_KINDS} from './agent-rooms.mjs';
+import {normalizeProvider, ROOM_PROVIDERS, TASK_KINDS, MAX_MESSAGE_CHARS, MAX_TASK_PROMPT_CHARS} from './agent-rooms.mjs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const TARGET_ENUM = ['claude-code', 'codex', 'antigravity', 'gemini', 'chatgpt-web', 'claude-web', 'mcp-external', 'auto'];
+const TARGET_ENUM = ['claude-code', 'codex', 'antigravity', 'gemini', 'ollama-local', 'chatgpt-web', 'claude-web', 'gemini-web', 'mcp-external', 'auto'];
 
 export function roomToolDefinitions() {
   const defs = [
@@ -43,18 +43,21 @@ export function roomToolDefinitions() {
           properties: {
             target_provider: {type: 'string', enum: TARGET_ENUM, description: 'Target AI provider to execute this task (gemini maps to antigravity).'},
             title: {type: 'string', maxLength: 160, description: 'Short task title.'},
-            prompt: {type: 'string', maxLength: 12000, description: 'Complete directive/instructions for the target AI.'},
+            prompt: {type: 'string', maxLength: MAX_TASK_PROMPT_CHARS, description: 'Complete directive/instructions for the target AI.'},
             kind: {type: 'string', enum: TASK_KINDS, description: 'Task kind: research, implement, review, aggregate, or custom.'},
             room_id: {type: 'string', description: 'Optional existing room UUID. If omitted, reuses or creates the active room for this project.'},
             project_id: {type: 'string', description: 'Optional project ID (restricted to authenticated project when using collaboration MCP).'},
             room_name: {type: 'string', maxLength: 120},
             room_goal: {type: 'string', maxLength: 4000},
             workspace_path: {type: 'string', maxLength: 500, description: 'Optional project workspace folder name or path hint on the local PC.'},
+            fleet_device_id: {type: 'string', maxLength: 80, description: 'Optional target registered Windows/Mac device or bridge worker ID.'},
             role: {type: 'string', enum: ['coordinator', 'researcher', 'implementer', 'reviewer', 'specialist']},
             model: {type: 'string', maxLength: 100},
             sandbox: {type: 'string', enum: ['read-only', 'workspace-write']},
+            timeout_ms: {type: 'integer', minimum: 15000, maximum: 600000, description: 'Optional execution timeout in milliseconds (15s-600s).'},
             wave: {type: 'integer', minimum: 1, maximum: 20},
             depends_on: {type: 'array', items: {type: 'string'}, maxItems: 16},
+            idempotency_key: {type: 'string', maxLength: 120},
             wait_seconds: {type: 'integer', minimum: 0, maximum: 20, description: 'Optional seconds (0-20) to wait for immediate result.'},
           },
           required: ['target_provider', 'title', 'prompt'],
@@ -75,9 +78,11 @@ export function roomToolDefinitions() {
             project_id: {type: 'string'},
             to_provider: {type: 'string', enum: TARGET_ENUM, description: 'Target AI provider (optional for broadcast).'},
             kind: {type: 'string', enum: ['chat', 'question', 'answer', 'share_result']},
-            body: {type: 'string', maxLength: 16000},
+            body: {type: 'string', maxLength: MAX_MESSAGE_CHARS},
             task_id: {type: 'string'},
             expect_reply: {type: 'boolean', description: 'If true and to_provider is a local AI, queues an automatic reply task for that AI.'},
+            idempotency_key: {type: 'string', maxLength: 120},
+            auto_hop_depth: {type: 'integer', minimum: 0, maximum: 5},
             wait_seconds: {type: 'integer', minimum: 0, maximum: 20},
           },
           required: ['body'],
@@ -163,6 +168,64 @@ export function roomToolDefinitions() {
         annotations: {readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false},
       },
     },
+    {
+      permission: 'append',
+      tool: {
+        name: 'rian_v2_room_join_invite',
+        description: 'Join an Agent Room once from an existing AI conversation using a room-scoped non-secret invitation code (RIAN-XXXX-XXXX-XXXX). Grants least-privilege room collaboration only (no PC execution, file, GPU, or transfer privileges).',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            invite_code: {type: 'string', maxLength: 40, description: 'Room-scoped invitation code (RIAN-XXXX-XXXX-XXXX).'},
+            room_id: {type: 'string', description: 'Expected room UUID to prevent cross-room joins.'},
+            external_session_label: {type: 'string', maxLength: 120, description: 'Optional distinct label for this external conversation session.'},
+            display_name: {type: 'string', maxLength: 80},
+          },
+          required: ['invite_code'],
+          additionalProperties: false,
+        },
+        annotations: {readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false},
+      },
+    },
+    {
+      permission: 'read',
+      tool: {
+        name: 'rian_v2_room_inbox',
+        description: 'Cursor-based full-text reader for shared room prompts, AI answers, cross-reviews, and artifact references after a sequence number (after_seq). Preserves complete responses without truncation.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            room_id: {type: 'string'},
+            after_seq: {type: 'integer', minimum: 0},
+            limit: {type: 'integer', minimum: 1, maximum: 100},
+          },
+          required: ['room_id'],
+          additionalProperties: false,
+        },
+        annotations: {readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false},
+      },
+    },
+    {
+      permission: 'append',
+      tool: {
+        name: 'rian_v2_room_coordinate',
+        description: 'Invoke the room Coordinator AI workflow: decompose a user directive into Wave 1 parallel subtasks across connected AIs, Wave 2 cross-review, and Wave 3 final synthesis with duplicate and loop protection.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            room_id: {type: 'string'},
+            prompt: {type: 'string', maxLength: MAX_TASK_PROMPT_CHARS},
+            include_review: {type: 'boolean'},
+            auto_aggregate: {type: 'boolean'},
+            fleet_device_id: {type: 'string', maxLength: 80},
+            idempotency_key: {type: 'string', maxLength: 120},
+          },
+          required: ['room_id', 'prompt'],
+          additionalProperties: false,
+        },
+        annotations: {readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false},
+      },
+    },
   ];
   return defs;
 }
@@ -208,7 +271,9 @@ function summarizeRoomForMcp(room, {bridges, publicOrigin}) {
       worker_id: b.worker_id,
       hostname: b.hostname,
       age_seconds: b.age_seconds,
-      ready_providers: Object.entries(b.providers || {}).filter(([, v]) => v?.authOk).map(([k]) => k),
+      workspace_hints: b.workspace_hints || [],
+      ready_providers: Object.entries(b.providers || {}).filter(([, v]) => v?.authOk && v?.executable_verified !== false).map(([k]) => k),
+      provider_versions: Object.fromEntries(Object.entries(b.providers || {}).filter(([, v]) => v?.installed).map(([k, v]) => [k, v.version || ''])),
     })),
     participants: room.participants.map(p => ({
       participant_id: p.participant_id,
@@ -233,7 +298,11 @@ function summarizeRoomForMcp(room, {bridges, publicOrigin}) {
       error_code: t.error_code,
       error_detail: t.error_detail,
       result_summary: t.result?.summary || null,
-      result_text: t.result?.text ? String(t.result.text).slice(0, 6000) : null,
+      result_text: t.result?.text ? String(t.result.text) : null,
+      result_full_length: t.result?.fullLength || (t.result?.text ? String(t.result.text).length : 0),
+      fleet_device_id: t.fleet_device_id || null,
+      sandbox: t.sandbox || null,
+      workspace_path: t.workspace_path || null,
       artifact_key: t.result?.artifactKey || null,
       artifact_version: t.result?.artifactVersion || null,
       finished_at: t.finished_at,
@@ -367,11 +436,12 @@ export async function callRoomTool({
       : null;
 
     const targetRole = args.role || (kind === 'research' ? 'researcher' : kind === 'implement' ? 'implementer' : kind === 'review' ? 'reviewer' : 'specialist');
+    const requestedSandbox = args.sandbox || (kind === 'implement' ? 'workspace-write' : 'read-only');
     const targetP = rooms.findOrInviteParticipant(actor, room.room_id, {
       provider: targetProv,
       role: targetRole,
       model: args.model || '',
-      sandbox: args.sandbox || (kind === 'implement' ? 'workspace-write' : 'read-only'),
+      sandbox: requestedSandbox,
     });
 
     const task = rooms.createTask(actor, room.room_id, {
@@ -381,6 +451,11 @@ export async function callRoomTool({
       assigneeId: targetP.participant_id,
       dependsOn: args.depends_on || [],
       wave: args.wave || 1,
+      fleetDeviceId: args.fleet_device_id || null,
+      sandbox: requestedSandbox,
+      workspacePath: args.workspace_path || null,
+      timeoutMs: args.timeout_ms || null,
+      idempotencyKey: args.idempotency_key || null,
     });
 
     rooms.postMessage(actor, room.room_id, {
@@ -388,8 +463,9 @@ export async function callRoomTool({
       toId: targetP.participant_id,
       kind: 'assignment',
       taskId: task.task_id,
-      body: `[직접 지시 -> ${targetP.display_name}] ${args.title}\n${args.prompt.slice(0, 1200)}`,
+      body: `[직접 지시 -> ${targetP.display_name}] ${args.title}\n${args.prompt}`,
       recordMemory: true,
+      idempotencyKey: args.idempotency_key ? `${args.idempotency_key}:msg` : null,
     });
 
     if (args.wait_seconds) {
@@ -410,7 +486,7 @@ export async function callRoomTool({
       progress_stage: freshTask.progress_stage,
       local_bridge_online: bridgeOnline,
       result_summary: freshTask.result?.summary || null,
-      result_text: freshTask.result?.text ? String(freshTask.result.text).slice(0, 8000) : null,
+      result_text: freshTask.result?.text ? String(freshTask.result.text) : null,
       artifact_key: freshTask.result?.artifactKey || null,
       artifact_version: freshTask.result?.artifactVersion || null,
       memory_head_revision: fresh.memory_head_revision,
@@ -443,6 +519,7 @@ export async function callRoomTool({
       targetP = rooms.findOrInviteParticipant(actor, room.room_id, {provider: tp, role: 'specialist'});
     }
     const kind = args.kind || (args.expect_reply ? 'question' : 'chat');
+    const hopDepth = Number.isInteger(args.auto_hop_depth) ? args.auto_hop_depth : 0;
     const msg = rooms.postMessage(actor, room.room_id, {
       fromId: callerP ? callerP.participant_id : `${callerNorm}:${callerClientId}`,
       toId: targetP ? targetP.participant_id : null,
@@ -450,16 +527,19 @@ export async function callRoomTool({
       taskId: args.task_id || null,
       body: args.body,
       recordMemory: true,
+      idempotencyKey: args.idempotency_key || null,
+      autoHopDepth: hopDepth,
     });
 
     let replyTask = null;
-    if ((args.expect_reply === true || kind === 'question') && targetP && ['claude-code', 'codex', 'antigravity'].includes(targetP.provider)) {
+    if (!msg.deduplicated && (args.expect_reply === true || kind === 'question') && targetP && ['claude-code', 'codex', 'antigravity', 'ollama-local'].includes(targetP.provider) && !targetP.capabilities?.includes('room-collab-only')) {
       replyTask = rooms.createTask(actor, room.room_id, {
         title: `[질문 응답] ${args.body.slice(0, 80)}`,
         kind: 'research',
         prompt: `${callerNorm} AI가 보낸 질문/요청에 근거를 바탕으로 간결하고 정확하게 답변하세요:\n\n${args.body}`,
         assigneeId: targetP.participant_id,
         wave: 1,
+        idempotencyKey: args.idempotency_key ? `${args.idempotency_key}:reply` : null,
       });
       if (args.wait_seconds) {
         await waitForTaskUpdate(rooms, actor, room.room_id, replyTask.task_id, args.wait_seconds);
@@ -474,7 +554,7 @@ export async function callRoomTool({
         task_id: freshReply.task_id,
         target_provider: targetP.provider,
         state: freshReply.state,
-        reply_text: freshReply.result?.text ? String(freshReply.result.text).slice(0, 8000) : null,
+        reply_text: freshReply.result?.text ? String(freshReply.result.text) : null,
       } : null,
       memory_head_revision: fresh.memory_head_revision,
     };
@@ -538,10 +618,48 @@ export async function callRoomTool({
       task_id: task.task_id,
       coordinator_provider: targetProv,
       state: freshTask.state,
-      result_text: freshTask.result?.text ? String(freshTask.result.text).slice(0, 8000) : null,
+      result_text: freshTask.result?.text ? String(freshTask.result.text) : null,
       artifact_key: freshTask.result?.artifactKey || null,
       artifact_version: freshTask.result?.artifactVersion || null,
     };
+  }
+
+  if (name === 'rian_v2_room_join_invite') {
+    const joined = rooms.joinByInvite(actor, {
+      inviteCode: args.invite_code,
+      roomId: args.room_id || null,
+      externalSessionLabel: args.external_session_label || `${callerNorm}:${callerClientId}`,
+      displayName: args.display_name || null,
+    });
+    if (scopedProjectId && joined.project_id !== scopedProjectId) throw Error('PROJECT_SCOPE_MISMATCH');
+    return joined;
+  }
+
+  if (name === 'rian_v2_room_inbox') {
+    const room = rooms.getRoom(actor, args.room_id, {includeArtifactContent: false});
+    assertRoomScope(room, scopedProjectId);
+    const pMap = new Map(room.participants.map(p => [p.participant_id, `${p.display_name} (${p.provider}/${p.role})`]));
+    const inbox = rooms.listMessages(actor, room.room_id, {afterSeq: Number(args.after_seq || 0), limit: Number(args.limit || 50)});
+    return {
+      ...inbox,
+      messages: inbox.messages.map(m => ({
+        ...m,
+        from_label: pMap.get(m.from_id) || m.from_id,
+        to_label: m.to_id ? (pMap.get(m.to_id) || m.to_id) : null,
+      })),
+    };
+  }
+
+  if (name === 'rian_v2_room_coordinate') {
+    const room = rooms.getRoom(actor, args.room_id, {includeArtifactContent: false});
+    assertRoomScope(room, scopedProjectId);
+    return rooms.coordinateRequest(actor, room.room_id, {
+      prompt: args.prompt,
+      includeReview: args.include_review !== false,
+      autoAggregate: args.auto_aggregate !== false,
+      fleetDeviceId: args.fleet_device_id || null,
+      idempotencyKey: args.idempotency_key || null,
+    });
   }
 
   throw Error('UNKNOWN_TOOL');

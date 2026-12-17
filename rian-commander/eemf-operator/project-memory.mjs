@@ -176,6 +176,12 @@ export class ProjectMemory {
     check(client,'ACCESS_DENIED');
     return this.webClient(client.redirectUri);
   }
+  webClientStatus(id, redirect) {
+    const byRedirect = this.#web.get(redirect);
+    if (!byRedirect) return 'unknown';
+    if (byRedirect.id === id) return this.#grant(id).expires > this.#now() ? 'active' : 'expired';
+    return /^[a-f0-9]{64}$/.test(id) ? 'stale_client' : 'unknown';
+  }
   setGrant(actor,id,approvalHash) {
     return this.#store.transaction(() => {
       const client = this.#client(actor,id);

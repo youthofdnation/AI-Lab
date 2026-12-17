@@ -8,10 +8,11 @@
  * Claude web, and external MCP clients.
  */
 import {spawn, execFileSync} from 'node:child_process';
-import {existsSync, readdirSync, readFileSync, rmSync, mkdtempSync} from 'node:fs';
+import {existsSync, readdirSync, readFileSync, rmSync, mkdtempSync, writeFileSync} from 'node:fs';
 import {homedir, tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {classifyProviderError} from './agent-rooms.mjs';
+import {sessionArgs,validateSessionSpec} from './agent-room-sessions.mjs';
 
 const PAID_API_ENV_KEYS = [
   'ANTHROPIC_API_KEY',
@@ -25,6 +26,7 @@ function subscriptionEnv(baseEnv = process.env) {
   for (const key of PAID_API_ENV_KEYS) {
     delete env[key];
   }
+  for(const key of Object.keys(env))if(key.startsWith('RIAN_ROOMS_'))delete env[key];
   return env;
 }
 
@@ -42,13 +44,29 @@ function killProcessTree(child) {
   }
 }
 
+function isWindowsScript(cmd) {
+  return process.platform === 'win32' && /\.(cmd|bat)$/i.test(String(cmd || ''));
+}
+
+function classifyBinarySource(binary) {
+  if (!binary) return 'missing';
+  const low = String(binary).toLowerCase();
+  if (low.includes('windowsapps')) return 'windows-store-appx';
+  if (low.includes('.vscode')) return 'vscode-extension';
+  if (low.includes('\\npm\\') || low.includes('/npm/')) return 'npm-global';
+  if (low.includes('/homebrew/') || low.includes('/usr/local/')) return 'homebrew-or-usr-local';
+  return 'local-binary';
+}
+
 function findInPath(names) {
   const cmd = process.platform === 'win32' ? 'where' : 'which';
   for (const name of names) {
     try {
-      const out = execFileSync(cmd, [name], {encoding: 'utf8', timeout: 4000, stdio: ['ignore', 'pipe', 'ignore']});
-      const first = out.split(/\r?\n/).map(s => s.trim()).find(Boolean);
-      if (first && existsSync(first)) return first;
+      const out = execFileSync(cmd, [name], {encoding: 'utf8', timeout: 4000, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true});
+      const candidates = out.split(/\r?\n/).map(s => s.trim()).filter(s => s && existsSync(s));
+      // On Windows prefer .exe over .cmd/.bat shims when both exist
+      const preferred = candidates.find(c => /\.exe$/i.test(c)) || candidates[0];
+      if (preferred) return preferred;
     } catch { /* try next */ }
   }
   return null;
@@ -91,28 +109,55 @@ function findWindowsAppxBinary(packageName, relativePath) {
 export function discoverCliBinaries() {
   const home = homedir();
   const isWin = process.platform === 'win32';
+  const appData = process.env.APPDATA || join(home, 'AppData', 'Roaming');
+  const localAppData = process.env.LOCALAPPDATA || join(home, 'AppData', 'Local');
 
   const claude =
     findInPath(isWin ? ['claude.exe', 'claude.cmd', 'claude'] : ['claude']) ||
     findNewestVscodeExtensionBinary('anthropic.claude-code-', isWin ? ['resources', 'native-binary', 'claude.exe'] : ['resources', 'native-binary', 'claude']) ||
-    (isWin ? [join(home, '.local', 'bin', 'claude.exe'), join(home, 'AppData', 'Local', 'Programs', 'claude', 'claude.exe')].find(existsSync) : null) ||
+    (isWin
+      ? [
+          join(home, '.local', 'bin', 'claude.exe'),
+          join(localAppData, 'Programs', 'claude', 'claude.exe'),
+          join(appData, 'npm', 'claude.cmd'),
+        ].find(existsSync)
+      : ['/opt/homebrew/bin/claude', '/usr/local/bin/claude', join(home, '.local', 'bin', 'claude')].find(existsSync)) ||
     null;
 
   const codex =
     findWindowsAppxBinary('OpenAI.Codex', ['app', 'resources', 'codex.exe']) ||
     findInPath(isWin ? ['codex.exe', 'codex.cmd', 'codex'] : ['codex']) ||
     findNewestVscodeExtensionBinary('openai.chatgpt-', isWin ? ['bin', 'windows-x86_64', 'codex.exe'] : ['bin', 'codex']) ||
+    (isWin
+      ? [
+          join(appData, 'npm', 'codex.cmd'),
+          join(home, '.local', 'bin', 'codex.exe'),
+        ].find(existsSync)
+      : ['/opt/homebrew/bin/codex', '/usr/local/bin/codex', join(home, '.local', 'bin', 'codex')].find(existsSync)) ||
     null;
 
   const agy =
-    findInPath(isWin ? ['agy.exe', 'agy'] : ['agy']) ||
-    (isWin ? [join(home, 'AppData', 'Local', 'agy', 'bin', 'agy.exe')].find(existsSync) : null) ||
+    findInPath(isWin ? ['agy.exe', 'agy.cmd', 'agy'] : ['agy']) ||
+    (isWin
+      ? [
+          join(localAppData, 'agy', 'bin', 'agy.exe'),
+          join(localAppData, 'Programs', 'antigravity', 'bin', 'agy.exe'),
+        ].find(existsSync)
+      : ['/opt/homebrew/bin/agy', '/usr/local/bin/agy', join(home, '.local', 'bin', 'agy')].find(existsSync)) ||
+    null;
+
+  const ollama =
+    findInPath(isWin ? ['ollama.exe', 'ollama'] : ['ollama']) ||
+    (isWin
+      ? [join(localAppData, 'Programs', 'Ollama', 'ollama.exe')].find(existsSync)
+      : ['/opt/homebrew/bin/ollama', '/usr/local/bin/ollama'].find(existsSync)) ||
     null;
 
   return {
     'claude-code': claude,
     'codex': codex,
     'antigravity': agy,
+    'ollama-local': ollama,
   };
 }
 
@@ -130,6 +175,7 @@ function runSubprocess({command, args, cwd, stdinText, timeoutMs = 180_000, sign
       env: subscriptionEnv(),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      shell: isWindowsScript(command),
     });
 
     const finish = (exitCode, spawnError = null) => {
@@ -137,9 +183,10 @@ function runSubprocess({command, args, cwd, stdinText, timeoutMs = 180_000, sign
       settled = true;
       if (timer) clearTimeout(timer);
       if (signal && onAbort) signal.removeEventListener('abort', onAbort);
-      if (spawnError) stderr += `\n${spawnError.message}`;
+      if (spawnError) stderr += `\n${spawnError.code ? `[${spawnError.code}] ` : ''}${spawnError.message}`;
       resolve({
         exitCode: typeof exitCode === 'number' ? exitCode : 1,
+        spawnErrorCode: spawnError?.code || null,
         stdout,
         stderr,
         timedOut,
@@ -189,7 +236,7 @@ function runSubprocess({command, args, cwd, stdinText, timeoutMs = 180_000, sign
 }
 
 function probeBinaryVersion(binary, args = ['--version']) {
-  if (!binary) return {installed: false, version: null, error: 'CLI_UNAVAILABLE'};
+  if (!binary || !existsSync(binary)) return {installed: false, version: null, error: 'CLI_UNAVAILABLE'};
   try {
     const out = execFileSync(binary, args, {
       encoding: 'utf8',
@@ -197,6 +244,7 @@ function probeBinaryVersion(binary, args = ['--version']) {
       env: subscriptionEnv(),
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
+      shell: isWindowsScript(binary),
     }).trim();
     return {installed: true, version: out.split(/\r?\n/)[0].slice(0, 80), error: null};
   } catch (err) {
@@ -207,22 +255,33 @@ function probeBinaryVersion(binary, args = ['--version']) {
 export class ClaudeCodeAdapter {
   constructor({binary = null} = {}) {
     this.provider = 'claude-code';
-    this.binary = binary || discoverCliBinaries()['claude-code'];
+    this.fixedBinary = binary || null;
+    this.binary = this.fixedBinary || discoverCliBinaries()['claude-code'];
+  }
+
+  resolveBinary(forceRefresh = false) {
+    if (this.fixedBinary) return this.fixedBinary;
+    if (forceRefresh || !this.binary || !existsSync(this.binary)) {
+      this.binary = discoverCliBinaries()['claude-code'];
+    }
+    return this.binary;
   }
 
   probe() {
-    const base = probeBinaryVersion(this.binary, ['--version']);
+    const bin = this.resolveBinary(true);
+    const base = probeBinaryVersion(bin, ['--version']);
     if (!base.installed) {
-      return {provider: this.provider, installed: false, binary: this.binary, authOk: false, healthCode: 'CLI_UNAVAILABLE', message: base.error};
+      return {provider: this.provider, installed: false, executableVerified: false, binarySource: classifyBinarySource(bin), binary: bin, authOk: false, healthCode: 'CLI_UNAVAILABLE', message: base.error};
     }
     let raw = '';
     try {
-      raw = execFileSync(this.binary, ['auth', 'status'], {
+      raw = execFileSync(bin, ['auth', 'status'], {
         encoding: 'utf8',
         timeout: 10_000,
         env: subscriptionEnv(),
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
+        shell: isWindowsScript(bin),
       });
     } catch (err) {
       raw = String(err?.stdout || '');
@@ -230,7 +289,9 @@ export class ClaudeCodeAdapter {
         return {
           provider: this.provider,
           installed: true,
-          binary: this.binary,
+          executableVerified: false,
+          binarySource: classifyBinarySource(bin),
+          binary: bin,
           version: base.version,
           authOk: false,
           healthCode: 'AUTH_ERROR',
@@ -246,7 +307,9 @@ export class ClaudeCodeAdapter {
       return {
         provider: this.provider,
         installed: true,
-        binary: this.binary,
+        executableVerified: ok,
+        binarySource: classifyBinarySource(bin),
+        binary: bin,
         version: base.version,
         authOk: ok,
         subscriptionMode: parsed.subscriptionType || parsed.authMethod || 'subscription',
@@ -262,7 +325,9 @@ export class ClaudeCodeAdapter {
       return {
         provider: this.provider,
         installed: true,
-        binary: this.binary,
+        executableVerified: false,
+        binarySource: classifyBinarySource(bin),
+        binary: bin,
         version: base.version,
         authOk: false,
         healthCode: 'AUTH_ERROR',
@@ -271,24 +336,28 @@ export class ClaudeCodeAdapter {
     }
   }
 
-  async execute({prompt, cwd, model = '', effort = '', sandbox = 'read-only', timeoutMs = 180_000, signal = null, onProgress = null}) {
-    if (!this.binary || !existsSync(this.binary)) {
-      const err = classifyProviderError({exitCode: 127, stderr: 'CLI_UNAVAILABLE'});
+  async execute({prompt, cwd, model = '', effort = '', sandbox = 'read-only', timeoutMs = 240_000, signal = null, onProgress = null, session = null}) {
+    const bin = this.resolveBinary(false);
+    if (!bin || !existsSync(bin)) {
+      const err = classifyProviderError({exitCode: 127, spawnErrorCode: 'ENOENT', stderr: 'CLI_UNAVAILABLE: claude binary missing'});
       return {ok: false, provider: this.provider, model: model || null, text: '', durationMs: 0, error: err};
     }
-    const args = ['-p', '--output-format', 'json', '--no-session-persistence'];
-    if (model) args.push('--model', model);
-    if (effort) args.push('--effort', effort);
-    if (sandbox === 'workspace-write') {
-      args.push('--permission-mode', 'acceptEdits');
-    } else {
-      args.push('--permission-mode', 'plan', '--tools', 'Read,Glob,Grep');
+    validateSessionSpec(session,sandbox);
+    const args = session?sessionArgs(this.provider,session,{cwd,model,effort}):['-p', '--output-format', 'json', '--no-session-persistence'];
+    if(!session){
+      if (model) args.push('--model', model);
+      if (effort) args.push('--effort', effort);
+      if (sandbox === 'workspace-write') {
+        args.push('--permission-mode', 'acceptEdits', '--allowedTools', 'Read,Glob,Grep,Edit,Write,Bash');
+      } else {
+        args.push('--permission-mode', 'plan', '--tools', 'Read,Glob,Grep');
+      }
+      if (cwd) args.push('--add-dir', cwd);
     }
-    if (cwd) args.push('--add-dir', cwd);
 
-    if (onProgress) onProgress({pct: 15, stage: 'CLAUDE_CODE_RUNNING'});
+    if (onProgress) onProgress({pct: 15, stage: sandbox === 'workspace-write' ? 'CLAUDE_CODE_WRITE_RUNNING' : 'CLAUDE_CODE_RUNNING'});
     const res = await runSubprocess({
-      command: this.binary,
+      command: bin,
       args,
       cwd: cwd || process.cwd(),
       stdinText: prompt,
@@ -310,6 +379,7 @@ export class ClaudeCodeAdapter {
     if (isError) {
       const err = classifyProviderError({
         exitCode: res.exitCode || 1,
+        spawnErrorCode: res.spawnErrorCode,
         stderr: res.stderr,
         stdout: typeof text === 'string' ? text : res.stdout,
         timedOut: res.timedOut,
@@ -341,32 +411,41 @@ export class ClaudeCodeAdapter {
 export class CodexAdapter {
   constructor({binary = null} = {}) {
     this.provider = 'codex';
-    this.binary = binary || discoverCliBinaries()['codex'];
+    this.fixedBinary = binary || null;
+    this.binary = this.fixedBinary || discoverCliBinaries()['codex'];
+  }
+
+  resolveBinary(forceRefresh = false) {
+    if (this.fixedBinary) return this.fixedBinary;
+    if (forceRefresh || !this.binary || !existsSync(this.binary)) {
+      this.binary = discoverCliBinaries()['codex'];
+    }
+    return this.binary;
   }
 
   probe() {
-    const base = probeBinaryVersion(this.binary, ['--version']);
+    const bin = this.resolveBinary(true);
+    const base = probeBinaryVersion(bin, ['--version']);
     if (!base.installed) {
-      return {provider: this.provider, installed: false, binary: this.binary, authOk: false, healthCode: 'CLI_UNAVAILABLE', message: base.error};
+      return {provider: this.provider, installed: false, executableVerified: false, binarySource: classifyBinarySource(bin), binary: bin, authOk: false, healthCode: 'CLI_UNAVAILABLE', message: base.error};
     }
     try {
-      const res = spawn(this.binary, ['login', 'status'], {env: subscriptionEnv(), windowsHide: true});
-      res.kill();
-    } catch { /* sync check below */ }
-    try {
       // codex login status writes "Logged in using ChatGPT" to stderr or stdout with exit 0
-      const out = execFileSync(this.binary, ['login', 'status'], {
+      const out = execFileSync(bin, ['login', 'status'], {
         encoding: 'utf8',
         timeout: 10_000,
         env: subscriptionEnv(),
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
+        shell: isWindowsScript(bin),
       });
-      const ok = /logged in/i.test(out) || true;
+      const ok = !/not logged in|login required/i.test(out);
       return {
         provider: this.provider,
         installed: true,
-        binary: this.binary,
+        executableVerified: ok,
+        binarySource: classifyBinarySource(bin),
+        binary: bin,
         version: base.version,
         authOk: ok,
         subscriptionMode: 'chatgpt',
@@ -375,11 +454,13 @@ export class CodexAdapter {
       };
     } catch (err) {
       const combined = `${err?.stdout || ''}\n${err?.stderr || ''}`;
-      if (/logged in/i.test(combined)) {
+      if (/logged in/i.test(combined) && !/not logged in/i.test(combined)) {
         return {
           provider: this.provider,
           installed: true,
-          binary: this.binary,
+          executableVerified: true,
+          binarySource: classifyBinarySource(bin),
+          binary: bin,
           version: base.version,
           authOk: true,
           subscriptionMode: 'chatgpt',
@@ -390,7 +471,9 @@ export class CodexAdapter {
       return {
         provider: this.provider,
         installed: true,
-        binary: this.binary,
+        executableVerified: false,
+        binarySource: classifyBinarySource(bin),
+        binary: bin,
         version: base.version,
         authOk: false,
         healthCode: 'AUTH_ERROR',
@@ -399,27 +482,31 @@ export class CodexAdapter {
     }
   }
 
-  async execute({prompt, cwd, model = '', sandbox = 'read-only', timeoutMs = 180_000, signal = null, onProgress = null}) {
-    if (!this.binary || !existsSync(this.binary)) {
-      const err = classifyProviderError({exitCode: 127, stderr: 'CLI_UNAVAILABLE'});
+  async execute({prompt, cwd, model = '', sandbox = 'read-only', timeoutMs = 240_000, signal = null, onProgress = null, session = null}) {
+    const bin = this.resolveBinary(false);
+    if (!bin || !existsSync(bin)) {
+      const err = classifyProviderError({exitCode: 127, spawnErrorCode: 'ENOENT', stderr: 'CLI_UNAVAILABLE: codex binary missing'});
       return {ok: false, provider: this.provider, model: model || null, text: '', durationMs: 0, error: err};
     }
+    validateSessionSpec(session,sandbox);
     const tmpDir = mkdtempSync(join(tmpdir(), 'rian-codex-room-'));
     const outFile = join(tmpDir, 'last-message.txt');
-    const args = ['exec', '--json', '--sandbox', sandbox === 'workspace-write' ? 'workspace-write' : 'read-only', '-c', 'approval_policy="never"', '--skip-git-repo-check', '--ephemeral', '-o', outFile];
-    if (cwd) args.push('-C', cwd);
-    if (model) args.push('-m', model);
-    args.push('-');
+    const args = session?sessionArgs(this.provider,session,{cwd,model,outFile}):['exec', '--json', '--sandbox', sandbox === 'workspace-write' ? 'workspace-write' : 'read-only', '-c', 'approval_policy="never"', '--skip-git-repo-check', '--ephemeral', '-o', outFile];
+    if(!session){
+      if (cwd) args.push('-C', cwd);
+      if (model) args.push('-m', model);
+      args.push('-');
+    }
 
     let threadId = null;
     let lastAgentText = '';
     let usage = null;
     let eventCount = 0;
 
-    if (onProgress) onProgress({pct: 15, stage: 'CODEX_RUNNING'});
+    if (onProgress) onProgress({pct: 15, stage: sandbox === 'workspace-write' ? 'CODEX_WRITE_RUNNING' : 'CODEX_RUNNING'});
     try {
       const res = await runSubprocess({
-        command: this.binary,
+        command: bin,
         args,
         cwd: cwd || process.cwd(),
         stdinText: prompt,
@@ -451,8 +538,8 @@ export class CodexAdapter {
       if (existsSync(outFile)) {
         try { fileText = readFileSync(outFile, 'utf8').trim(); } catch {}
       }
-      // Also parse complete stdout JSONL in case chunk boundaries split a line
-      if (!fileText && !lastAgentText) {
+      // Session identity must be parsed from complete JSONL even when output-file exists.
+      {
         for (const line of res.stdout.split(/\r?\n/)) {
           const t = line.trim();
           if (!t.startsWith('{')) continue;
@@ -469,6 +556,7 @@ export class CodexAdapter {
       if (res.exitCode !== 0 || res.timedOut || res.aborted || !finalText) {
         const err = classifyProviderError({
           exitCode: res.exitCode || 1,
+          spawnErrorCode: res.spawnErrorCode,
           stderr: res.stderr,
           stdout: res.stdout,
           timedOut: res.timedOut,
@@ -503,28 +591,41 @@ export class CodexAdapter {
 export class AntigravityAdapter {
   constructor({binary = null} = {}) {
     this.provider = 'antigravity';
-    this.binary = binary || discoverCliBinaries()['antigravity'];
+    this.fixedBinary = binary || null;
+    this.binary = this.fixedBinary || discoverCliBinaries()['antigravity'];
+  }
+
+  resolveBinary(forceRefresh = false) {
+    if (this.fixedBinary) return this.fixedBinary;
+    if (forceRefresh || !this.binary || !existsSync(this.binary)) {
+      this.binary = discoverCliBinaries()['antigravity'];
+    }
+    return this.binary;
   }
 
   probe() {
-    const base = probeBinaryVersion(this.binary, ['--version']);
+    const bin = this.resolveBinary(true);
+    const base = probeBinaryVersion(bin, ['--version']);
     if (!base.installed) {
-      return {provider: this.provider, installed: false, binary: this.binary, authOk: false, healthCode: 'CLI_UNAVAILABLE', message: base.error};
+      return {provider: this.provider, installed: false, executableVerified: false, binarySource: classifyBinarySource(bin), binary: bin, authOk: false, healthCode: 'CLI_UNAVAILABLE', message: base.error};
     }
     try {
-      const out = execFileSync(this.binary, ['models'], {
+      const out = execFileSync(bin, ['models'], {
         encoding: 'utf8',
         timeout: 15_000,
         env: subscriptionEnv(),
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
+        shell: isWindowsScript(bin),
       });
       const models = out.split(/\r?\n/).map(l => l.trim().split('\t')[0]).filter(Boolean);
       const ok = models.length > 0;
       return {
         provider: this.provider,
         installed: true,
-        binary: this.binary,
+        executableVerified: ok,
+        binarySource: classifyBinarySource(bin),
+        binary: bin,
         version: base.version,
         authOk: ok,
         subscriptionMode: 'antigravity',
@@ -536,7 +637,9 @@ export class AntigravityAdapter {
       return {
         provider: this.provider,
         installed: true,
-        binary: this.binary,
+        executableVerified: false,
+        binarySource: classifyBinarySource(bin),
+        binary: bin,
         version: base.version,
         authOk: false,
         healthCode: 'AUTH_ERROR',
@@ -545,9 +648,10 @@ export class AntigravityAdapter {
     }
   }
 
-  async execute({prompt, cwd, model = '', effort = '', sandbox = 'read-only', timeoutMs = 180_000, signal = null, onProgress = null}) {
-    if (!this.binary || !existsSync(this.binary)) {
-      const err = classifyProviderError({exitCode: 127, stderr: 'CLI_UNAVAILABLE'});
+  async execute({prompt, cwd, model = '', effort = '', sandbox = 'read-only', timeoutMs = 240_000, signal = null, onProgress = null}) {
+    const bin = this.resolveBinary(false);
+    if (!bin || !existsSync(bin)) {
+      const err = classifyProviderError({exitCode: 127, spawnErrorCode: 'ENOENT', stderr: 'CLI_UNAVAILABLE: agy binary missing'});
       return {ok: false, provider: this.provider, model: model || null, text: '', durationMs: 0, error: err};
     }
     const timeoutSec = Math.max(15, Math.ceil(timeoutMs / 1000));
@@ -560,61 +664,79 @@ export class AntigravityAdapter {
     if (model) args.push('--model', model);
     if (effort) args.push('--effort', effort);
     if (cwd) args.push('--add-dir', cwd);
-    args.push('--print', prompt);
 
-    if (onProgress) onProgress({pct: 15, stage: 'ANTIGRAVITY_RUNNING'});
-    const res = await runSubprocess({
-      command: this.binary,
-      args,
-      cwd: cwd || process.cwd(),
-      stdinText: null,
-      timeoutMs: timeoutMs + 10_000,
-      signal,
-      onChunk: (stream, chunk) => {
-        if (onProgress && chunk.trim()) onProgress({pct: 55, stage: stream === 'stderr' ? 'AGY_PROGRESS' : 'AGY_STREAMING'});
-      },
-    });
+    // Avoid Windows CreateProcess 32KB CLI argument limit (ENAMETOOLONG) by staging large prompts to an isolated temp file
+    let promptTmpDir = null;
+    let printPrompt = String(prompt || '');
+    if (printPrompt.length > 6000) {
+      promptTmpDir = mkdtempSync(join(tmpdir(), 'rian-agy-prompt-'));
+      const promptFile = join(promptTmpDir, 'task-prompt.md');
+      writeFileSync(promptFile, printPrompt, 'utf8');
+      args.push('--add-dir', promptTmpDir);
+      printPrompt = `Read the complete task instructions from "${promptFile}" and execute them strictly within the workspace (${cwd || process.cwd()}).`;
+    }
+    args.push('--print', printPrompt);
 
-    let parsed = null;
-    let text = res.stdout.trim();
+    if (onProgress) onProgress({pct: 15, stage: sandbox === 'workspace-write' ? 'ANTIGRAVITY_WRITE_RUNNING' : 'ANTIGRAVITY_RUNNING'});
     try {
-      const trimmed = res.stdout.trim();
-      if (trimmed.startsWith('{')) {
-        parsed = JSON.parse(trimmed);
-        text = parsed.result ?? parsed.response ?? parsed.text ?? parsed.output ?? parsed.content ?? text;
-        if (typeof text !== 'string') text = JSON.stringify(text);
-      }
-    } catch { /* raw stdout fallback */ }
-
-    const isError = res.exitCode !== 0 || res.timedOut || res.aborted || parsed?.is_error === true || !String(text || '').trim();
-    if (isError) {
-      const err = classifyProviderError({
-        exitCode: res.exitCode || 1,
-        stderr: res.stderr,
-        stdout: res.stdout,
-        timedOut: res.timedOut,
-        aborted: res.aborted,
+      const res = await runSubprocess({
+        command: bin,
+        args,
+        cwd: cwd || process.cwd(),
+        stdinText: null,
+        timeoutMs: timeoutMs + 10_000,
+        signal,
+        onChunk: (stream, chunk) => {
+          if (onProgress && chunk.trim()) onProgress({pct: 55, stage: stream === 'stderr' ? 'AGY_PROGRESS' : 'AGY_STREAMING'});
+        },
       });
+
+      let parsed = null;
+      let text = res.stdout.trim();
+      try {
+        const trimmed = res.stdout.trim();
+        if (trimmed.startsWith('{')) {
+          parsed = JSON.parse(trimmed);
+          text = parsed.result ?? parsed.response ?? parsed.text ?? parsed.output ?? parsed.content ?? text;
+          if (typeof text !== 'string') text = JSON.stringify(text);
+        }
+      } catch { /* raw stdout fallback */ }
+
+      const isError = res.exitCode !== 0 || res.timedOut || res.aborted || parsed?.is_error === true || !String(text || '').trim();
+      if (isError) {
+        const err = classifyProviderError({
+          exitCode: res.exitCode || 1,
+          spawnErrorCode: res.spawnErrorCode,
+          stderr: res.stderr,
+          stdout: res.stdout,
+          timedOut: res.timedOut,
+          aborted: res.aborted,
+        });
+        return {
+          ok: false,
+          provider: this.provider,
+          model: model || parsed?.model || 'antigravity-default',
+          text: String(text || '').trim(),
+          durationMs: res.durationMs,
+          rawMeta: parsed ? {conversation_id: parsed.conversation_id || parsed.session_id} : null,
+          error: err,
+        };
+      }
+      if (onProgress) onProgress({pct: 95, stage: 'ANTIGRAVITY_COMPLETED'});
       return {
-        ok: false,
+        ok: true,
         provider: this.provider,
         model: model || parsed?.model || 'antigravity-default',
         text: String(text || '').trim(),
         durationMs: res.durationMs,
         rawMeta: parsed ? {conversation_id: parsed.conversation_id || parsed.session_id} : null,
-        error: err,
+        error: null,
       };
+    } finally {
+      if (promptTmpDir) {
+        try { rmSync(promptTmpDir, {recursive: true, force: true}); } catch {}
+      }
     }
-    if (onProgress) onProgress({pct: 95, stage: 'ANTIGRAVITY_COMPLETED'});
-    return {
-      ok: true,
-      provider: this.provider,
-      model: model || parsed?.model || 'antigravity-default',
-      text: String(text || '').trim(),
-      durationMs: res.durationMs,
-      rawMeta: parsed ? {conversation_id: parsed.conversation_id || parsed.session_id} : null,
-      error: null,
-    };
   }
 }
 
@@ -660,13 +782,100 @@ export class ExternalBridgeAdapter {
   }
 }
 
+export class OllamaLocalAdapter {
+  constructor({binary = null} = {}) {
+    this.provider = 'ollama-local';
+    this.fixedBinary = binary || null;
+    this.binary = this.fixedBinary || discoverCliBinaries()['ollama-local'];
+  }
+
+  resolveBinary(forceRefresh = false) {
+    if (this.fixedBinary) return this.fixedBinary;
+    if (forceRefresh || !this.binary || !existsSync(this.binary)) {
+      this.binary = discoverCliBinaries()['ollama-local'];
+    }
+    return this.binary;
+  }
+
+  probe() {
+    const bin = this.resolveBinary(true);
+    const base = probeBinaryVersion(bin, ['--version']);
+    if (!base.installed) {
+      return {provider: this.provider, installed: false, executableVerified: false, binarySource: classifyBinarySource(bin), binary: bin, authOk: false, healthCode: 'CLI_UNAVAILABLE', message: base.error};
+    }
+    try {
+      const out = execFileSync(bin, ['list'], {
+        encoding: 'utf8',
+        timeout: 6000,
+        env: subscriptionEnv(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        shell: isWindowsScript(bin),
+      });
+      const models = out.split(/\r?\n/).slice(1).map(l => l.trim().split(/\s+/)[0]).filter(Boolean);
+      return {
+        provider: this.provider,
+        installed: true,
+        executableVerified: models.length > 0,
+        binarySource: classifyBinarySource(bin),
+        binary: bin,
+        version: base.version,
+        authOk: models.length > 0,
+        subscriptionMode: 'local-ollama',
+        availableModels: models.slice(0, 12),
+        healthCode: models.length > 0 ? 'OK' : 'CLI_UNAVAILABLE',
+        message: models.length > 0 ? `Ollama 로컬 (${models.length}개 모델 보유)` : 'Ollama 설치됨 · 승인된 로컬 모델 없음',
+      };
+    } catch (err) {
+      return {
+        provider: this.provider,
+        installed: true,
+        executableVerified: false,
+        binarySource: classifyBinarySource(bin),
+        binary: bin,
+        version: base.version,
+        authOk: false,
+        healthCode: 'CLI_UNAVAILABLE',
+        message: String(err?.stderr || err?.message || 'Ollama 데몬 미실행').slice(0, 180),
+      };
+    }
+  }
+
+  async execute({prompt, model = '', timeoutMs = 120_000, signal = null, onProgress = null}) {
+    const bin = this.resolveBinary(false);
+    if (!bin || !existsSync(bin)) {
+      return {ok: false, provider: this.provider, model: model || null, text: '', durationMs: 0, error: classifyProviderError({exitCode: 127, spawnErrorCode: 'ENOENT', stderr: 'CLI_UNAVAILABLE: ollama binary missing'})};
+    }
+    if (!model) {
+      return {ok: false, provider: this.provider, model: null, text: '', durationMs: 0, error: {code: 'MODEL_REQUIRED', category: 'error', retryable: false, handoffSuggested: true, summary: 'Ollama 로컬 실행에는 승인된 모델 지정이 필요합니다'}};
+    }
+    if (onProgress) onProgress({pct: 15, stage: 'OLLAMA_RUNNING'});
+    const res = await runSubprocess({
+      command: bin,
+      args: ['run', model],
+      cwd: process.cwd(),
+      stdinText: prompt,
+      timeoutMs,
+      signal,
+    });
+    const text = res.stdout.trim();
+    if (res.exitCode !== 0 || res.timedOut || res.aborted || !text) {
+      return {ok: false, provider: this.provider, model, text, durationMs: res.durationMs, error: classifyProviderError(res)};
+    }
+    if (onProgress) onProgress({pct: 95, stage: 'OLLAMA_COMPLETED'});
+    return {ok: true, provider: this.provider, model, text, durationMs: res.durationMs, rawMeta: null, error: null};
+  }
+}
+
 export function createDefaultAdapterRegistry(overrides = {}) {
   const registry = new Map([
     ['claude-code', new ClaudeCodeAdapter()],
     ['codex', new CodexAdapter()],
     ['antigravity', new AntigravityAdapter()],
+    ['ollama-local', new OllamaLocalAdapter()],
     ['chatgpt-web', new ExternalBridgeAdapter({provider: 'chatgpt-web'})],
     ['claude-web', new ExternalBridgeAdapter({provider: 'claude-web'})],
+    ['gemini-web', new ExternalBridgeAdapter({provider: 'gemini-web'})],
     ['mcp-external', new ExternalBridgeAdapter({provider: 'mcp-external'})],
   ]);
   for (const [k, v] of Object.entries(overrides)) {

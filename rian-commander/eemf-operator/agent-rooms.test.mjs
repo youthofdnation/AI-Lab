@@ -7,6 +7,8 @@
  * separately via agent-rooms-live-e2e.mjs with ZERO mock responses.
  */
 import test from 'node:test';
+import './agent-room-sessions.test.mjs';
+import './agent-rooms-view.test.mjs';
 import assert from 'node:assert/strict';
 import {createHash, randomBytes} from 'node:crypto';
 import {mkdtempSync, rmSync} from 'node:fs';
@@ -116,6 +118,77 @@ test('Agent Rooms browser entry canonicalizes navigation links without widening 
   assert.equal((await fetch(env.origin + '/v2/permissions/api/state?utm_source=chatgpt.com')).status, 404);
   assert.equal((await fetch(env.origin + '/v2/permissions?utm_source=chatgpt.com', {method:'POST', redirect:'manual'})).status, 404);
   assert.equal((await fetch(env.origin + '/v2/permissions/unknown')).status, 404);
+});
+
+test('Agent Rooms readable workspace exposes a real composer and preserves auth boundary', async t => {
+  const env=await startTestStaging();
+  t.after(()=>env.close());
+  const login=await fetch(env.origin+'/v2/permissions/login',{method:'POST',headers:{origin:env.origin,'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams({password:env.ownerPassword}),redirect:'manual'});
+  assert.equal(login.status,303);
+  const cookie=login.headers.get('set-cookie').split(';')[0];
+  const page=await fetch(env.origin+'/v2/rooms',{headers:{cookie}});
+  const html=await page.text();
+  assert.equal(page.status,200);
+  assert.match(html,/RIAN AI 협업/);
+  assert.match(html,/작업방 목록/);
+  assert.match(html,/연결 및 권한 설정/);
+  const js=await (await fetch(env.origin+'/v2/rooms/app.js')).text();
+  assert.doesNotThrow(()=>new Function(js));
+  assert.match(js,/실제 웹 인증 별도/);
+  assert.match(js,/id="ask-form"/);
+  assert.match(js,/room-timeline/);
+  const r=await fetch(env.origin+'/v2/rooms/api/rooms',{method:'POST',headers:{cookie,origin:env.origin,'content-type':'application/json'},body:JSON.stringify({project_id:'synth-alpha',name:'UI fixture',goal:'Synthetic read-only UI test'})});
+  assert.equal(r.status,201);
+  const {room}=await r.json();
+  const path=env.origin+'/v2/rooms/api/rooms/'+room.room_id+'/ask';
+  const bad=await fetch(path,{method:'POST',headers:{cookie,origin:env.origin,'content-type':'application/json'},body:JSON.stringify({participant_id:'unknown',body:'hello'})});
+  assert.equal(bad.status,409);
+  assert.equal((await fetch(path,{method:'POST',headers:{'content-type':'application/json'},body:'{}'})).status,401);
+  assert.equal((await fetch(path,{method:'POST',headers:{cookie,origin:'https://other.example.test','content-type':'application/json'},body:'{}'})).status,403);
+  const detail=await (await fetch(env.origin+'/v2/rooms/api/rooms/'+room.room_id,{headers:{cookie}})).json();
+  assert.equal(detail.room.tasks.length,0);
+  const headers={authorization:'Bearer '+env.ownerAToken,'content-type':'application/json'};
+  const base=env.origin+'/v2/rooms/api';
+  const invited=await (await fetch(base+'/rooms/'+room.room_id+'/participants',{method:'POST',headers,body:JSON.stringify({provider:'codex',display_name:'Synthetic Codex',role:'researcher',sandbox:'read-only'})})).json();
+  const participant=invited.participant;
+  const offline=await fetch(path,{method:'POST',headers,body:JSON.stringify({participant_id:participant.participant_id,body:'Synthetic question'})});
+  assert.equal(offline.status,409);
+  await fetch(base+'/bridge/heartbeat',{method:'POST',headers,body:JSON.stringify({worker_id:'synthetic-bridge',hostname:'SYNTHETIC',providers:{codex:{authOk:true,installed:true}}})});
+  const sent=await fetch(path,{method:'POST',headers,body:JSON.stringify({participant_id:participant.participant_id,body:'Synthetic question'})});
+  assert.equal(sent.status,201);
+  const queued=await sent.json();
+  assert.equal(queued.task.state,'PENDING');
+  assert.equal(queued.message.kind,'question');
+  const claim=await (await fetch(base+'/bridge/claim',{method:'POST',headers,body:JSON.stringify({worker_id:'synthetic-bridge',providers:['codex']})})).json();
+  assert.equal(claim.claimed.task.task_id,queued.task.task_id);
+  assert.equal(claim.claimed.participant.sandbox,'read-only');
+  const done=await fetch(base+'/bridge/complete',{method:'POST',headers,body:JSON.stringify({worker_id:'synthetic-bridge',room_id:room.room_id,task_id:queued.task.task_id,ok:true,text:'Synthetic answer'})});
+  assert.equal(done.status,200);
+  const after=await (await fetch(base+'/rooms/'+room.room_id,{headers})).json();
+  assert.equal(after.room.tasks[0].state,'COMPLETED');
+  assert.ok(after.room.messages.some(m=>m.kind==='answer'&&m.body.includes('Synthetic answer')));
+  const second=await (await fetch(base+'/rooms/'+room.room_id+'/participants',{method:'POST',headers,body:JSON.stringify({provider:'claude-code',display_name:'Synthetic Claude',role:'researcher',sandbox:'read-only'})})).json();
+  await fetch(base+'/bridge/heartbeat',{method:'POST',headers,body:JSON.stringify({worker_id:'synthetic-bridge',hostname:'SYNTHETIC',providers:{codex:{authOk:true},'claude-code':{authOk:true}}})});
+  const sentAll=await fetch(path,{method:'POST',headers,body:JSON.stringify({participant_id:'all',body:'Synthetic group question'})});
+  assert.equal(sentAll.status,201);assert.equal((await sentAll.json()).queued.length,2);
+  const claim2=(await (await fetch(base+'/bridge/claim',{method:'POST',headers,body:JSON.stringify({worker_id:'synthetic-bridge',providers:['claude-code']})})).json()).claimed;
+  assert.equal(claim2.participant.participant_id,second.participant.participant_id);
+  const wrong=await fetch(base+'/bridge/progress',{method:'POST',headers,body:JSON.stringify({worker_id:'wrong-worker',room_id:room.room_id,task_id:claim2.task.task_id,progress_pct:99})});
+  assert.notEqual(wrong.status,200);
+  const progress=await fetch(base+'/bridge/progress',{method:'POST',headers,body:JSON.stringify({worker_id:'synthetic-bridge',room_id:room.room_id,task_id:claim2.task.task_id,progress_pct:40})});
+  assert.equal(progress.status,200);
+  const fail=await fetch(base+'/bridge/complete',{method:'POST',headers,body:JSON.stringify({worker_id:'synthetic-bridge',room_id:room.room_id,task_id:claim2.task.task_id,ok:false,error_code:'TIMEOUT'})});
+  assert.equal(fail.status,200);
+  const claim3=(await (await fetch(base+'/bridge/claim',{method:'POST',headers,body:JSON.stringify({worker_id:'synthetic-bridge',providers:['codex']})})).json()).claimed;
+  await fetch(base+'/bridge/complete',{method:'POST',headers,body:JSON.stringify({worker_id:'synthetic-bridge',room_id:room.room_id,task_id:claim3.task.task_id,ok:true,text:'Group answer'})});
+  const final=(await (await fetch(base+'/rooms/'+room.room_id,{headers})).json()).room;
+  assert.equal(final.state,'FAILED');
+  assert.equal(final.tasks.find(t=>t.task_id===claim2.task.task_id).progress_pct,40);
+  const dup=await fetch(base+'/bridge/complete',{method:'POST',headers,body:JSON.stringify({worker_id:'synthetic-bridge',room_id:room.room_id,task_id:claim3.task.task_id,ok:true,text:'Duplicate answer'})});
+  assert.equal((await dup.json()).duplicate_terminal,true);
+  env.store.db.prepare("UPDATE agent_rooms SET state='COMPLETED' WHERE id=?").run(room.room_id);
+  const historical=(await (await fetch(base+'/rooms/'+room.room_id,{headers})).json()).room;
+  assert.equal(historical.state,'FAILED');
 });
 
 test('classifyProviderError distinguishes quota, rate_limit, auth, timeout, cancel and Claude StopFailure', () => {
