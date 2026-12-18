@@ -6,6 +6,7 @@
  */
 import {createHash} from 'node:crypto';
 import {callRoomTool} from './agent-rooms-mcp.mjs';
+import {buildProjectHubSnapshot, runCollabMode} from './cross-review-modes.mjs';
 import {readFileSync} from 'node:fs';
 import {OwnerCenterStore} from './owner-center-store.mjs';
 import {ownerAssertions} from './owner-center.mjs';
@@ -293,6 +294,7 @@ small,.muted{font-size:12px;color:var(--muted)}
   </div>
   <nav class="main-nav" aria-label="메인 메뉴">
     <button class="nav-tab" data-view="rooms" aria-current="page">AI 협업방</button>
+    <button class="nav-tab" data-view="hub">AI 통합 제어</button>
     <button class="nav-tab" data-view="review">AI 교차검토</button>
     <button class="nav-tab" data-view="mobile">휴대폰 명령</button>
     <button class="nav-tab" data-view="executions">원격 실행</button>
@@ -309,6 +311,64 @@ small,.muted{font-size:12px;color:var(--muted)}
 
 <main class="shell">
   <div id="notice" class="notice" role="status" aria-live="polite"></div>
+
+  <!-- 0. AI 통합 제어 (웹 대화 통합 + 4모드 교차검토 + 실행 경로 분리) -->
+  <section id="view-hub" class="view" aria-label="AI 통합 제어">
+    <div class="stack">
+      <div class="card stack">
+        <div class="row-between">
+          <div>
+            <h2>AI 통합 제어 허브</h2>
+            <div class="muted">실제 웹사이트 대화 연동(web_live), 로컬 PC CLI(local_cli), 공식 API(기본 비활성)를 명확히 분리해 관리합니다.</div>
+          </div>
+          <div class="row">
+            <select id="hub-project" aria-label="프로젝트 선택" style="min-width:220px"></select>
+            <button type="button" id="hub-refresh" class="secondary">상태 갱신</button>
+          </div>
+        </div>
+        <div id="hub-status-grid" class="metric-grid"></div>
+        <div class="row">
+          <button type="button" id="hub-autosync-btn" class="secondary">자동 동기화 ON/OFF</button>
+          <button type="button" data-hub-mode="single" class="secondary">개별 질문</button>
+          <button type="button" data-hub-mode="independent_3">3개 AI 동시 검토</button>
+          <button type="button" data-hub-mode="cross_review">상호 반박</button>
+          <button type="button" data-hub-mode="synthesize">최종안 작성</button>
+          <button type="button" data-hub-mode="recall_history" class="secondary">이전 검토 불러오기</button>
+          <button type="button" id="hub-stop-btn" class="danger">작업 중지</button>
+        </div>
+      </div>
+
+      <div class="card stack">
+        <div class="row-between">
+          <h3>자연어 명령 · 교차검토 지시</h3>
+          <div class="row">
+            <select id="hub-exec-path" aria-label="실행 경로 선택" style="width:auto">
+              <option value="local_cli">실행 경로: ② 로컬 PC CLI (EEM · 무료 구독)</option>
+              <option value="web_live">실행 경로: ① 실제 웹사이트 대화 연동 (Chrome 패널)</option>
+            </select>
+            <select id="hub-focus-ai" aria-label="특정 AI 선택" style="width:auto">
+              <option value="">자동 / 전체 AI</option>
+              <option value="claude-code">Claude만 지정</option>
+              <option value="antigravity">Gemini만 지정</option>
+              <option value="codex">Codex만 지정</option>
+            </select>
+          </div>
+        </div>
+        <textarea id="hub-command" rows="3" placeholder="예: &quot;이 내용을 클로드와 제미나이에게 검토시켜.&quot; / &quot;세 AI가 서로 반박하고 최종안을 만들어.&quot; / &quot;클로드 의견만 반영해서 다시 작성해.&quot;"></textarea>
+        <textarea id="hub-draft" rows="4" placeholder="(선택) 검토할 초안이나 원문을 여기에 붙여넣거나, 기존 연결된 웹 대화에서 자동 수집된 내용을 사용하세요."></textarea>
+        <div class="row-between">
+          <small class="muted">공식 API 종량 과금 기능은 기본 비활성화되어 있으며 브라우저 로그인 정보·쿠키는 절대 추출하지 않습니다.</small>
+          <button type="button" id="hub-run-nl">자연어 명령 실행</button>
+        </div>
+        <div id="hub-output" class="stack"></div>
+      </div>
+
+      <div class="card stack">
+        <h3>프로젝트별 최근 교차검토 · 연결된 대화 이력</h3>
+        <div id="hub-history" class="stack"></div>
+      </div>
+    </div>
+  </section>
 
   <section id="view-mobile" class="view" aria-label="휴대폰 명령">
     <form id="phone-form" class="card stack">
@@ -620,6 +680,69 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
         const deviceId = url.searchParams.get('device_id') || null;
         const state = url.searchParams.get('state') || null;
         return json(rooms.listExecutions(actor, {roomId, deviceId, state}));
+      }
+      if (method === 'GET' && path === '/v2/rooms/api/hub') {
+        const projectId = url.searchParams.get('project_id') || null;
+        return json(buildProjectHubSnapshot({rooms, webLinks: rooms.webChats, actor, projectId}));
+      }
+      if (method === 'POST' && path === '/v2/rooms/api/hub/command') {
+        const body = await readJson(request);
+        const out = runCollabMode({
+          rooms,
+          webLinks: rooms.webChats,
+          actor,
+          projectId: body.project_id || 'lab-sample',
+          roomId: body.room_id || null,
+          command: body.command || '',
+          draftText: body.draft_text || '',
+          mode: body.mode || null,
+          focusProvider: body.focus_provider || null,
+          maxRounds: body.max_rounds,
+          worker: body.fleet_device_id || null,
+          workspace: body.workspace_path || null,
+          executionPath: body.execution_path || 'local_cli',
+          idempotencyKey: body.idempotency_key || null,
+        });
+        return json(out, 201);
+      }
+      if (method === 'POST' && path === '/v2/rooms/api/hub/sync-toggle') {
+        const body = await readJson(request);
+        const projectId = String(body.project_id || '').trim();
+        if (!projectId) return fail('INVALID_PROJECT_ID', 400);
+        const projectRooms = rooms.listRooms(actor, {projectId, limit: 30});
+        let updated = 0;
+        for (const r of projectRooms) {
+          let listed;
+          try { listed = rooms.webChats.list(actor, r.room_id, projectId); } catch { continue; }
+          for (const l of listed.links || []) {
+            if (body.provider && l.provider !== body.provider) continue;
+            rooms.webChats.owner(actor, r.room_id, {
+              project_id: projectId,
+              provider: l.provider,
+              link_id: l.link_id,
+              action: 'sync_toggle',
+              auto_sync: body.auto_sync,
+              paused: body.paused,
+            });
+            updated++;
+          }
+        }
+        return json({project_id: projectId, updated, hub: buildProjectHubSnapshot({rooms, webLinks: rooms.webChats, actor, projectId})});
+      }
+      if (method === 'POST' && path === '/v2/rooms/api/hub/stop') {
+        const body = await readJson(request);
+        const projectId = String(body.project_id || '').trim();
+        if (!projectId) return fail('INVALID_PROJECT_ID', 400);
+        const projectRooms = rooms.listRooms(actor, {projectId, limit: 30});
+        const stopped = [];
+        for (const r of projectRooms) {
+          if (body.room_id && r.room_id !== body.room_id) continue;
+          if (['RUNNING', 'AGGREGATING', 'IDLE'].includes(r.state) && (r.counts?.tasks_running > 0 || body.room_id === r.room_id)) {
+            runner.interveneLive(actor, r.room_id, {action: 'stop', note: '통합 허브에서 작업 중지 요청'});
+            stopped.push(r.room_id);
+          }
+        }
+        return json({project_id: projectId, stopped});
       }
       if (method === 'POST' && path === '/v2/rooms/api/invites/join') {
         const body = await readJson(request);

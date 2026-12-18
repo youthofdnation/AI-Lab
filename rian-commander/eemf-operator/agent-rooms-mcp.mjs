@@ -8,6 +8,7 @@
  * with zero manual copy-paste by the user.
  */
 import {normalizeProvider, ROOM_PROVIDERS, TASK_KINDS, MAX_MESSAGE_CHARS, MAX_TASK_PROMPT_CHARS} from './agent-rooms.mjs';
+import {COLLAB_MODES, EXECUTION_PATHS, buildProjectHubSnapshot, runCollabMode} from './cross-review-modes.mjs';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const TARGET_ENUM = ['claude-code', 'codex', 'antigravity', 'gemini', 'ollama-local', 'chatgpt-web', 'claude-web', 'gemini-web', 'mcp-external', 'auto'];
@@ -221,6 +222,48 @@ export function roomToolDefinitions() {
             idempotency_key: {type: 'string', maxLength: 120},
           },
           required: ['room_id', 'prompt'],
+          additionalProperties: false,
+        },
+        annotations: {readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false},
+      },
+    },
+    {
+      permission: 'read',
+      tool: {
+        name: 'rian_v2_project_hub',
+        description: 'Inspect the unified project status across all three distinct execution paths: (1) real website conversations (ChatGPT/Claude/Gemini web_live), (2) local PC CLIs (EEM PC local_cli), and (3) opt-in official APIs. Never conflates CLI execution with web conversation sync.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            project_id: {type: 'string', description: 'Optional project ID (restricted to authenticated collaboration project).'},
+          },
+          additionalProperties: false,
+        },
+        annotations: {readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false},
+      },
+    },
+    {
+      permission: 'append',
+      tool: {
+        name: 'rian_v2_collab_command',
+        description: 'Run a natural-language or 4-mode AI collaboration workflow (single, independent_3, cross_review, synthesize, apply_selected, recall_history) from ChatGPT or mobile voice without manual copy-paste. Enforces project isolation, idempotency, max review rounds, and explicit execution_path separation (local_cli vs web_live vs official_api).',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            command: {type: 'string', maxLength: 4000, description: 'Natural-language Korean or English instruction, e.g. "세 AI가 서로 반박하고 최종안을 만들어."'},
+            draft_text: {type: 'string', maxLength: MAX_TASK_PROMPT_CHARS, description: 'Optional draft or document text to review.'},
+            mode: {type: 'string', enum: COLLAB_MODES, description: 'Optional explicit mode (auto-parsed from command if omitted).'},
+            focus_provider: {type: 'string', enum: TARGET_ENUM, description: 'Optional specific AI for single or apply_selected mode.'},
+            project_id: {type: 'string'},
+            room_id: {type: 'string'},
+            fleet_device_id: {type: 'string', maxLength: 80},
+            workspace_path: {type: 'string', maxLength: 500},
+            execution_path: {type: 'string', enum: EXECUTION_PATHS, description: 'Execution path: local_cli (default) or web_live. official_api is disabled by default.'},
+            max_rounds: {type: 'integer', minimum: 1, maximum: 5},
+            idempotency_key: {type: 'string', maxLength: 120},
+            wait_seconds: {type: 'integer', minimum: 0, maximum: 20},
+          },
+          required: ['command'],
           additionalProperties: false,
         },
         annotations: {readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false},
@@ -687,6 +730,42 @@ export async function callRoomTool({
       fleetDeviceId: args.fleet_device_id || null,
       idempotencyKey: args.idempotency_key || null,
     });
+  }
+
+  if (name === 'rian_v2_project_hub') {
+    const projectId = resolveProjectId(scopedProjectId, args.project_id);
+    return buildProjectHubSnapshot({rooms, webLinks: rooms.webChats, actor, projectId});
+  }
+
+  if (name === 'rian_v2_collab_command') {
+    const projectId = resolveProjectId(scopedProjectId, args.project_id);
+    const out = runCollabMode({
+      rooms,
+      webLinks: rooms.webChats,
+      actor,
+      projectId,
+      roomId: args.room_id || null,
+      command: args.command || '',
+      draftText: args.draft_text || '',
+      mode: args.mode || null,
+      focusProvider: args.focus_provider || null,
+      maxRounds: args.max_rounds,
+      worker: args.fleet_device_id || null,
+      workspace: args.workspace_path || null,
+      executionPath: args.execution_path || 'local_cli',
+      idempotencyKey: args.idempotency_key || null,
+    });
+    if (args.wait_seconds && out.room_id && out.task_id) {
+      await waitForTaskUpdate(rooms, actor, out.room_id, out.task_id, args.wait_seconds);
+      const fresh = readRoom(out.room_id, {includeArtifactContent: false});
+      const ft = fresh.tasks.find(t => t.task_id === out.task_id);
+      if (ft) {
+        out.state = ft.state;
+        out.result_summary = ft.result?.summary || null;
+        out.result_text = ft.result?.text || null;
+      }
+    }
+    return out;
   }
 
   throw Error('UNKNOWN_TOOL');

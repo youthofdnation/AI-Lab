@@ -49,6 +49,19 @@ export class WebChatLinks {
       'release_id TEXT, release_client TEXT, release_until INTEGER, release_digest TEXT, release_end INTEGER,',
       'UNIQUE (room_id, provider));'
     ].join(' '));
+    const ensureCol=(col,def)=>{
+      const cols=store.db.prepare('PRAGMA table_info(agent_web_links)').all();
+      if(!cols.some(c=>c.name===col))store.db.exec(`ALTER TABLE agent_web_links ADD COLUMN ${col} ${def}`);
+    };
+    ensureCol('conversation_id','TEXT');
+    ensureCol('title_cipher','BLOB');
+    ensureCol('title_iv','BLOB');
+    ensureCol('title_tag','BLOB');
+    ensureCol('auto_sync','INTEGER NOT NULL DEFAULT 1');
+    ensureCol('sync_paused','INTEGER NOT NULL DEFAULT 0');
+    ensureCol('last_sync_at','INTEGER');
+    ensureCol('last_error','TEXT');
+    ensureCol('retry_count','INTEGER NOT NULL DEFAULT 0');
     this.live=new WebLive(store,rooms,clock);
   }
   get db() { return this.#store.db; }
@@ -86,9 +99,16 @@ export class WebChatLinks {
     const rows = this.db.prepare('SELECT * FROM agent_web_links WHERE room_id=?').all(room);
     const links=rows.map(row=>{
       const url = this.#store.decrypt(row,linkAAD(row)).toString('utf8');
+      const parsed = conversationLink(row.provider,url);
+      let title = null;
+      if (row.title_cipher && row.title_iv && row.title_tag) {
+        try { title = this.#store.decrypt({cipher:row.title_cipher,iv:row.title_iv,tag:row.title_tag},JSON.stringify(['web-title-v1',row.room_id,row.provider,row.id])).toString('utf8'); } catch {}
+      }
       const clients = this.#clients(actor,project,row.provider);
       return {
-        link_id:row.id, provider:row.provider, url:conversationLink(row.provider,url).value,
+        link_id:row.id, provider:row.provider, url:parsed.value, conversation_id:row.conversation_id||parsed.chat,
+        title, auto_sync:row.auto_sync!==0, sync_paused:row.sync_paused===1,
+        last_sync_at:row.last_sync_at||row.checked_at||null, last_error:row.last_error||null, retry_count:Number(row.retry_count||0),
         start_after:row.start_seq, after:row.checked_seq, checked_at:row.checked_at,
         live:this.live.status(row),
         clients:clients.map(c=>({id:c.client_id,reply:c.permissions.includes('append')})),
@@ -146,12 +166,14 @@ export class WebChatLinks {
       const key=hash([actor.tenantId,actor.id,provider,chat]);
       const row={id:randomUUID(),provider,room_id:room};
       const e=this.#store.encrypt(Buffer.from(value),linkAAD(row));
+      const cleanTitle=typeof input.title==='string'&&input.title.trim()&&input.title.length<=160?input.title.trim():null;
+      const tEnc=cleanTitle?this.#store.encrypt(Buffer.from(cleanTitle,'utf8'),JSON.stringify(['web-title-v1',room,provider,row.id])):{cipher:null,iv:null,tag:null};
       this.#store.transaction(()=>{
         const found=this.db.prepare('SELECT id FROM agent_web_links WHERE identity_hash=? OR (room_id=? AND provider=?)').get(key,room,provider);
         check(!found,'WEB_ALREADY_LINKED');
         this.live.pin(key,project);
-        this.db.prepare('INSERT INTO agent_web_links(id,room_id,provider,identity_hash,cipher,iv,tag,start_seq,checked_seq) VALUES(?,?,?,?,?,?,?,?,?)')
-          .run(row.id,room,provider,key,e.cipher,e.iv,e.tag,start,start);
+        this.db.prepare('INSERT INTO agent_web_links(id,room_id,provider,identity_hash,cipher,iv,tag,start_seq,checked_seq,conversation_id,title_cipher,title_iv,title_tag) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
+          .run(row.id,room,provider,key,e.cipher,e.iv,e.tag,start,start,chat,tEnc.cipher,tEnc.iv,tEnc.tag);
         this.#audit(actor,room,'BOUND');
       });
       return this.list(actor,room,project);
@@ -159,6 +181,19 @@ export class WebChatLinks {
 
     const row=this.#row(room,provider,id);
     if(['live_start','live_stop','live_note'].includes(action))return this.live.manage(actor,row,input);
+    if(action==='sync_toggle'){
+      const autoSync=input.auto_sync===undefined?row.auto_sync:(input.auto_sync?1:0);
+      const paused=input.paused===undefined?row.sync_paused:(input.paused?1:0);
+      this.db.prepare('UPDATE agent_web_links SET auto_sync=?, sync_paused=? WHERE id=?').run(autoSync,paused,id);
+      this.#audit(actor,room,'SYNC_TOGGLED');
+      return this.list(actor,room,project);
+    }
+    if(action==='set_title'){
+      check(typeof input.title==='string' && input.title.trim() && input.title.length<=160,'INVALID_WEB_TITLE');
+      const tEnc=this.#store.encrypt(Buffer.from(input.title.trim(),'utf8'),JSON.stringify(['web-title-v1',room,provider,id]));
+      this.db.prepare('UPDATE agent_web_links SET title_cipher=?,title_iv=?,title_tag=? WHERE id=?').run(tEnc.cipher,tEnc.iv,tEnc.tag,id);
+      return this.list(actor,room,project);
+    }
     if(action==='preview') {
       check(input.after===undefined || row.checked_seq===input.after,'WEB_LINK_STALE');
       return this.#page(actor,row,input.through);

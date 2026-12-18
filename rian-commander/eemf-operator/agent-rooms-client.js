@@ -123,6 +123,7 @@
     });
     if (view === 'mobile')loadPhone();
     else stopDictation();
+    if (view === 'hub') loadHub();
     if (view === 'executions') loadExecutions();
     if (view === 'providers') { renderProviderCatalog(); renderActiveInvites(); }
     if (view === 'devices') renderDevices();
@@ -843,6 +844,145 @@
     }
     finally{phonePending=false;for(const el of phoneForm.elements)el.disabled=false;}
   };
+
+  // --- 0. Unified AI Hub (Web Live + Local CLI + Official API strictly separated) ---
+  let hubState = null;
+  async function loadHub(projectOverride = null) {
+    try {
+      const pid = projectOverride || $('hub-project')?.value || current?.project_id || '';
+      const q = pid ? '?project_id=' + encodeURIComponent(pid) : '';
+      hubState = await api('/v2/rooms/api/hub' + q);
+      renderHub();
+    } catch (e) {
+      notice('통합 제어 상태를 불러오지 못했습니다: ' + e.message, true);
+    }
+  }
+
+  function renderHub() {
+    if (!hubState) return;
+    const sel = $('hub-project');
+    if (sel) {
+      sel.innerHTML = (hubState.projects || [hubState.project_id]).map(p =>
+        '<option value="' + esc(p) + '"' + (p === hubState.project_id ? ' selected' : '') + '>프로젝트: ' + esc(p) + '</option>'
+      ).join('');
+    }
+    const webServices = hubState.execution_paths?.web_live?.services || [];
+    const eem = hubState.execution_paths?.local_cli?.eem_pc || {};
+    const cliProvs = hubState.execution_paths?.local_cli?.providers || [];
+    const apiPath = hubState.execution_paths?.official_api || {};
+    const anyAutoSync = webServices.some(s => s.connected && s.auto_sync && !s.sync_paused);
+    const toggleBtn = $('hub-autosync-btn');
+    if (toggleBtn) toggleBtn.textContent = anyAutoSync ? '자동 동기화 ON (클릭해 일시정지)' : '자동 동기화 OFF (클릭해 켜기)';
+
+    const labelMap = {'chatgpt-web': 'ChatGPT 웹', 'claude-web': 'Claude 웹', 'gemini-web': 'Gemini 웹'};
+    const cards = webServices.map(s => {
+      const dotCls = s.connected ? (s.sync_paused ? '' : 'ready') : '';
+      const stateTxt = s.connected ? (s.live_panel_active ? '● 실시간 연결됨' : '● 주소 연결됨') : '○ 미연결';
+      const syncTxt = s.connected ? (s.sync_paused ? '일시정지' : (s.auto_sync ? '자동 동기화 ON' : '수동')) : '웹 대화 미연결';
+      const detail = [
+        s.title ? '제목: ' + s.title : '',
+        s.last_sync_at ? '최근: ' + displayTime(s.last_sync_at) : '',
+        s.pending_count ? '대기 ' + s.pending_count + '건' : '',
+        s.last_error ? '오류: ' + s.last_error + ' (재시도 ' + s.retry_count + ')' : '',
+      ].filter(Boolean).join(' · ');
+      return '<div class="metric">' +
+        '<div class="row-between"><span class="muted">' + esc(labelMap[s.provider] || s.provider) + '</span><span class="badge">① 웹 대화</span></div>' +
+        '<strong><span class="dot ' + dotCls + '"></span> ' + esc(stateTxt) + '</strong>' +
+        '<small>' + esc(syncTxt + (detail ? ' · ' + detail : '')) + '</small></div>';
+    });
+    const readyClis = cliProvs.filter(p => p.online).map(p => p.provider + (p.version ? ' ' + p.version.split(' ')[0] : ''));
+    cards.push(
+      '<div class="metric">' +
+      '<div class="row-between"><span class="muted">' + esc(eem.hostname || 'EEM PC') + '</span><span class="badge ok">② 로컬 CLI</span></div>' +
+      '<strong><span class="dot ' + (eem.online ? 'ready' : 'error') + '"></span> ' + (eem.online ? '● 온라인' : '● 오프라인') + '</strong>' +
+      '<small>' + esc(readyClis.length ? readyClis.join(' · ') : '연결된 로컬 CLI 없음') + '</small></div>'
+    );
+    cards.push(
+      '<div class="metric">' +
+      '<div class="row-between"><span class="muted">공식 API 경로</span><span class="badge quota">③ API</span></div>' +
+      '<strong>' + (apiPath.enabled ? '활성화됨' : '비활성화 (비용 0원)') + '</strong>' +
+      '<small>' + esc(apiPath.cost || '') + '</small></div>'
+    );
+    $('hub-status-grid').innerHTML = cards.join('');
+
+    const histBox = $('hub-history');
+    const reviews = hubState.recent_reviews || [];
+    histBox.innerHTML = reviews.length
+      ? reviews.map(r => '<div class="exec-row">' +
+          '<div class="row-between"><strong>' + esc(r.name) + '</strong><span class="badge">' + esc(r.state) + ' · ' + r.tasks_done + '/' + r.tasks_total + '</span></div>' +
+          (r.final_summary ? '<small>' + esc(r.final_summary.slice(0, 220)) + '</small>' : '<small class="muted">완료된 최종안 대기 중</small>') +
+          '<div class="row"><button type="button" class="secondary" data-hub-open-room="' + esc(r.room_id) + '">작업방 열기</button></div></div>').join('')
+      : '<div class="empty">이 프로젝트(' + esc(hubState.project_id) + ')에 기록된 검토 이력이 없습니다.</div>';
+  }
+
+  async function executeHubCommand(modeOverride = null) {
+    if (!hubState) await loadHub();
+    const projectId = $('hub-project')?.value || hubState?.project_id || 'lab-sample';
+    const command = ($('hub-command')?.value || '').trim() || (modeOverride === 'recall_history' ? '이 프로젝트의 이전 검토 결과를 불러와.' : '현재 자료를 검토해 주세요.');
+    const draftText = ($('hub-draft')?.value || '').trim();
+    const executionPath = $('hub-exec-path')?.value || 'local_cli';
+    const focusProvider = $('hub-focus-ai')?.value || null;
+    const roomId = executionPath === 'web_live'
+      ? (hubState?.execution_paths?.web_live?.services?.find(s => s.connected)?.room_id || current?.room_id || null)
+      : (modeOverride === 'apply_selected' ? (current?.room_id || null) : null);
+    await action(async () => {
+      const res = await api('/v2/rooms/api/hub/command', {
+        method: 'POST',
+        body: {
+          project_id: projectId,
+          room_id: roomId,
+          command,
+          draft_text: draftText,
+          mode: modeOverride,
+          focus_provider: focusProvider,
+          execution_path: executionPath,
+          idempotency_key: 'hub-' + projectId + '-' + Date.now(),
+        },
+      });
+      const out = $('hub-output');
+      if (res.mode === 'recall_history') {
+        out.innerHTML = res.reviews?.length
+          ? res.reviews.map(rv => '<div class="card"><strong>' + esc(rv.name) + ' · ' + esc(rv.final_title) + '</strong><pre style="white-space:pre-wrap;margin-top:8px">' + esc(rv.final_text) + '</pre></div>').join('')
+          : '<div class="empty">이 프로젝트의 이전 완료 검토가 없습니다.</div>';
+      } else {
+        out.innerHTML = '<div class="card"><strong>실행 접수됨 (' + esc(res.mode) + ' · 경로: ' + esc(res.execution_path) + ')</strong>' +
+          '<small>작업방 ' + esc(res.room_id || '-') + ' · SHA-256 ' + esc(String(res.content_sha256 || '').slice(0, 16)) + '</small>' +
+          (res.room_id ? '<div class="row" style="margin-top:8px"><button type="button" data-hub-open-room="' + esc(res.room_id) + '">실행 작업방 열기</button></div>' : '') +
+          '</div>';
+      }
+      await loadHub(projectId);
+    }, modeOverride === 'recall_history' ? '이전 검토 결과 조회 완료' : 'AI 협업 명령 접수 완료');
+  }
+
+  $('hub-project')?.addEventListener('change', () => loadHub($('hub-project').value));
+  $('hub-refresh')?.addEventListener('click', () => loadHub());
+  $('hub-run-nl')?.addEventListener('click', () => executeHubCommand(null));
+  $('hub-autosync-btn')?.addEventListener('click', async () => {
+    const pid = $('hub-project')?.value || hubState?.project_id;
+    if (!pid) return;
+    const webServices = hubState?.execution_paths?.web_live?.services || [];
+    const anyOn = webServices.some(s => s.connected && s.auto_sync && !s.sync_paused);
+    await action(async () => {
+      const r = await api('/v2/rooms/api/hub/sync-toggle', {method: 'POST', body: {project_id: pid, auto_sync: !anyOn, paused: anyOn}});
+      hubState = r.hub;
+      renderHub();
+    }, anyOn ? '프로젝트 자동 동기화를 일시정지했습니다.' : '프로젝트 자동 동기화를 켰습니다.');
+  });
+  $('hub-stop-btn')?.addEventListener('click', async () => {
+    const pid = $('hub-project')?.value || hubState?.project_id;
+    if (!pid || !confirm('이 프로젝트(' + pid + ')의 진행 중인 AI 작업을 모두 중지할까요?')) return;
+    await action(async () => {
+      const r = await api('/v2/rooms/api/hub/stop', {method: 'POST', body: {project_id: pid}});
+      notice('중지 요청 완료 (' + (r.stopped?.length || 0) + '개 작업방)');
+      await loadHub(pid);
+    });
+  });
+  $('view-hub')?.addEventListener('click', ev => {
+    const modeBtn = ev.target.closest('[data-hub-mode]');
+    if (modeBtn) { executeHubCommand(modeBtn.dataset.hubMode); return; }
+    const openBtn = ev.target.closest('[data-hub-open-room]');
+    if (openBtn) { switchView('rooms'); openRoom(openBtn.dataset.hubOpenRoom); }
+  });
 
   // Event wiring
   document.querySelector('.main-nav').addEventListener('click', ev => {

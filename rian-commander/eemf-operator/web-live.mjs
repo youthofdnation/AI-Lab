@@ -32,6 +32,14 @@ export class WebLive {
       'token_hash TEXT NOT NULL UNIQUE, paired INTEGER NOT NULL, expires INTEGER NOT NULL,'+
       'session_seconds INTEGER NOT NULL, cursor INTEGER NOT NULL, offer_seq INTEGER, offer_key TEXT, lease TEXT, lease_until INTEGER,'+
       'last_ack TEXT, PRIMARY KEY(link_id,mode));');
+    const ensureCol=(tbl,col,def)=>{
+      const cols=this.db.prepare(`PRAGMA table_info(${tbl})`).all();
+      if(!cols.some(c=>c.name===col))this.db.exec(`ALTER TABLE ${tbl} ADD COLUMN ${col} ${def}`);
+    };
+    ensureCol('agent_web_origin','content_sha256','TEXT');
+    ensureCol('agent_web_origin','source_provider','TEXT');
+    ensureCol('agent_web_origin','target_providers_json','TEXT');
+    ensureCol('agent_web_origin','review_round','INTEGER NOT NULL DEFAULT 0');
     const existing=this.db.prepare('SELECT l.identity_hash,r.project_id FROM agent_web_links l JOIN agent_rooms r ON l.room_id=r.id').all();
     for(const row of existing)this.pin(row.identity_hash,row.project_id);
   }
@@ -55,16 +63,30 @@ export class WebLive {
 
   // The association is committed WITH the encrypted message. Never trust
   // author labels or text prefixes supplied by a participant.
-  record(actor,row,channel,externalId,body,fromId){
+  record(actor,row,channel,externalId,body,fromId,meta={}){
     requireOK(typeof externalId==='string' && idPattern.test(externalId));
     this.rooms.validateMessage(body);
+    const round=Number(meta.reviewRound||0);
+    requireOK(Number.isInteger(round) && round>=0 && round<=5,'MAX_REVIEW_ROUNDS_REACHED');
+    if(Array.isArray(meta.targetProviders) && meta.sourceProvider && meta.targetProviders.includes(meta.sourceProvider)){
+      throw Error('SELF_RELAY_FORBIDDEN');
+    }
+    const contentSha=createHash('sha256').update(String(body).replace(/\r\n?/g,'\n')).digest('hex');
     const eventHash=digest(['web-live-v1',row.room_id,row.identity_hash,channel,externalId]);
     const previous=this.db.prepare('SELECT message_id FROM agent_web_origin WHERE event_hash=?').get(eventHash);
     const msg=previous?this.rooms.getMessage(actor,row.room_id,previous.message_id):
       this.rooms.postMessage(actor,row.room_id,{kind:'chat',fromId,body,recordMemory:false,
         webOrigin:{identity:row.identity_hash,channel,eventHash}});
     requireOK(msg.body===body,'WEB_REPLY_CONFLICT');
-    return {seq:msg.seq,duplicate:!!previous||!!msg.deduplicated};
+    if(!previous){
+      this.db.prepare('UPDATE agent_web_origin SET content_sha256=?, source_provider=?, target_providers_json=?, review_round=? WHERE message_id=?')
+        .run(contentSha, meta.sourceProvider||row.provider||null, meta.targetProviders?JSON.stringify(meta.targetProviders):null, round, msg.message_id);
+      if(row.id){
+        this.db.prepare('UPDATE agent_web_links SET last_sync_at=?, last_error=NULL, retry_count=0 WHERE id=?')
+          .run(this.now(), row.id);
+      }
+    }
+    return {seq:msg.seq,duplicate:!!previous||!!msg.deduplicated,content_sha256:contentSha,message_id:msg.message_id};
   }
   manage(actor,row,input){
     const {action,mode,scope,project_id:project}=input;
@@ -101,7 +123,7 @@ export class WebLive {
   handle(directory,credential,input){
     const {action,target}=input;
     requireOK(/^r[ps]1_[A-Za-z0-9_-]{43}$/.test(credential),unreadable);
-    const g=this.db.prepare('SELECT s.*,l.provider,l.identity_hash,l.room_id,l.cipher,l.iv,l.tag,r.tenant,r.owner,r.name,r.state '+
+    const g=this.db.prepare('SELECT s.*,l.provider,l.identity_hash,l.room_id,l.cipher,l.iv,l.tag,l.auto_sync,l.sync_paused,l.conversation_id,l.last_sync_at,r.tenant,r.owner,r.name,r.state '+
       'FROM agent_web_live s JOIN agent_web_links l ON s.link_id=l.id '+
       'JOIN agent_rooms r ON r.id=l.room_id AND r.project_id=s.project WHERE s.token_hash=? AND s.expires>?')
       .get(digest(credential),this.now());
@@ -126,17 +148,39 @@ export class WebLive {
       this.db.prepare('DELETE FROM agent_web_live WHERE id=?').run(g.id);
       return {stopped:true};
     }
+    if(action==='sync_state'){
+      return {
+        room_id:g.room_id, project_id:g.project, provider:g.provider,
+        conversation_id:g.conversation_id||null,
+        room_state:g.state, auto_sync:g.auto_sync!==0, sync_paused:g.sync_paused===1,
+        cursor:g.cursor, head:this.head(g.room_id), last_sync_at:g.last_sync_at||null, expires:g.expires,
+      };
+    }
     requireOK(!['STOPPED','PAUSED'].includes(g.state),'LIVE_PAUSED');
     if(action==='publish'){
       requireOK(typeof input.body==='string' && input.body.trim() && input.body.length<=32000);
+      if(input.auto===true && (g.sync_paused===1 || g.auto_sync===0))throw Error('LIVE_PAUSED');
       // Connector deliveries echoed by the transport are not inbound posts.
       if(input.echo_of!=null){
         requireOK(g.mode==='connector' && typeof input.echo_of==='string' && /^[a-f0-9]{64}$/.test(input.echo_of));
         return {ignored:true};
       }
-      const label=g.mode==='panel'?'리안 패널':'연결기';
-      const body='['+names[g.provider]+' · '+label+']\n'+input.body.trim();
-      return this.record(actor,g,g.mode,input.event_id,body,'web:'+g.provider);
+      if(typeof input.title==='string' && input.title.trim() && input.title.length<=160){
+        const tEnc=this.store.encrypt(Buffer.from(input.title.trim(),'utf8'),JSON.stringify(['web-title-v1',g.room_id,g.provider,g.link_id]));
+        this.db.prepare('UPDATE agent_web_links SET title_cipher=?,title_iv=?,title_tag=? WHERE id=?')
+          .run(tEnc.cipher,tEnc.iv,tEnc.tag,g.link_id);
+      }
+      const roleTag=input.role==='user'?'사용자 질문':input.role==='assistant'?'AI 답변':null;
+      const attachNote=Array.isArray(input.attachments)&&input.attachments.length
+        ? '\n[첨부/산출물 감지: '+input.attachments.slice(0,8).map(a=>String(a?.name||a||'파일').slice(0,60)).join(', ')+']'
+        : '';
+      const label=g.mode==='panel'?(roleTag?`리안 패널 · ${roleTag}`:'리안 패널'):'연결기';
+      const body='['+names[g.provider]+' · '+label+']\n'+input.body.trim()+attachNote;
+      return this.record(actor,{...g,id:g.link_id},g.mode,input.event_id,body,'web:'+g.provider,{
+        sourceProvider:g.provider,
+        targetProviders:Array.isArray(input.target_providers)?input.target_providers:null,
+        reviewRound:Number.isInteger(input.review_round)?input.review_round:0,
+      });
     }
     if(action==='feed'){
       requireOK(g.mode==='panel',unreadable);

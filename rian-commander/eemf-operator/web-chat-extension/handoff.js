@@ -122,3 +122,148 @@ export function putDraft(target,provider,text) {
   if(location.href!==target || !field.isConnected || clean(value())!==clean(text))return 'verify';
   return 'draft';
 }
+
+/**
+ * Extracts completed conversation messages strictly from the active, approved chat container
+ * (never whole-page menus, sidebars, other project titles, or account headers).
+ * Preserves Markdown tables, fenced code blocks, headings, lists, and long answers,
+ * distinguishes user vs assistant turns, detects live generation completion, and reports
+ * attachment/artifact presence metadata only.
+ */
+export function extractConversationMessages(expectedCanonical, provider) {
+  if (self !== top) return {ok: false, reason: 'not_top_frame'};
+  const cleanUrl = location.href.split('?')[0].split('#')[0].replace(/\/$/, '');
+  if (cleanUrl !== expectedCanonical) return {ok: false, reason: 'url_mismatch'};
+
+  const isVisible = el => Boolean(el && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none');
+
+  // 1. Detect active response generation (streaming) so partial answers are NEVER prematurely collected
+  const stopSelectors = {
+    'chatgpt-web': 'button[data-testid="stop-button"], button[aria-label*="Stop generating"], button[aria-label*="생성 중지"]',
+    'claude-web': '[data-is-streaming="true"], button[aria-label*="Stop Response"], button[aria-label*="응답 중지"]',
+    'gemini-web': 'button[aria-label*="Stop response"], button[aria-label*="응답 중지"], .response-container-footer mat-progress-bar',
+  };
+  const isGenerating = Array.from(document.querySelectorAll(stopSelectors[provider] || '')).some(isVisible);
+
+  // 2. Clean conversation title (strip provider suffix, max 140 chars)
+  const rawTitle = String(document.title || '').replace(/\s*[-|·]\s*(ChatGPT|Claude|Google Gemini|Gemini)\s*$/i, '').trim();
+  const title = rawTitle && !/^(ChatGPT|Claude|Gemini)$/i.test(rawTitle) ? rawTitle.slice(0, 140) : '';
+
+  // 3. DOM-to-Markdown converter preserving tables, code blocks, lists, headings & long text
+  const toMarkdown = root => {
+    if (!root) return '';
+    const render = node => {
+      if (!node) return '';
+      if (node.nodeType === 3) return node.nodeValue || '';
+      if (node.nodeType !== 1) return '';
+      const tag = node.tagName;
+      if (['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'NAV', 'HEADER', 'FOOTER'].includes(tag)) return '';
+      if (tag === 'BUTTON' && !node.closest('table')) return '';
+      if (tag === 'BR') return '\n';
+      if (tag === 'HR') return '\n---\n';
+      if (tag === 'PRE') {
+        const codeEl = node.querySelector('code');
+        const langMatch = /language-([a-zA-Z0-9_+-]+)/.exec(codeEl?.className || '');
+        const lang = langMatch ? langMatch[1] : '';
+        const codeText = (codeEl ? codeEl.textContent : node.textContent) || '';
+        return '\n```' + lang + '\n' + codeText.replace(/\n+$/, '') + '\n```\n';
+      }
+      if (tag === 'CODE') {
+        const t = node.textContent || '';
+        return t.includes('\n') ? '\n```\n' + t + '\n```\n' : '`' + t.replace(/`/g, '\\`') + '`';
+      }
+      if (tag === 'TABLE') {
+        const rows = Array.from(node.querySelectorAll('tr')).map(tr =>
+          Array.from(tr.children).map(cell => (cell.innerText || cell.textContent || '').replace(/\s+/g, ' ').replace(/\|/g, '\\|').trim())
+        ).filter(r => r.length > 0);
+        if (!rows.length) return '';
+        const head = rows[0];
+        const lines = [
+          '| ' + head.join(' | ') + ' |',
+          '| ' + head.map(() => '---').join(' | ') + ' |',
+          ...rows.slice(1).map(r => '| ' + head.map((_, idx) => r[idx] || '').join(' | ') + ' |'),
+        ];
+        return '\n' + lines.join('\n') + '\n';
+      }
+      const inner = Array.from(node.childNodes).map(render).join('');
+      if (/^H[1-6]$/.test(tag)) return '\n' + '#'.repeat(Number(tag[1])) + ' ' + inner.trim() + '\n';
+      if (tag === 'P') return '\n' + inner.trim() + '\n';
+      if (tag === 'LI') {
+        const parent = node.parentElement;
+        const prefix = parent && parent.tagName === 'OL'
+          ? (Array.from(parent.children).indexOf(node) + 1) + '. '
+          : '- ';
+        return '\n' + prefix + inner.trim();
+      }
+      if (tag === 'UL' || tag === 'OL') return '\n' + inner.trim() + '\n';
+      if (tag === 'STRONG' || tag === 'B') return inner.trim() ? '**' + inner.trim() + '**' : '';
+      if (tag === 'BLOCKQUOTE') return '\n' + inner.trim().split('\n').map(l => '> ' + l).join('\n') + '\n';
+      return inner;
+    };
+    return render(root).replace(/\n{3,}/g, '\n\n').trim();
+  };
+
+  // 4. Locate strict conversation turn nodes per provider (excludes nav/sidebar/account DOM)
+  const extractAttachments = turnEl => {
+    const found = [];
+    const seenNames = new Set();
+    const sel = '[data-testid*="attachment"],[data-testid*="file"],[data-testid*="artifact"],[class*="artifact"],a[download]';
+    for (const a of turnEl.querySelectorAll(sel)) {
+      const label = (a.getAttribute('aria-label') || a.getAttribute('title') || a.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+      if (label && !seenNames.has(label)) {
+        seenNames.add(label);
+        found.push({name: label, kind: /artifact/i.test(a.className + (a.getAttribute('data-testid') || '')) ? 'artifact' : 'attachment'});
+      }
+    }
+    return found.slice(0, 8);
+  };
+
+  const turns = [];
+  if (provider === 'chatgpt-web') {
+    const nodes = document.querySelectorAll('[data-message-author-role]');
+    for (const n of nodes) {
+      if (n.closest('nav, aside')) continue;
+      const role = n.getAttribute('data-message-author-role') === 'user' ? 'user' : 'assistant';
+      const contentNode = n.querySelector('.markdown, .whitespace-pre-wrap') || n;
+      const text = toMarkdown(contentNode);
+      if (text) turns.push({role, text: text.slice(0, 31500), attachments: extractAttachments(n.closest('article') || n)});
+    }
+  } else if (provider === 'claude-web') {
+    const nodes = document.querySelectorAll('[data-testid="user-message"], .font-claude-response, [data-is-streaming]');
+    const seenEl = new Set();
+    for (const n of nodes) {
+      if (n.closest('nav, aside') || seenEl.has(n)) continue;
+      if (n.parentElement && seenEl.has(n.parentElement)) continue;
+      seenEl.add(n);
+      const isUser = n.matches('[data-testid="user-message"]');
+      const text = toMarkdown(n);
+      if (text) turns.push({role: isUser ? 'user' : 'assistant', text: text.slice(0, 31500), attachments: extractAttachments(n.parentElement || n)});
+    }
+  } else if (provider === 'gemini-web') {
+    const nodes = document.querySelectorAll('user-query, model-response');
+    for (const n of nodes) {
+      if (n.closest('nav, aside')) continue;
+      const isUser = n.tagName === 'USER-QUERY';
+      const contentNode = n.querySelector('.query-text, message-content, .markdown') || n;
+      const text = toMarkdown(contentNode);
+      if (text) turns.push({role: isUser ? 'user' : 'assistant', text: text.slice(0, 31500), attachments: extractAttachments(n)});
+    }
+  }
+
+  return {ok: true, provider, title, isGenerating, count: turns.length, turns: turns.slice(-20)};
+}
+
+/**
+ * Formats a cross-AI relay prompt for one-click insertion into the active conversation composer.
+ */
+export function buildWebRelayDraft({mode = 'independent_3', sourceText = '', sourceLabel = '다른 AI'}) {
+  const clean = String(sourceText || '').trim();
+  if (!clean) return '';
+  if (mode === 'raw') return clean;
+  const guides = {
+    independent_3: `[RIAN 교차검토 · 독립 분석 요청]\n아래 ${sourceLabel}의 내용을 검토하고 누락된 위험, 사실 오류, 논리적 허점과 개선 대안을 한국어로 정리해 주세요.`,
+    cross_review: `[RIAN 교차검토 · 상호 반박 요청]\n아래 ${sourceLabel}의 의견 중 타당한 부분(수용)과 틀리거나 근거가 부족한 부분(반박)을 구분해 근거와 수정안을 제시해 주세요.`,
+    synthesize: `[RIAN 교차검토 · 최종 통합 요청]\n아래 ${sourceLabel}의 검토 결과를 반영해 (1) 최종안 본문, (2) 합의 사항, (3) 남은 이견 및 확인 필요 사항으로 정리해 주세요.`,
+  };
+  return (guides[mode] || guides.independent_3) + '\n\n---\n' + clean;
+}
