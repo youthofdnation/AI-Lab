@@ -1,4 +1,4 @@
-import {origin,site,commander,readSelection,putDraft,fingerprint} from './handoff.js';
+import {origin,canonical,site,commander,readSelection,putDraft,fingerprint} from './handoff.js';
 
 const $=id=>document.getElementById(id);
 const status=(msg,bad=false)=>{$('status').textContent=msg;$('status').classList.toggle('error',bad);};
@@ -59,7 +59,7 @@ async function destination(tab) {
   const check=async mode=>{
     const saved=await fresh(key);
     const item=await run(token.source,commander,origin,mode);
-    if(!saved || saved.match!==token.match || !item || item.target!==tab.url ||
+    if(!saved || saved.match!==token.match || !item || item.target!==canonical(tab.url) ||
        site(item.target)!==item.provider || await identity(item)!==token.match ||
        (await current()).id!==tab.id || Date.now()>saved.replyUntil)throw Error();
     if(mode==='draft' && (item.digest!==saved.digest || Date.now()>saved.draftUntil))throw Error();
@@ -69,7 +69,7 @@ async function destination(tab) {
   header(info.name,labels[info.provider]+' · '+info.target+'\n대화와 계정을 확인하세요. 답변을 가져올 때는 먼저 원하는 부분을 선택하세요.');
   if(token.draftUntil>=Date.now())button('빈 입력창에 초안 넣기',async()=>{
     const draft=await check('draft');
-    const outcome=await run(tab.id,putDraft,draft.target,draft.provider,draft.text);
+    const outcome=await run(tab.id,putDraft,tab.url,draft.provider,draft.text);
     if(outcome==='draft' || outcome==='verify') {
       await store.set({[key]:{...token,draftUntil:0}});
       [...$('choices').children].find(b=>b.textContent==='빈 입력창에 초안 넣기')?.remove();
@@ -78,7 +78,7 @@ async function destination(tab) {
   });
   button('선택한 답변을 협업방 초안으로',async()=>{
     const link=await check('binding');
-    const text=await run(tab.id,readSelection,link.target);
+    const text=await run(tab.id,readSelection,tab.url);
     if(!text){status('답변을 1~32,000자 범위로 먼저 선택하세요.',true);return;}
     if(!await run(token.source,commander,origin,'return',link.link,text)){
       status('협업방 연결과 기존 답변 초안을 확인하세요. 덮어쓰지 않았습니다.',true);return;
@@ -99,7 +99,7 @@ export async function init(){
   if(site(tab.url)){
     if(!chrome.sidePanel)return destination(tab);
     header(labels[site(tab.url)],'현재 대화 주소에 연결된 리안 협업방을 엽니다.');
-    const target=await fingerprint([tab.url]);
+    const target=await fingerprint([canonical(tab.url)]);
     await chrome.sidePanel.setOptions({tabId:tab.id,path:'live.html?tab='+tab.id+'&target='+target,enabled:true});
     // Open directly on the click so Chrome retains the user gesture.
     button('실시간 패널 열기',()=>chrome.sidePanel.open({tabId:tab.id}));

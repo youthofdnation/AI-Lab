@@ -46,6 +46,9 @@
   const badge = (v, custom = null) => '<span class="badge ' + badgeClass(v) + '">' + esc(custom || label(v)) + '</span>';
   const notice = (msg, error = false) => { $('notice').textContent = msg; $('notice').classList.toggle('error', error); };
   const readableError = code => ({
+    REVIEW_SEALED:'이미 승인된 검토입니다. 새 검토에서 다시 요청하세요.',
+    INVALID_REVIEW_SCOPE:'교차검토에 사용할 PC와 읽기 전용 권한을 확인하세요.',
+    SENSITIVE_INPUT:'인증 정보로 보이는 내용이 포함되어 있습니다. 해당 부분을 제거한 후 다시 확인하세요.',
     MOBILE_KEY_REQUIRED: '먼저 권한센터에서 패스키를 등록해 주세요. 실행하지 않았습니다.',
     MOBILE_PROOF_REQUIRED: '새로고침 후 기기에서 인증해 주세요.',
     MOBILE_PROOF_REJECTED: '인증이 만료됐거나 유효하지 않습니다. 요청을 다시 확인해 주세요.',
@@ -107,10 +110,15 @@
   }
 
   function switchView(view) {
+    if(phonePending)return;
+    if(view==='mobile'||view==='review'){
+      setReview(view==='review');
+      view='mobile';
+    }
     activeView = view;
     document.querySelectorAll('.view').forEach(s => s.classList.toggle('active', s.id === 'view-' + view));
     document.querySelectorAll('.nav-tab').forEach(b => {
-      if (b.dataset.view === view) b.setAttribute('aria-current', 'page');
+      if (b.dataset.view === (view==='mobile' && teamMode?'review':view)) b.setAttribute('aria-current', 'page');
       else b.removeAttribute('aria-current');
     });
     if (view === 'mobile')loadPhone();
@@ -454,6 +462,7 @@
   function updateTargets(room) {
     const target = $('ask-target');
     if (!target) return;
+    $('ask-form').hidden=!!room.review_team;
     if(room.mobile_worker){
       target.replaceChildren(new Option('휴대폰 명령','phone'));
       $('ask-device').replaceChildren(new Option(room.mobile_worker,room.mobile_worker));
@@ -549,6 +558,28 @@
       '<div class="muted">총괄 ' + esc(coord?.display_name || '미지정') + ' · 프로젝트 ' + esc(room.project_id) + ' · 공동 기억 rev ' + Number(room.memory_head_revision || 0) + (room.workspace_path ? ' · 작업공간 ' + esc(room.workspace_path) : '') + '</div>' +
       '<div class="roster-strip">' + (roster || '<small>참여 AI 없음</small>') + '</div>';
 
+    if(room.review_team){
+      const final=room.tasks.find(t=>t.kind==='aggregate');
+      const next=document.createElement('div');
+      next.className='review-next';
+      const label=document.createElement('strong');
+      label.textContent='교차검토 · '+room.tasks.filter(t=>t.state==='COMPLETED').length+' / 5 완료';
+      next.append(label);
+      if(final?.state==='COMPLETED' && final.result?.text){
+        const use=document.createElement('button');use.type='button';use.textContent='최종안으로 후속 검토';
+        use.onclick=()=>{
+          if(phonePending)return;
+          if(final.result.text.length>23500){notice('최종안이 길어 자동으로 넣지 않았습니다. 필요한 부분만 선택하세요.');return;}
+          if(phoneText.value && !confirm('작성 중인 요청을 이 최종안으로 교체할까요?'))return;
+          pendingProject=room.project_id;
+          switchView('review');resetImport();
+          phoneText.value='[이전 최종안]\n'+final.result.text+'\n\n[추가 요청]\n';
+          reviewCommand();phoneText.focus();
+        };
+        next.append(use);
+      }
+      $('room-heading').append(next);
+    }
     updateTargets(room);
     updateTimeline(room);
 
@@ -591,13 +622,96 @@
     ).join('') || '<div class="empty">산출물 없음</div>';
   }
 
+  // Local-only selection. Imported text moves to the explicitly signed prompt,
+  // never to a background upload, a shared room, or another provider by default.
+  let teamMode=false,importEpoch=0,transcripts=[],pendingProject=null;
+  function resetImport(){
+    ++importEpoch;transcripts=[];
+    $('review-file').value='';$('review-preview').textContent=$('review-feedback').textContent='';
+    $('review-choice').replaceChildren(new Option('대화 선택',''));
+  }
+  function setReview(on){
+    if(on!==teamMode){
+      stopDictation();phoneText.value='';phoneRequest=null;resetImport();phoneStatus.textContent='';
+      $('phone-provider').value='';$('phone-mode').value='read-only';
+      $('phone-result').hidden=true;
+    }
+    teamMode=on;
+    phoneForm.classList.toggle('review',on);
+    for(const id of ['single-heading','provider-label','mode-label'])$(id).hidden=on;
+    for(const id of ['review-flow','review-import','review-count'])$(id).hidden=!on;
+    $('run-label').textContent=on?'교차검토 시작':'1회 실행';
+    phoneText.maxLength=on?24000:4000;
+    phoneText.placeholder=on?'무엇을 검토할까요? 예) 첨부한 회신 초안의 근거와 표현을 확인하고 최종안을 작성해 줘.':'예) 이 폴더의 프로젝트 이름과 실행 방법을 확인해 줘';
+    if(on)$('phone-mode').value='read-only';
+    reviewCommand();
+  }
+  function readHistory(name,text){
+    if(!/\.json$/i.test(name))return [{label:'텍스트 원문',body:text}];
+    const raw=JSON.parse(text),list=Array.isArray(raw)?raw:(Array.isArray(raw?.conversations)?raw.conversations:[raw]);
+    return list.flatMap((item,i)=>{
+      if(!item || typeof item!=='object')return [];
+      let entries=item.chat_messages??item.messages;
+      if(item.mapping&&item.current_node){
+        const path=[],seen=new Set();let node=item.current_node;
+        while(node){
+          if(seen.has(node)||!Object.hasOwn(item.mapping,node))throw Error('invalid thread');
+          seen.add(node);
+          const el=item.mapping[node];if(el.message)path.push(el.message);node=el.parent;
+        }
+        entries=path.reverse();
+      }
+      if(!Array.isArray(entries))return [];
+      const lines=[];
+      for(const msg of entries){
+        const role=msg?.author?.role||msg?.sender||msg?.role;
+        if(!['user','human','assistant','model'].includes(role)||msg?.metadata?.is_visually_hidden_from_conversation)continue;
+        const parts=msg.content?.parts??msg.parts??msg.content;
+        const value=msg.text||(typeof parts==='string'?parts:Array.isArray(parts)?parts.map(p=>
+          typeof p==='string'?p:(p?.type&&p.type!=='text'?'':p?.text||'')).filter(Boolean).join('\n'):'');
+        if(typeof value==='string'&&value.trim())lines.push((['user','human'].includes(role)?'사용자':'AI')+' · '+value.trim());
+      }
+      return lines.length?[{label:(i+1)+'. '+String(item.title||item.name||'대화').slice(0,96),body:lines.join('\n\n')}]:[];
+    });
+  }
+  $('review-file').onchange=async()=>{
+    const file=$('review-file').files[0];resetImport();
+    const epoch=importEpoch;
+    if(!file||!teamMode)return;
+    if(file.size>20*1024*1024||!/\.(md|txt|json)$/i.test(file.name)){
+      $('review-feedback').textContent='20MB 이하의 TXT, MD, JSON 파일을 선택하세요.';return;
+    }
+    try{
+      const data=await file.arrayBuffer();
+      if(epoch!==importEpoch||phonePending||!teamMode)return;
+      transcripts=readHistory(file.name,new TextDecoder('utf-8',{fatal:true}).decode(data));
+      if(!transcripts.length)throw Error('empty');
+      const select=$('review-choice');
+      transcripts.forEach((x,i)=>select.add(new Option(x.label,String(i))));
+      if(transcripts.length===1){select.value='0';select.onchange();}
+      else $('review-feedback').textContent='이 요청에 필요한 대화 한 건을 선택하세요.';
+    }catch{$('review-feedback').textContent='대화 형식을 읽지 못했습니다. UTF-8 텍스트로 저장해 주세요.';}
+  };
+  $('review-choice').onchange=()=>{
+    const item=transcripts[$('review-choice').value];
+    $('review-preview').textContent=item?.body||'';
+    $('review-feedback').textContent=item?'선택한 본문 '+item.body.length+'자 · 추가한 후 전송 전에 수정할 수 있습니다.':'';
+  };
+  $('review-add').onclick=()=>{
+    const item=transcripts[$('review-choice').value];
+    if(!item||!teamMode||phonePending)return;
+    const next=(phoneText.value+'\n\n[검토 자료]\n'+item.body).trim();
+    if(next.length>24000){$('review-feedback').textContent='합계가 24,000자를 초과해 추가하지 않았습니다. 필요한 범위만 파일로 준비하세요.';return;}
+    phoneText.value=next;resetImport();$('review-import').open=false;reviewCommand();phoneText.focus();
+  };
   let phoneWorkers=[],recording=null,phoneEpoch=0,phoneRequest=null,lastRoom=null,phonePending=false;
   const phoneForm=$('phone-form'),phoneStatus=$('phone-status'),phoneText=$('phone-text');
   initOwnerDevice(null,msg=>{phoneStatus.textContent=msg;},'');
   function reviewCommand(){
     const worker=$('phone-worker'),mode=$('phone-mode');
+    $('review-count').textContent=phoneText.value.length.toLocaleString('ko-KR')+' / 24,000자 · 공유할 수 있는 자료만 포함하세요.';
     $('phone-review').textContent=worker.value?[
-      worker.selectedOptions[0].text,$('phone-folder').value,$('phone-provider').value,
+      worker.selectedOptions[0].text,$('phone-folder').value,teamMode?'Claude · Gemini · Codex':$('phone-provider').value,
       mode.selectedOptions[0].text,phoneText.value.trim()].filter(Boolean).join(' · '):'';
   }
   phoneForm.addEventListener('input',reviewCommand);
@@ -629,6 +743,13 @@
     const b=phoneWorkers.find(x=>x.worker_id===$('phone-worker').value);
     const names={codex:'Codex','claude-code':'Claude Code',antigravity:'Gemini', 'ollama-local':'Ollama'};
     options('phone-folder','작업 폴더 선택',(b?.workspace_hints||[]).map(x=>[x,x]));
+    if(teamMode){
+      const ready=b&&['claude-code','antigravity','codex'].every(p=>b.providers?.[p]?.authOk&&b.providers[p].executable_verified!==false);
+      $('phone-provider').replaceChildren(new Option('공동 검토','review-team-v1'));
+      $('phone-mode').value='read-only';
+      phoneStatus.textContent=b&&!ready?'이 PC에서 Claude Code, Gemini, Codex 세 가지를 모두 연결해야 합니다.':'';
+      return;
+    }
     options('phone-provider','AI 선택',Object.entries(b?.providers||{}).filter(([k,v])=>
       Object.hasOwn(names,k)&&v.authOk&&v.executable_verified!==false).map(([k])=>[k,names[k]]));
   }
@@ -642,19 +763,25 @@
       const projects=[...new Set(list.rooms.map(x=>x.project_id))];
       options('phone-project','프로젝트 선택',projects.map(x=>[x,x]));
       if(projects.length===1)$('phone-project').value=projects[0];
+      if(pendingProject){
+        if(projects.includes(pendingProject))$('phone-project').value=pendingProject;
+        else {phoneText.value='';resetImport();}
+        pendingProject=null;
+      }
       options('phone-worker','실행할 PC 선택',phoneWorkers.map(b=>[b.worker_id,b.hostname+' · '+b.worker_id]));
+      if(teamMode&&phoneWorkers.length===1)$('phone-worker').value=phoneWorkers[0].worker_id;
       phoneChoices();reviewCommand();
       if(!phoneWorkers.length)phoneStatus.textContent='사용 가능한 PC가 없습니다.';
     }catch(e){phoneStatus.textContent=readableError(e.message);}
   }
   $('phone-worker').onchange=()=>{
     $('phone-folder').value=$('phone-provider').value='';
-    phoneChoices();
+    phoneChoices();reviewCommand();
   };
   $('phone-project').onchange=()=>{
-    $('phone-worker').value='';phoneChoices();
+    resetImport();pendingProject=null;$('phone-worker').value='';phoneChoices();
     $('phone-mode').value='read-only';
-    phoneText.value='';phoneStatus.textContent='';$('phone-result').hidden=true;stopDictation();
+    phoneText.value='';phoneStatus.textContent='';$('phone-result').hidden=true;stopDictation();reviewCommand();
   };
   function stopDictation(){
     const old=recording;recording=null;
@@ -670,7 +797,7 @@
     rec.onresult=e=>{
       if(recording!==rec||activeView!=='mobile')return;
       const text=e.results[0][0].transcript;
-      phoneText.value=(phoneText.value+' '+text).trim();phoneText.focus();reviewCommand();
+      phoneText.value=(phoneText.value+' '+text).trim();reviewCommand();phoneText.focus();reviewCommand();
       phoneStatus.textContent='입력한 문장과 작업 대상을 확인하세요.';
     };
     rec.onerror=()=>{if(recording===rec)phoneStatus.textContent='키보드의 마이크로 입력해 주세요.';};
@@ -686,6 +813,14 @@
     const data=Object.fromEntries(new FormData(phoneForm));
     data.prompt=data.prompt.trim();
     if(!data.prompt||!phoneForm.reportValidity())return;
+    if(teamMode){
+      if(data.target_provider!=='review-team-v1'||data.sandbox!=='read-only')return;
+      if(data.prompt.length>24000){phoneStatus.textContent='24,000자 이내로 요청하세요.';return;}
+      const b=phoneWorkers.find(x=>x.worker_id===data.fleet_device_id);
+      if(!['claude-code','antigravity','codex'].every(p=>b?.providers?.[p]?.authOk&&b.providers[p].executable_verified!==false)){
+        phoneStatus.textContent='세 AI가 모두 연결된 PC를 선택하세요.';return;
+      }
+    }else if(data.target_provider==='review-team-v1')return;
     const signature=JSON.stringify(data);
     reviewCommand();
     ++phoneEpoch; // An earlier fleet refresh must not change the target during verification.
@@ -696,12 +831,12 @@
       const approved=await signCommand({...data,confirm:true,idempotency_key:phoneRequest.id});
       phoneStatus.textContent='서명을 확인하고 있습니다.';
       const r=await api('/v2/rooms/api/mobile',{method:'POST',body:approved});
-      phoneRequest=null;lastRoom=r.room_id;
+      phoneRequest=null;lastRoom=r.room_id;resetImport();
       phoneText.value='';$('phone-mode').value='read-only';reviewCommand();
       $('phone-result').hidden=false;
       phoneStatus.textContent='작업 접수 · '+r.fleet_device_id;
       await loadRooms();
-      if(activeView==='mobile'){switchView('rooms');await openRoom(r.room_id);}
+      if(activeView==='mobile'){phonePending=false;switchView('rooms');await openRoom(r.room_id);}
     }catch(e){
       phoneStatus.textContent=interrupted(e)?'인증을 마치지 않아 실행 요청을 보내지 않았습니다. '+retryAdvice():
         e instanceof TypeError?'연결이 끊겼습니다. 재시도 전에 작업방에서 접수 여부를 확인하세요.':readableError(e.message);
@@ -870,7 +1005,8 @@
     }
   });
 
-  if(location.hash==='#mobile')switchView('mobile');
+  if(location.hash==='#review')switchView('review');
+  else if(location.hash==='#mobile')switchView('mobile');
   loadProviders();
   loadRooms().catch(e => notice(readableError(e.message), true));
   setInterval(loadProviders, 20000);

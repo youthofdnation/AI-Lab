@@ -47,7 +47,7 @@ export function roomToolDefinitions() {
             kind: {type: 'string', enum: TASK_KINDS, description: 'Task kind: research, implement, review, aggregate, or custom.'},
             room_id: {type: 'string', description: 'Existing room UUID. Required if multiple active rooms exist in the project. With one active room it can be omitted.'},
             project_id: {type: 'string', description: 'Optional project ID (restricted to authenticated project when using collaboration MCP).'},
-            room_name: {type: 'string', maxLength: 120, description:'For phone or voice commands use mobile:<label> without room_id, an explicitly approved exact fleet_device_id, a matching workspace hint and a stable idempotency_key. Default read-only. Do not transfer another room’s content.'},
+            room_name: {type: 'string', maxLength: 120, description:'For an explicitly authorized read-only Claude Code + Gemini double review and Codex synthesis, use review:<label> with target_provider auto, kind aggregate, sandbox read-only, explicit PC, workspace hint and a stable idempotency_key. Do not include room_id. For phone or voice commands use mobile:<label> without room_id, an explicitly approved exact fleet_device_id, a matching workspace hint and a stable idempotency_key. Default read-only. Do not transfer another room’s content.'},
             room_goal: {type: 'string', maxLength: 4000},
             workspace_path: {type: 'string', maxLength: 500, description: 'Optional project workspace folder name or path hint on the local PC.'},
             fleet_device_id: {type: 'string', maxLength: 80, description: 'Optional target registered Windows/Mac device or bridge worker ID.'},
@@ -413,6 +413,14 @@ export async function callRoomTool({
   if (name === 'rian_v2_room_dispatch') {
     const projectId = resolveProjectId(scopedProjectId, args.project_id);
     const kind = args.kind || 'custom';
+    if(typeof args.room_name==='string' && args.room_name.startsWith('review:')){
+      if(args.room_id || !projectId || (!scopedProjectId && !args.project_id) || args.target_provider!=='auto' ||
+         kind!=='aggregate'||args.sandbox!=='read-only'||args.depends_on?.length)throw Error('INVALID_REVIEW_SCOPE');
+      const batch=rooms.startPeerReview(actor,{projectId,label:args.room_name.slice(7),worker:args.fleet_device_id,
+        workspace:args.workspace_path,prompt:args.prompt,key:args.idempotency_key});
+      return {...batch,room_ui_url:publicOrigin+'/v2/rooms',
+        next_action:'Use room status with the returned room_id and final task_id. Read all five results, checking for failed or cancelled tasks.'};
+    }
     const targetProv = args.target_provider === 'auto'
       ? chooseAutoProvider(rooms, actor, kind)
       : normalizeProvider(args.target_provider);

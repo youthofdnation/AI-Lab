@@ -6,6 +6,7 @@ import {createRequire} from 'node:module';
 import {existsSync,readFileSync} from 'node:fs';
 import {fixture,url,chat} from './web-chat-fixture.mjs';
 import {OwnerCenterStore} from './owner-center-store.mjs';
+import {syntheticPasskey} from './test-passkey.mjs';
 import * as extension from './web-chat-extension/handoff.js';
 const {chromium}=createRequire(import.meta.url)('playwright');
 const executablePath=process.env.CHROMIUM_PATH || (existsSync('/usr/bin/chromium')?'/usr/bin/chromium':undefined);
@@ -18,7 +19,7 @@ async function setup(t){
   const f=await fixture(t);
   const ctx=await browser.newContext({locale:'ko-KR',viewport:{width:1440,height:960},serviceWorkers:'block'});
   const session=new OwnerCenterStore({store:f.store,rpID:new URL(f.origin).hostname})
-    .createSession({tenant:'first',owner:'ann',method:'passkey'});
+    .createSession({tenant:'first',owner:'ann',method:'password'});
   await ctx.addCookies([{name:'__Host-rian_owner',value:session.token,url:f.origin,secure:true,httpOnly:true,sameSite:'Strict'}]);
   const errors=[];
   ctx.on('page',p=>{p.setDefaultTimeout(4500);p.on('pageerror',e=>errors.push(e.message));});
@@ -46,6 +47,17 @@ async function setup(t){
     return route.abort();
   });
   const p=await ctx.newPage();
+  // Local fixture: register a test authenticator and sign actual one-use server challenges.
+  const key=syntheticPasskey(f.origin);
+  const register=async(suffix,data)=>fetch(f.base+'/v2/permissions/api/register/'+suffix,{
+    method:'POST',headers:{cookie:'__Host-rian_owner='+session.token,origin:f.origin,'content-type':'application/json'},
+    body:JSON.stringify(data)}).then(res=>res.json());
+  const challenge=await register('options',{});
+  assert.ok((await register('verify',{challenge_id:challenge.challenge_id,response:key.registration(challenge.optionsJSON.challenge)})).registered);
+  let count=0;
+  await p.exposeFunction('signTestChallenge',challenge=>key.assertion(challenge,++count));
+  await p.addInitScript(()=>{window.SimpleWebAuthnBrowser={browserSupportsWebAuthn:()=>true,
+    startAuthentication:({optionsJSON})=>window.signTestChallenge(optionsJSON.challenge)};});
   p.on('dialog',d=>d.accept());
   return {f,ctx,p,errors};
 }
@@ -310,5 +322,33 @@ test('Phone-sized Korean speech draft needs confirmation and exact PC selection 
   assert.equal(mobile.mobile_worker,'bridge-phone');
   await p.waitForSelector('[data-open-room="'+mobile.room_id+'"][aria-current="true"]');
   assert.equal(f.rooms.getRoom(f.actor,mobile.room_id).tasks[0].prompt,'설치 버전을 확인해 줘');
+  assert.deepEqual(errors,[]);
+});
+
+test('Review screen previews one local thread, sends only on approval, and opens a separate room',async t=>{
+  const {f,p,errors}=await setup(t);
+  const providers=Object.fromEntries(['claude-code','antigravity','codex'].map(n=>[n,{authOk:true,installed:true,executable_verified:true}]));
+  f.rooms.registerBridgeHeartbeat(f.actor,{workerId:'bridge-team',hostname:'target',workspaceHints:['test-folder'],providers});
+  await p.setViewportSize({width:390,height:844});
+  await p.goto(f.origin+'/v2/rooms#review');
+  await p.selectOption('#phone-folder','test-folder');
+  await p.click('#review-import summary');
+  await p.setInputFiles('#review-file',{name:'conversations.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify([
+    {title:'unrelated',chat_messages:[{sender:'human',text:'must-not-share'}]},
+    {title:'approved',mapping:{a:{message:{author:{role:'user'},content:{parts:['draft']}}},
+      b:{parent:'a',message:{author:{role:'assistant'},content:{parts:['second']}}},
+      c:{parent:'a',message:{author:{role:'assistant'},content:{parts:['other-branch']}}}},current_node:'b'}]))});
+  await p.selectOption('#review-choice','1');
+  assert.match(await p.innerText('#review-preview'),/second/);
+  await p.fill('#phone-text','검토해 줘');
+  await p.click('#review-add');
+  assert.equal(f.rooms.listRooms(f.actor).length,1);
+  assert.ok(await p.locator('#phone-form').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  await p.click('#phone-submit');
+  await p.waitForSelector('.review-next');
+  const r=f.rooms.listRooms(f.actor).find(x=>x.review_team);
+  assert.ok(r);const full=f.rooms.getRoom(f.actor,r.room_id);
+  assert.equal(full.tasks.length,5);
+  for(const task of full.tasks){assert.match(task.prompt,/second/);assert.doesNotMatch(task.prompt,/must-not-share|other-branch/);}
   assert.deepEqual(errors,[]);
 });

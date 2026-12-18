@@ -1,4 +1,4 @@
-import {site,fingerprint} from './handoff.js';
+import {site,canonical,fingerprint} from './handoff.js';
 import {pair,exchange} from './live-api.mjs';
 
 const $=id=>document.getElementById(id);
@@ -25,7 +25,7 @@ async function pin(epoch){
   let ok=false;
   try{
     const tab=await chrome.tabs.get(tabId);
-    ok=tab.active && !document.hidden && !tab.pendingUrl && site(tab.url) && await fingerprint([tab.url])===target;
+    ok=tab.active && !document.hidden && !tab.pendingUrl && site(tab.url) && await fingerprint([canonical(tab.url)])===target;
   }catch{}
   if(generation!==epoch)return false;
   if(ok)return true;

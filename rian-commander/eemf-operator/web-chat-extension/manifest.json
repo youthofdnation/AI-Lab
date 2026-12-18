@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "RIAN 웹 대화 이어가기",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "프로젝트별 대화 옆에서 실시간으로 리안 협업방과 연결합니다. 웹 채팅 초안과 선택한 답변도 직접 옮길 수 있습니다.",
   "minimum_chrome_version": "116",
   "permissions": [
