@@ -46,6 +46,8 @@
   const badge = (v, custom = null) => '<span class="badge ' + badgeClass(v) + '">' + esc(custom || label(v)) + '</span>';
   const notice = (msg, error = false) => { $('notice').textContent = msg; $('notice').classList.toggle('error', error); };
   const readableError = code => ({
+    WEB_PANEL_REQUIRED:'선택한 작업방에서 대상 웹 패널을 모두 연결하고 일시정지를 해제하세요.',
+    WEB_PANEL_TARGET:'대상 웹 서비스를 선택해 주세요.',
     REVIEW_SEALED:'이미 승인된 검토입니다. 새 검토에서 다시 요청하세요.',
     INVALID_REVIEW_SCOPE:'교차검토에 사용할 PC와 읽기 전용 권한을 확인하세요.',
     SENSITIVE_INPUT:'인증 정보로 보이는 내용이 포함되어 있습니다. 해당 부분을 제거한 후 다시 확인하세요.',
@@ -847,11 +849,33 @@
 
   // --- 0. Unified AI Hub (Web Live + Local CLI + Official API strictly separated) ---
   let hubState = null;
+  let hubEpoch = 0;
+  let webRequest = null;
+  function configureWebRoom(){
+    const web=$('hub-exec-path').value==='web_live';
+    const room=$('hub-panel-room');
+    const focus=$('hub-focus-ai');
+    room.hidden=!web;
+    for(const option of focus.options){
+      if(!['codex','chatgpt-web'].includes(option.value))continue;
+      option.hidden=option.disabled=web?option.value==='codex':option.value==='chatgpt-web';
+      if(option.selected && option.disabled)focus.value='';
+    }
+    const rooms=hubState?.execution_paths?.web_live?.panel_rooms || [];
+    const prev=room.value;
+    room.replaceChildren(new Option(rooms.length?'웹 패널 작업방 선택':'연결된 웹 패널 없음',''));
+    for(const r of rooms)room.add(new Option(r.name+' · '+r.providers.join(', '),r.room_id));
+    room.value=rooms.some(r=>r.room_id===prev)?prev:'';
+  }
+  $('hub-exec-path').addEventListener('change',configureWebRoom);
   async function loadHub(projectOverride = null) {
     try {
       const pid = projectOverride || $('hub-project')?.value || current?.project_id || '';
       const q = pid ? '?project_id=' + encodeURIComponent(pid) : '';
-      hubState = await api('/v2/rooms/api/hub' + q);
+      const epoch=++hubEpoch;
+      const data=await api('/v2/rooms/api/hub' + q);
+      if(epoch!==hubEpoch)return;
+      hubState=data;
       renderHub();
     } catch (e) {
       notice('통합 제어 상태를 불러오지 못했습니다: ' + e.message, true);
@@ -866,19 +890,20 @@
         '<option value="' + esc(p) + '"' + (p === hubState.project_id ? ' selected' : '') + '>프로젝트: ' + esc(p) + '</option>'
       ).join('');
     }
+    configureWebRoom();
     const webServices = hubState.execution_paths?.web_live?.services || [];
     const eem = hubState.execution_paths?.local_cli?.eem_pc || {};
     const cliProvs = hubState.execution_paths?.local_cli?.providers || [];
     const apiPath = hubState.execution_paths?.official_api || {};
     const anyAutoSync = webServices.some(s => s.connected && s.auto_sync && !s.sync_paused);
     const toggleBtn = $('hub-autosync-btn');
-    if (toggleBtn) toggleBtn.textContent = anyAutoSync ? '자동 동기화 ON (클릭해 일시정지)' : '자동 동기화 OFF (클릭해 켜기)';
+    if (toggleBtn) toggleBtn.textContent = anyAutoSync ? '서버 수집 허용 중 · 일시정지' : '자동 동기화 OFF (클릭해 켜기)';
 
     const labelMap = {'chatgpt-web': 'ChatGPT 웹', 'claude-web': 'Claude 웹', 'gemini-web': 'Gemini 웹'};
     const cards = webServices.map(s => {
       const dotCls = s.connected ? (s.sync_paused ? '' : 'ready') : '';
-      const stateTxt = s.connected ? (s.live_panel_active ? '● 실시간 연결됨' : '● 주소 연결됨') : '○ 미연결';
-      const syncTxt = s.connected ? (s.sync_paused ? '일시정지' : (s.auto_sync ? '자동 동기화 ON' : '수동')) : '웹 대화 미연결';
+      const stateTxt = s.connected ? (s.live_panel_active ? '패널 등록됨' : '주소만 등록됨') : '○ 미연결';
+      const syncTxt = s.connected ? (s.sync_paused ? '일시정지' : (s.auto_sync ? '서버 수집 허용 · 패널에서 별도 시작' : '수동')) : '웹 대화 미연결';
       const detail = [
         s.title ? '제목: ' + s.title : '',
         s.last_sync_at ? '최근: ' + displayTime(s.last_sync_at) : '',
@@ -923,8 +948,22 @@
     const executionPath = $('hub-exec-path')?.value || 'local_cli';
     const focusProvider = $('hub-focus-ai')?.value || null;
     const roomId = executionPath === 'web_live'
-      ? (hubState?.execution_paths?.web_live?.services?.find(s => s.connected)?.room_id || current?.room_id || null)
+      ? $('hub-panel-room').value
       : (modeOverride === 'apply_selected' ? (current?.room_id || null) : null);
+    if(projectId!==hubState?.project_id)return notice('프로젝트 정보를 다시 확인해 주세요.',true);
+    let requestKey='hub-'+crypto.randomUUID();
+    if(executionPath==='web_live' && modeOverride!=='recall_history'){
+      const room=hubState.execution_paths.web_live.panel_rooms.find(r=>r.room_id===roomId);
+      if(!room)return notice('먼저 대상 패널을 연결하고 작업방을 직접 선택하세요.',true);
+      if(!draftText && !$('hub-command').value.trim())return notice('검토 자료 또는 지시를 입력하세요.',true);
+      const contents=JSON.stringify([projectId,roomId,command,draftText,modeOverride,focusProvider]);
+      if(webRequest?.contents===contents){
+        if(webRequest.done)return notice('같은 요청이 이미 패널에 등록됐습니다. 대화별 수신 상태를 확인하세요.');
+        requestKey=webRequest.key;
+      }
+      if(!confirm(projectId+' · '+room.name+'\n대상 '+(focusProvider||room.providers.join(', '))+'\n이 작업방에 요청을 기록하고 대상 패널에 표시합니다. 사이트 전송은 직접 확인합니다.'))return;
+      webRequest={contents,key:requestKey};
+    }
     await action(async () => {
       const res = await api('/v2/rooms/api/hub/command', {
         method: 'POST',
@@ -936,11 +975,15 @@
           mode: modeOverride,
           focus_provider: focusProvider,
           execution_path: executionPath,
-          idempotency_key: 'hub-' + projectId + '-' + Date.now(),
+          idempotency_key: requestKey,
         },
       });
+      if(webRequest?.key===requestKey)webRequest.done=true;
+      if($('hub-project').value!==projectId)return;
       const out = $('hub-output');
-      if (res.mode === 'recall_history') {
+      if (res.delivery_state==='panel_queued') {
+        out.textContent='#'+res.message_seq+' · '+res.linked_web_services.map(x=>x.provider).join(', ')+' · '+res.notice;
+      } else if (res.mode === 'recall_history') {
         out.innerHTML = res.reviews?.length
           ? res.reviews.map(rv => '<div class="card"><strong>' + esc(rv.name) + ' · ' + esc(rv.final_title) + '</strong><pre style="white-space:pre-wrap;margin-top:8px">' + esc(rv.final_text) + '</pre></div>').join('')
           : '<div class="empty">이 프로젝트의 이전 완료 검토가 없습니다.</div>';
@@ -954,7 +997,12 @@
     }, modeOverride === 'recall_history' ? '이전 검토 결과 조회 완료' : 'AI 협업 명령 접수 완료');
   }
 
-  $('hub-project')?.addEventListener('change', () => loadHub($('hub-project').value));
+  $('hub-project')?.addEventListener('change', () => {
+    $('hub-draft').value=$('hub-command').value=$('hub-panel-room').value='';
+    $('hub-output').replaceChildren();
+    webRequest=null;
+    loadHub($('hub-project').value);
+  });
   $('hub-refresh')?.addEventListener('click', () => loadHub());
   $('hub-run-nl')?.addEventListener('click', () => executeHubCommand(null));
   $('hub-autosync-btn')?.addEventListener('click', async () => {

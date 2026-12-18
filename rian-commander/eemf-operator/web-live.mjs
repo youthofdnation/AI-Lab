@@ -58,7 +58,22 @@ export class WebLive {
       .all(row.id,this.now());
   }
   origin(msg){
-    return this.db.prepare('SELECT identity_hash,channel FROM agent_web_origin WHERE message_id=?').get(msg);
+    return this.db.prepare('SELECT identity_hash,channel,target_providers_json FROM agent_web_origin WHERE message_id=?').get(msg);
+  }
+
+  // An explicit web review goes only to the current room’s paired browser panels.
+  // Do not widen the allowlist for ordinary assignments or create an API delivery.
+  queueReview(actor,room,project,providers,key,body){
+    this.rooms.assertRoomProject(actor,room,project);
+    const targets=[...new Set(providers)].sort();
+    requireOK(targets.length>0 && targets.every(p=>Object.hasOwn(names,p)),'WEB_PANEL_TARGET');
+    const active=this.db.prepare(`SELECT l.provider FROM agent_web_links l
+      JOIN agent_web_live s ON s.link_id=l.id JOIN agent_rooms r ON r.id=l.room_id
+      WHERE l.room_id=? AND s.project=? AND s.mode='panel' AND s.paired=1 AND s.expires>?
+      AND l.sync_paused=0 AND r.state NOT IN ('PAUSED','STOPPED')`).all(room,project,this.now());
+    requireOK(targets.every(p=>active.some(link=>link.provider===p)),'WEB_PANEL_REQUIRED');
+    return this.record(actor,{room_id:room, identity_hash:'hub:'+room},'directive',
+      digest(['hub',key]),body,'owner:'+actor.id,{sourceProvider:'owner',targetProviders:targets,reviewRound:1});
   }
 
   // The association is committed WITH the encrypted message. Never trust
@@ -75,9 +90,12 @@ export class WebLive {
     const eventHash=digest(['web-live-v1',row.room_id,row.identity_hash,channel,externalId]);
     const previous=this.db.prepare('SELECT message_id FROM agent_web_origin WHERE event_hash=?').get(eventHash);
     const msg=previous?this.rooms.getMessage(actor,row.room_id,previous.message_id):
-      this.rooms.postMessage(actor,row.room_id,{kind:'chat',fromId,body,recordMemory:false,
+      this.rooms.postMessage(actor,row.room_id,{kind:channel==='directive'?'assignment':'chat',fromId,body,recordMemory:false,
         webOrigin:{identity:row.identity_hash,channel,eventHash}});
     requireOK(msg.body===body,'WEB_REPLY_CONFLICT');
+    if(previous && channel==='directive'){
+      requireOK(this.origin(previous.message_id).target_providers_json===JSON.stringify(meta.targetProviders),'WEB_REPLY_CONFLICT');
+    }
     if(!previous){
       this.db.prepare('UPDATE agent_web_origin SET content_sha256=?, source_provider=?, target_providers_json=?, review_round=? WHERE message_id=?')
         .run(contentSha, meta.sourceProvider||row.provider||null, meta.targetProviders?JSON.stringify(meta.targetProviders):null, round, msg.message_id);
@@ -158,7 +176,8 @@ export class WebLive {
     }
     requireOK(!['STOPPED','PAUSED'].includes(g.state),'LIVE_PAUSED');
     if(action==='publish'){
-      requireOK(typeof input.body==='string' && input.body.trim() && input.body.length<=32000);
+      const capture=g.mode==='panel' && (input.role==='user'||input.role==='assistant');
+      requireOK(typeof input.body==='string' && input.body.trim() && input.body.length<=(capture?64000:32000));
       if(input.auto===true && (g.sync_paused===1 || g.auto_sync===0))throw Error('LIVE_PAUSED');
       // Connector deliveries echoed by the transport are not inbound posts.
       if(input.echo_of!=null){
@@ -176,7 +195,7 @@ export class WebLive {
         : '';
       const label=g.mode==='panel'?(roleTag?`리안 패널 · ${roleTag}`:'리안 패널'):'연결기';
       const body='['+names[g.provider]+' · '+label+']\n'+input.body.trim()+attachNote;
-      return this.record(actor,{...g,id:g.link_id},g.mode,input.event_id,body,'web:'+g.provider,{
+      return this.record(actor,{...g,id:g.link_id},capture?'capture':g.mode,input.event_id,body,'web:'+g.provider,{
         sourceProvider:g.provider,
         targetProviders:Array.isArray(input.target_providers)?input.target_providers:null,
         reviewRound:Number.isInteger(input.review_round)?input.review_round:0,
@@ -210,7 +229,10 @@ export class WebLive {
       const src=this.origin(m.message_id);
       const announced=src?.channel==='note'||src?.channel==='panel';
       // A machine reply can appear in panels but never starts an AI loop.
+      const targeted=src?.channel==='directive' && JSON.parse(src.target_providers_json||'[]').includes(g.provider);
       const visible=relay ? announced && src.identity_hash!==g.identity_hash :
+        src?.channel==='directive' ? targeted :
+        src?.channel==='capture' ||
         announced || src?.channel==='connector' || (g.scope==='room' && publicKinds.has(m.kind) && !m.to_id);
       if(visible){
         const n=Buffer.byteLength(m.body);
