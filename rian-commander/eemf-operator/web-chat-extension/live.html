@@ -1,14 +1,24 @@
 <!doctype html>
 <html lang="ko">
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>리안 협업방</title><link rel="stylesheet" href="live.css">
-<header><div><b>RIAN</b> / 실시간 협업방</div><button id="stop" hidden>연결 해제</button></header>
+<title>리안 실시간 웹 협업</title><link rel="stylesheet" href="live.css">
+<header><div><b>RIAN</b> / 웹 대화 통합 0.3</div><div class="hdr-btns"><button id="pause" hidden>일시정지</button><button id="stop" hidden>연결 해제</button></div></header>
 <section><strong id="title">대화 연결</strong><small id="scope"></small>
+<div id="controls" class="ctrl-row" hidden>
+  <label class="toggle"><input type="checkbox" id="autosync" checked> 완료된 답변 자동 수집</label>
+  <button type="button" id="collect-now">지금 수집</button>
+  <select id="relay-mode" aria-label="전달 프롬프트 모드">
+    <option value="independent_3">전달: 독립 검토</option>
+    <option value="cross_review">전달: 상호 반박</option>
+    <option value="synthesize">전달: 최종 통합</option>
+    <option value="raw">전달: 원문 그대로</option>
+  </select>
+</div>
 <p id="status" role="status">연결을 확인하고 있습니다.</p></section>
 <form id="pair" hidden><label>연결 코드<input id="code" required type="password" maxlength="47" autocomplete="off"></label>
 <button>이 대화에 연결</button><p>협업방에서 웹 대화 이어가기 → 실시간 동기화 → 패널 연결 코드 발급을 선택하세요.</p></form>
 <main id="feed" role="log" aria-label="실시간 공유 글"></main>
-<form id="write" hidden><small>이 방의 패널 및 다른 서비스의 연결기와 공유합니다. AI 웹 대화 본문에는 직접 보내야 합니다.</small>
+<form id="write" hidden><small>수집된 메시지 또는 직접 입력한 글을 같은 프로젝트의 다른 AI 패널과 공유합니다. 원클릭으로 현재 입력창에 넣을 수 있습니다.</small>
 <textarea id="body" aria-label="협업방에 공유할 글" maxlength="32000" required placeholder="이 작업방에 공유할 글"></textarea>
 <button id="send">협업방에 공유</button><small id="result" role="status"></small></form>
 <script type="module" src="live.js"></script>
