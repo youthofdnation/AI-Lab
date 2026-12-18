@@ -7,7 +7,7 @@
     ['gemini-web','Gemini','https://gemini.google.com/app','https://gemini.google.com/app/…']
   ];
   const messages={
-    INVALID_WEB_URL:'선택한 서비스의 개인 대화 주소만 입력해 주세요. 공유 링크나 검색어가 붙은 주소는 사용할 수 없습니다.',
+    INVALID_WEB_URL:'선택한 서비스의 개인 대화 주소만 입력해 주세요. 공유 링크와 추가 검색어는 지원하지 않습니다. Gemini 언어 설정과 Claude 아티팩트 번호는 자동으로 제외합니다.',
     WEB_PROJECT_PINNED:'다른 프로젝트에 사용한 대화입니다. 이 프로젝트 전용 대화 주소를 입력하세요.',
     WEB_ALREADY_LINKED:'같은 작업방에 연결이 있거나 이 대화가 다른 작업방에 연결되어 있습니다.',
     WEB_LINK_STALE:'대화 연결 또는 확인 범위가 바뀌었습니다. 새로고침해 주세요.',

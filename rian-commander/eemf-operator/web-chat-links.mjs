@@ -23,7 +23,12 @@ const yyyy = n => new Date(n * 1000).toISOString().replace('T',' ').slice(0,19)+
 
 export function conversationLink(provider, url) {
   check(sites.has(provider) && typeof url === 'string' && url.length < 320, 'INVALID_WEB_URL');
-  const value = url.trim().replace(/\/$/, '');
+  const [path,...q]=url.trim().split('?');
+  check(q.length===0 || (q.length===1 && (
+    (provider==='gemini-web' && /^hl=[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8}){0,2}$/.test(q[0])) ||
+    (provider==='claude-web' && /^artifact=[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(q[0]))
+  )), 'INVALID_WEB_URL');
+  const value = path.replace(/\/$/, '');
   const match = sites.get(provider)[1].exec(value);
   check(match, 'INVALID_WEB_URL');
   return {value, chat:match[1]};

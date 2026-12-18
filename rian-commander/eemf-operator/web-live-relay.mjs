@@ -4,7 +4,7 @@ import {pathToFileURL} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {pair,exchange} from './web-chat-extension/live-api.mjs';
 import {apiAdapter,settings} from './web-live-providers.mjs';
-import {site,fingerprint} from './web-chat-extension/handoff.js';
+import {site,canonical,fingerprint} from './web-chat-extension/handoff.js';
 
 const check=(value,message='ADAPTER_PROTOCOL')=>{if(!value)throw Error(message);};
 const route=s=>({project_id:s.project_id,room_id:s.room_id,provider:s.provider,target:s.target,stream:s.stream});
@@ -63,7 +63,7 @@ export async function connect(env,base){
   check(!config || !endpoint,'INVALID_SETTINGS');
   const transport=config?null:adapter(endpoint,secret);
   check(site(url)&&file&&project_id&&room_id,'INVALID_SETTINGS');
-  const pinned={target:await fingerprint([url]),provider:site(url),room_id,project_id,mode:'connector',
+  const pinned={target:await fingerprint([canonical(url)]),provider:site(url),room_id,project_id,mode:'connector',
     adapter_id:await fingerprint(config?['api',config]:[new URL(endpoint).origin,secret])};
   let s;
   if(code){

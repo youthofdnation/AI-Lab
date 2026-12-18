@@ -271,7 +271,18 @@ small,.muted{font-size:12px;color:var(--muted)}
 #phone-form :is(select,button){min-height:44px}
 #phone-form textarea{min-height:128px}
 #phone-status{white-space:pre-wrap;overflow-wrap:anywhere}
-#phone-form [hidden]{display:none}
+#phone-form [hidden],#ask-form[hidden]{display:none}
+#review-flow{background:var(--surface,#f4f8f7);padding:14px;border:1px solid #c2dfd6;color:#123d34;border-radius:12px}
+#review-flow strong{font-size:15px}
+#review-flow p{margin:6px 0 0;font-size:14px;line-height:1.6}
+#review-import{border:1px solid #bad7cf;border-radius:10px;padding:12px;min-width:0}
+#review-import summary{cursor:pointer;font-weight:600}
+#review-import label{margin-top:10px}
+#review-preview{max-height:180px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+#phone-review{max-height:155px;overflow:auto}
+#phone-form.review #phone-text{min-height:165px}
+#phone-form.review #phone-mode{pointer-events:none}
+.review-next{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 </style>
 </head>
 <body>
@@ -282,6 +293,7 @@ small,.muted{font-size:12px;color:var(--muted)}
   </div>
   <nav class="main-nav" aria-label="메인 메뉴">
     <button class="nav-tab" data-view="rooms" aria-current="page">AI 협업방</button>
+    <button class="nav-tab" data-view="review">AI 교차검토</button>
     <button class="nav-tab" data-view="mobile">휴대폰 명령</button>
     <button class="nav-tab" data-view="executions">원격 실행</button>
     <button class="nav-tab" data-view="providers">연결된 AI</button>
@@ -300,13 +312,25 @@ small,.muted{font-size:12px;color:var(--muted)}
 
   <section id="view-mobile" class="view" aria-label="휴대폰 명령">
     <form id="phone-form" class="card stack">
-      <div><h2>휴대폰에서 PC에 작업 요청</h2><p class="muted">작업할 PC와 폴더를 직접 선택하세요. 이전 대화와 공동 기억은 전송하지 않습니다.</p></div>
+      <div id="review-flow" hidden><strong>Claude와 Gemini가 서로 검토하고 Codex가 최종안을 씁니다</strong>
+        <p>독립 의견 2건 → 상호 검토 2건 → 최종안 1건</p>
+        <p>아래 요청과 추가한 자료를 세 AI가 공유합니다. 선택한 PC에서 읽기 전용으로 5회 실행합니다. 다른 방의 대화는 포함하지 않으며 메일은 발송하지 않습니다.</p></div>
+      <div id="single-heading"><h2>휴대폰에서 PC에 작업 요청</h2><p class="muted">작업할 PC와 폴더를 직접 선택하세요. 이전 대화와 공동 기억은 전송하지 않습니다.</p></div>
       <label>프로젝트<select id="phone-project" name="project_id" required></select></label>
       <label>실행 PC<select id="phone-worker" name="fleet_device_id" required></select></label>
       <label>작업 폴더<select id="phone-folder" name="workspace_path" required></select></label>
-      <label>실행 AI<select id="phone-provider" name="target_provider" required></select></label>
-      <label>권한<select name="sandbox" id="phone-mode"><option value="read-only">읽기 전용</option><option value="workspace-write">작업 폴더 수정 허용</option></select></label>
+      <label id="provider-label">실행 AI<select id="phone-provider" name="target_provider" required></select></label>
+      <label id="mode-label">권한<select name="sandbox" id="phone-mode"><option value="read-only">읽기 전용</option><option value="workspace-write">작업 폴더 수정 허용</option></select></label>
+      <details id="review-import" hidden><summary>기존 대화나 초안 가져오기</summary>
+        <small>내보낸 TXT, MD 또는 대화 JSON에서 한 건씩 선택하세요. 파일은 브라우저에서만 읽습니다. 첨부 이미지와 파일은 포함하지 않습니다.</small>
+        <label>파일 선택<input type="file" id="review-file" accept=".txt,.md,.json"></label>
+        <label>가져올 대화<select id="review-choice"><option value="">대화 선택</option></select></label>
+        <pre id="review-preview"></pre>
+        <button type="button" class="secondary" id="review-add">선택한 내용을 요청에 추가</button>
+        <p role="status" id="review-feedback"></p>
+      </details>
       <label>작업 내용<textarea id="phone-text" name="prompt" required maxlength="4000" placeholder="예) 이 폴더의 프로젝트 이름과 실행 방법을 확인해 줘"></textarea></label>
+      <small id="review-count" hidden></small>
       <small>휴대폰 키보드의 마이크로 입력할 수 있습니다. 아래 음성 입력은 브라우저의 음성 인식 서비스를 사용합니다. 전송 전에 내용을 확인하세요.</small>
       <div id="memory-desktop" hidden><label>인증 방법<select id="memory-auth-device">
         <option value="key">USB 보안키</option><option value="local">Windows Hello · Touch ID</option>
@@ -315,7 +339,7 @@ small,.muted{font-size:12px;color:var(--muted)}
       <small id="memory-auth-info"></small>
       <small id="phone-review" aria-live="polite" style="white-space:pre-wrap;overflow-wrap:anywhere"></small>
       <div class="row"><button type="button" class="secondary" id="phone-mic">음성 입력</button>
-        <button type="submit" id="phone-submit"><span data-method-label>패스키</span> 인증 후 1회 실행</button>
+        <button type="submit" id="phone-submit"><span data-method-label>패스키</span> 인증 후 <span id="run-label">1회 실행</span></button>
         <a href="/v2/permissions" target="_blank" rel="noopener">패스키 등록·관리</a></div>
       <p id="phone-status" role="status"></p>
       <button type="button" id="phone-result" hidden>실행 결과 보기</button>
@@ -610,9 +634,10 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
       if (method === 'POST' && (path === '/v2/rooms/api/mobile' || path === '/v2/rooms/api/mobile/options')) {
         const body=await readJson(request);
         const {project_id,fleet_device_id,workspace_path,target_provider,prompt,idempotency_key,sandbox}=body;
+        const team=target_provider==='review-team-v1';
         if(body.confirm!==true || !['read-only','workspace-write'].includes(sandbox) ||
-          typeof prompt!=='string'||!prompt.trim()||prompt.length>4000 ||
-          !UUID.test(idempotency_key||'') || !['codex','claude-code','antigravity','ollama-local'].includes(target_provider))
+          typeof prompt!=='string'||!prompt.trim()||prompt.length>(team?24000:4000) ||
+          !UUID.test(idempotency_key||'') || (team?sandbox!=='read-only':!['codex','claude-code','antigravity','ollama-local'].includes(target_provider)))
           return fail('MOBILE_CONFIRM_REQUIRED',400);
         if(!project_id || !rooms.listRooms(actor,{projectId:project_id,limit:1}).length)return fail('ROOM_NOT_FOUND',404);
         // Browser commands require a fresh owner assertion. Service callers retain their own
@@ -643,6 +668,8 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
               return fail('UNAUTHENTICATED',401);
           }catch{return fail('MOBILE_PROOF_REJECTED',403);}
         }
+        if(team)return json(rooms.startPeerReview(actor,{projectId:project_id,label:'공동검토',worker:fleet_device_id,
+          workspace:workspace_path,prompt,key:idempotency_key}),201);
         const key=createHash('sha256').update(JSON.stringify([project_id,fleet_device_id,workspace_path])).digest('hex').slice(0,20);
         const result=await callRoomTool({rooms,actor,scopedProjectId:project_id,publicOrigin,
           callerProvider:'owner',callerClientId:'owner',name:'rian_v2_room_dispatch',
