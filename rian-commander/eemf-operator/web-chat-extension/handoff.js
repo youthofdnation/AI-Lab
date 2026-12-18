@@ -223,10 +223,11 @@ export function extractConversationMessages(expectedCanonical, provider) {
     const nodes = document.querySelectorAll('[data-message-author-role]');
     for (const n of nodes) {
       if (n.closest('nav, aside')) continue;
-      const role = n.getAttribute('data-message-author-role') === 'user' ? 'user' : 'assistant';
+      const role = n.getAttribute('data-message-author-role');
+      if(!['user','assistant'].includes(role))continue;
       const contentNode = n.querySelector('.markdown, .whitespace-pre-wrap') || n;
       const text = toMarkdown(contentNode);
-      if (text) turns.push({role, text: text.slice(0, 31500), attachments: extractAttachments(n.closest('article') || n)});
+      if (text) turns.push({role, text, attachments: extractAttachments(n.closest('article') || n)});
     }
   } else if (provider === 'claude-web') {
     const nodes = document.querySelectorAll('[data-testid="user-message"], .font-claude-response, [data-is-streaming]');
@@ -237,7 +238,7 @@ export function extractConversationMessages(expectedCanonical, provider) {
       seenEl.add(n);
       const isUser = n.matches('[data-testid="user-message"]');
       const text = toMarkdown(n);
-      if (text) turns.push({role: isUser ? 'user' : 'assistant', text: text.slice(0, 31500), attachments: extractAttachments(n.parentElement || n)});
+      if (text) turns.push({role: isUser ? 'user' : 'assistant', text, attachments: extractAttachments(n.parentElement || n)});
     }
   } else if (provider === 'gemini-web') {
     const nodes = document.querySelectorAll('user-query, model-response');
@@ -246,11 +247,11 @@ export function extractConversationMessages(expectedCanonical, provider) {
       const isUser = n.tagName === 'USER-QUERY';
       const contentNode = n.querySelector('.query-text, message-content, .markdown') || n;
       const text = toMarkdown(contentNode);
-      if (text) turns.push({role: isUser ? 'user' : 'assistant', text: text.slice(0, 31500), attachments: extractAttachments(n)});
+      if (text) turns.push({role: isUser ? 'user' : 'assistant', text, attachments: extractAttachments(n)});
     }
   }
 
-  return {ok: true, provider, title, isGenerating, count: turns.length, turns: turns.slice(-20)};
+  return {ok: true, provider, title, isGenerating, count: turns.length, turns};
 }
 
 /**

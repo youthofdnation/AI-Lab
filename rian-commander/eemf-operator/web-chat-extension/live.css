@@ -27,3 +27,6 @@ button:disabled{opacity:.55;cursor:default}
 input,textarea{font:inherit;width:100%;padding:10px;border-radius:8px;border:1px solid #bbcbd7;margin:8px 0;resize:vertical}
 textarea{height:76px;max-height:32vh}
 #send,#pair button{width:100%}
+
+.item-bar input[type=checkbox]{width:auto;cursor:pointer;accent-color:#126653}
+#combine{color:white;background:#106154}

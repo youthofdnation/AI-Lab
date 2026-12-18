@@ -2,23 +2,24 @@
 <html lang="ko">
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>리안 실시간 웹 협업</title><link rel="stylesheet" href="live.css">
-<header><div><b>RIAN</b> / 웹 대화 통합 0.3</div><div class="hdr-btns"><button id="pause" hidden>일시정지</button><button id="stop" hidden>연결 해제</button></div></header>
+<header><div><b>RIAN</b> / 웹 대화 통합 0.3.1</div><div class="hdr-btns"><button id="pause" hidden>일시정지</button><button id="stop" hidden>연결 해제</button></div></header>
 <section><strong id="title">대화 연결</strong><small id="scope"></small>
 <div id="controls" class="ctrl-row" hidden>
-  <label class="toggle"><input type="checkbox" id="autosync" checked> 완료된 답변 자동 수집</label>
-  <button type="button" id="collect-now">지금 수집</button>
+  <label class="toggle"><input type="checkbox" id="autosync"> 지금부터 새 질문과 답변 수집</label>
+  <button type="button" id="collect-now">마지막 글 확인 후 공유</button>
   <select id="relay-mode" aria-label="전달 프롬프트 모드">
     <option value="independent_3">전달: 독립 검토</option>
     <option value="cross_review">전달: 상호 반박</option>
     <option value="synthesize">전달: 최종 통합</option>
     <option value="raw">전달: 원문 그대로</option>
   </select>
+  <button type="button" id="combine" hidden>선택한 글 함께 넣기</button>
 </div>
 <p id="status" role="status">연결을 확인하고 있습니다.</p></section>
 <form id="pair" hidden><label>연결 코드<input id="code" required type="password" maxlength="47" autocomplete="off"></label>
 <button>이 대화에 연결</button><p>협업방에서 웹 대화 이어가기 → 실시간 동기화 → 패널 연결 코드 발급을 선택하세요.</p></form>
 <main id="feed" role="log" aria-label="실시간 공유 글"></main>
-<form id="write" hidden><small>수집된 메시지 또는 직접 입력한 글을 같은 프로젝트의 다른 AI 패널과 공유합니다. 원클릭으로 현재 입력창에 넣을 수 있습니다.</small>
+<form id="write" hidden><small>수집한 질문, 답변, 대화 제목과 첨부 이름은 이 작업방에 저장됩니다. 패널에서 초안을 넣은 뒤 사이트 전송은 직접 확인하세요.</small>
 <textarea id="body" aria-label="협업방에 공유할 글" maxlength="32000" required placeholder="이 작업방에 공유할 글"></textarea>
 <button id="send">협업방에 공유</button><small id="result" role="status"></small></form>
 <script type="module" src="live.js"></script>

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "RIAN 웹 대화 통합 및 교차검토",
-  "version": "0.3.0",
-  "description": "승인된 ChatGPT·Claude·Gemini 웹 대화의 완료된 메시지를 Markdown·표·코드 원형 그대로 자동 수집하고, 원클릭으로 다른 AI에 교차검토 전달합니다.",
+  "version": "0.3.1",
+  "description": "선택한 대화의 새 글을 수집하고 검토 요청을 입력창에 넣습니다. 수집은 직접 시작하고 사이트 전송은 사용자가 확인합니다.",
   "minimum_chrome_version": "116",
   "permissions": [
     "activeTab",

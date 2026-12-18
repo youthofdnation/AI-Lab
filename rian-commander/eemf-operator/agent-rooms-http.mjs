@@ -343,19 +343,21 @@ small,.muted{font-size:12px;color:var(--muted)}
           <h3>자연어 명령 · 교차검토 지시</h3>
           <div class="row">
             <select id="hub-exec-path" aria-label="실행 경로 선택" style="width:auto">
-              <option value="local_cli">실행 경로: ② 로컬 PC CLI (EEM · 무료 구독)</option>
+              <option value="local_cli">실행 경로: ② 로컬 PC CLI (EEM)</option>
               <option value="web_live">실행 경로: ① 실제 웹사이트 대화 연동 (Chrome 패널)</option>
             </select>
+            <select id="hub-panel-room" hidden aria-label="웹 패널 작업방"></select>
             <select id="hub-focus-ai" aria-label="특정 AI 선택" style="width:auto">
               <option value="">자동 / 전체 AI</option>
               <option value="claude-code">Claude만 지정</option>
               <option value="antigravity">Gemini만 지정</option>
               <option value="codex">Codex만 지정</option>
+              <option value="chatgpt-web" hidden>ChatGPT 웹만 지정</option>
             </select>
           </div>
         </div>
         <textarea id="hub-command" rows="3" placeholder="예: &quot;이 내용을 클로드와 제미나이에게 검토시켜.&quot; / &quot;세 AI가 서로 반박하고 최종안을 만들어.&quot; / &quot;클로드 의견만 반영해서 다시 작성해.&quot;"></textarea>
-        <textarea id="hub-draft" rows="4" placeholder="(선택) 검토할 초안이나 원문을 여기에 붙여넣거나, 기존 연결된 웹 대화에서 자동 수집된 내용을 사용하세요."></textarea>
+        <textarea id="hub-draft" rows="4" placeholder="검토할 자료를 입력하세요. 다른 대화의 내용은 자동으로 추가되지 않습니다."></textarea>
         <div class="row-between">
           <small class="muted">공식 API 종량 과금 기능은 기본 비활성화되어 있으며 브라우저 로그인 정보·쿠키는 절대 추출하지 않습니다.</small>
           <button type="button" id="hub-run-nl">자연어 명령 실행</button>

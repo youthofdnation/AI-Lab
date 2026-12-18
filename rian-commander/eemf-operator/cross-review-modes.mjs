@@ -184,7 +184,8 @@ export function buildProjectHubSnapshot({rooms, webLinks, actor, projectId = nul
   const eemBridge = onlineBridges.find(b => /EEM/i.test(b.hostname) || /EEM/i.test(b.worker_id)) || onlineBridges[0] || null;
 
   // Gather all project IDs visible to this owner
-  const projectsSet = new Set(allRooms.map(r => r.project_id));
+  const projectsSet = new Set(rooms.listRooms(actor,{limit:50}).map(r => r.project_id));
+  if(projectId) projectsSet.add(projectId);
   if (rooms.memory) {
     for (const p of rooms.memory.summary(actor)) projectsSet.add(p.project_id);
   }
@@ -194,6 +195,7 @@ export function buildProjectHubSnapshot({rooms, webLinks, actor, projectId = nul
 
   // Collect real web conversation links for this project across its rooms
   const webMap = new Map();
+  const panelRooms=[];
   for (const prov of ['chatgpt-web', 'claude-web', 'gemini-web']) {
     webMap.set(prov, {
       provider: prov,
@@ -218,10 +220,14 @@ export function buildProjectHubSnapshot({rooms, webLinks, actor, projectId = nul
     for (const r of projectRooms) {
       let listed;
       try { listed = webLinks.list(actor, r.room_id, activeProject); } catch { continue; }
+      const paired = listed.links.filter(l=>!l.sync_paused && l.live.some(c=>c.mode==='panel' && c.paired));
+      if(paired.length && !['STOPPED','PAUSED'].includes(r.state)){
+        panelRooms.push({room_id:r.room_id, name:r.name, providers:paired.map(l=>l.provider)});
+      }
       for (const l of listed.links || []) {
         const prev = webMap.get(l.provider);
-        if (prev && !prev.connected) {
-          const activeLive = (l.live || []).some(c => c.paired && c.expires * 1000 > Date.now());
+        const activeLive=paired.includes(l);
+        if (prev && (!prev.connected || (activeLive && !prev.live_panel_active))) {
           webMap.set(l.provider, {
             provider: l.provider,
             execution_path: 'web_live',
@@ -287,6 +293,7 @@ export function buildProjectHubSnapshot({rooms, webLinks, actor, projectId = nul
         label: '실제 웹사이트 대화 연동 (Chrome 확장 / Web Live)',
         cost: '추가 API 비용 0원 (기존 웹 구독)',
         services: [...webMap.values()],
+        panel_rooms: panelRooms,
       },
       local_cli: {
         label: '로컬 PC 공식 CLI (Claude Code · Codex · Antigravity)',
@@ -406,23 +413,31 @@ export function runCollabMode({
       focusProvider: focusProvider || parsed.focusProvider,
       reviewRound: 1,
     });
-    const msg = rooms.postMessage(actor, roomId, {
-      fromId: `owner:${actor.id}`,
-      kind: 'assignment',
-      body: promptBody,
-      recordMemory: true,
-      idempotencyKey: idem,
-    });
+    const aliases=new Map([['claude-code','claude-web'],['antigravity','gemini-web'],
+      ['chatgpt-web','chatgpt-web'],['claude-web','claude-web'],['gemini-web','gemini-web']]);
+    const all=['chatgpt-web','claude-web','gemini-web'];
+    let targets=all;
+    if(focusProvider && focusProvider!=='auto') targets=[aliases.get(focusProvider)];
+    else if(effectiveMode==='single'||effectiveMode==='apply_selected'){
+      const explicitChat=/챗지피티|chatgpt/i.test(command);
+      if(!explicitChat && !/클로드|claude|제미나이|gemini|antigravity|안티그래비티/i.test(command))throw Error('WEB_PANEL_TARGET');
+      targets=[explicitChat?'chatgpt-web':aliases.get(parsed.focusProvider)];
+    }else if(parsed.mode==='independent_3' && parsed.reviewers.length===2){
+      targets=parsed.reviewers.map(p=>aliases.get(p));
+    }
+    if(!webLinks?.live)throw Error('WEB_PANEL_REQUIRED');
+    const msg=webLinks.live.queueReview(actor,roomId,projectId,targets,idem,promptBody);
     return {
       mode: effectiveMode,
       execution_path: 'web_live',
       project_id: projectId,
       room_id: room.room_id,
       message_seq: msg.seq,
-      deduplicated: msg.deduplicated === true,
+      deduplicated: msg.duplicate === true,
       content_sha256: contentSha256(promptBody),
-      linked_web_services: listed.links.map(l => ({provider: l.provider, url: l.url, title: l.title || null, live_active: (l.live || []).some(c => c.paired)})),
-      notice: '실제 웹사이트 대화 연동(web_live) 대기열에 등록되었습니다. Chrome 확장 패널에서 자동/원클릭 전달 및 결과 회수가 진행됩니다.',
+      delivery_state: 'panel_queued',
+      linked_web_services: listed.links.filter(l=>targets.includes(l.provider)).map(l => ({provider: l.provider, title: l.title || null, live_active: true})),
+      notice: '패널에 검토 요청을 등록했습니다. 사이트에서 입력 내용을 확인하고 직접 전송하세요.',
     };
   }
 

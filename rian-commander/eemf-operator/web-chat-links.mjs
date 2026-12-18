@@ -135,7 +135,8 @@ export class WebChatLinks {
       if (m.seq>end) break;
       check(m.seq===last+1,'WEB_HISTORY_GAP');
       const source=this.live.origin(m.message_id);
-      if(source?.identity_hash===row.identity_hash && ['owner','mcp','connector'].includes(source.channel)){
+      if((source?.identity_hash===row.identity_hash && ['owner','mcp','connector','capture'].includes(source.channel))
+        || (source?.channel==='directive' && !JSON.parse(source.target_providers_json||'[]').includes(row.provider))){
         omitted.push(m.seq);
         last=m.seq;
         continue;

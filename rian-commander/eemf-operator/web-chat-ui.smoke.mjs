@@ -268,6 +268,7 @@ test('Pair a simulated Chrome panel, exchange both ways, replay once and erase o
     window.chrome.storage={session:{get:async k=>k?{[k]:JSON.parse(sessionStorage.getItem(k)||'null')}:{},
       set:async o=>Object.entries(o).forEach(([k,v])=>sessionStorage.setItem(k,JSON.stringify(v))),
       remove:async k=>sessionStorage.removeItem(k)}};
+    window.chrome.storage.local=window.chrome.storage.session;
   },url);
   await panel.goto(popupHost+'/popup.html');
   await panel.click('button');
@@ -350,5 +351,94 @@ test('Review screen previews one local thread, sends only on approval, and opens
   assert.ok(r);const full=f.rooms.getRoom(f.actor,r.room_id);
   assert.equal(full.tasks.length,5);
   for(const task of full.tasks){assert.match(task.prompt,/second/);assert.doesNotMatch(task.prompt,/must-not-share|other-branch/);}
+  assert.deepEqual(errors,[]);
+});
+
+test('Web Hub queues an insertable directive in the selected panel. Opt-in excludes history, preserves repeated turns, blocks oversized input and survives reload', {timeout:24000}, async t=>{
+  const {f,p,ctx,errors}=await setup(t);
+  const link=f.act('bind',{url,start_after:0}).links[0];
+  const {code}=f.act('live_start',{link_id:link.link_id,mode:'panel',scope:'shared',confirm:true});
+  const panel=await ctx.newPage();
+  panel.on('dialog',d=>d.accept());
+  await panel.addInitScript(url=>{
+    const tab={url,id:17,active:true};
+    window.chrome ||= {};
+    window.chrome.tabs={get:async()=>tab,onActivated:{addListener(){}},onUpdated:{addListener(){}}};
+    window.chrome.storage={local:{
+      get:async k=>({[k]:JSON.parse(localStorage.getItem(k)||'null')}),
+      set:async obj=>Object.entries(obj).forEach(([k,v])=>localStorage.setItem(k,JSON.stringify(v))),
+      remove:async k=>localStorage.removeItem(k)
+    }};
+    const timeout=window.setTimeout.bind(window);
+    window.setTimeout=(fn,n,...a)=>timeout(fn,n===1800?100:n,...a);
+    window.turns=JSON.parse(localStorage.getItem('fixture-history')||'null')||[{role:'user',text:'HISTORY-DO-NOT-SHARE'},{role:'assistant',text:'OLD-ANSWER'}];
+    window.chrome.scripting={executeScript:async({func,args})=>{
+      if(func.name==='putDraft'){window.draft=args[2];return [{result:'draft'}];}
+      if(func.name!=='extractConversationMessages')throw Error('unknown');
+      return [{result:{ok:true,turns:structuredClone(window.turns),isGenerating:false,title:'Synthetic'}}];
+    }};
+  },url);
+  await panel.goto(popupHost+'/live.html?tab=17&target='+await extension.fingerprint([url]));
+  await panel.fill('#code',code);
+  await panel.click('#pair button');
+  await panel.waitForSelector('#body');
+  assert.equal(await panel.isChecked('#autosync'),false);
+  await p.goto(f.origin+'/v2/rooms');
+  await p.click('button[data-view="hub"]');
+  await p.selectOption('#hub-exec-path','web_live');
+  await p.selectOption('#hub-panel-room',f.room);
+  await p.selectOption('#hub-focus-ai','antigravity');
+  await p.fill('#hub-draft','HUB-MARKER');
+  await p.click('[data-hub-mode="single"]');
+  await panel.waitForSelector('#feed .insert-btn');
+  assert.match(await p.innerText('#hub-output'),/패널/);
+  assert.equal(f.list().head,1);
+  await panel.click('#feed .insert-btn');
+  assert.match(await panel.evaluate(()=>window.draft),/HUB-MARKER/);
+  assert.equal((await panel.evaluate(()=>window.draft)).match(/RIAN /g).length,1);
+  await panel.check('#autosync');
+  await panel.waitForFunction(()=>document.querySelector('#result').textContent.includes('기존 글'));
+  await panel.evaluate(()=>window.turns.push({role:'user',text:window.draft},
+    {role:'assistant',text:'반복'},{role:'assistant',text:'반복'}));
+  await panel.waitForFunction(()=>document.querySelectorAll('#feed article.own').length===2);
+  assert.equal(f.list().head,3);
+  assert.doesNotMatch(await panel.innerText('#feed'),/HISTORY|OLD-ANSWER/);
+  await panel.evaluate(()=>localStorage.setItem('fixture-history',JSON.stringify(window.turns)));
+  await panel.reload();
+  await panel.waitForFunction(()=>document.querySelectorAll('#feed article').length===3);
+  assert.equal(await panel.isChecked('#autosync'),true);
+  // Add two peer responses to the same room via paired synthetic streams.
+  for(const [provider,target,body] of [['chatgpt-web',chat,'Opinion-A'],['claude-web','https://claude.ai/chat/123456789abc','Opinion-B']]){
+    const peer=f.act('bind',{provider,url:target,start_after:0}).links.find(x=>x.provider===provider);
+    const {code}=f.act('live_start',{provider,link_id:peer.link_id,mode:'panel',scope:'shared',confirm:true});
+    const {pair,exchange}=await import('./web-chat-extension/live-api.mjs');
+    const conn=await pair(code,'panel',await extension.fingerprint([target]),f.base);
+    await exchange(conn,'publish',{event_id:'peer-message-'+provider,role:'assistant',body,auto:true},f.base);
+  }
+  await panel.waitForFunction(()=>document.querySelectorAll('.item-bar input').length===2);
+  for(const box of await panel.locator('.item-bar input').all())await box.check();
+  await panel.selectOption('#relay-mode','synthesize');
+  await panel.click('#combine');
+  await panel.waitForFunction(()=>window.draft?.includes('Opinion-B'));
+  assert.match(await panel.evaluate(()=>window.draft),/최종 통합[\s\S]*Opinion-A[\s\S]*Opinion-B/);
+  await panel.evaluate(()=>window.turns.push({role:'assistant',text:'가'.repeat(64001)}));
+  await panel.waitForFunction(()=>document.querySelector('#result').textContent.includes('64,000'));
+  assert.equal(await panel.isChecked('#autosync'),false);
+  assert.equal(f.list().head,5);
+  assert.deepEqual(errors,[]);
+});
+
+test('Three website fixtures extract more than 20 turns without dropping a long final answer',async t=>{
+  const {p,errors}=await setup(t);
+  for(const [target,element] of [[chat,'div data-message-author-role="assistant"'],
+    ['https://claude.ai/chat/123456789abc','div class="font-claude-response"'],[url,'model-response']]){
+    await p.goto(target);
+    const turn=x=>'<'+element+'>'+x+'</'+element.split(' ')[0]+'>';
+    const last='가'.repeat(36000)+'END';
+    await p.setContent('<aside>'+turn('NOT-A-TURN')+'</aside><main>'+Array.from({length:27},(_,n)=>turn(n)).join('')+turn(last)+'</main>');
+    const result=await p.evaluate('('+extension.extractConversationMessages.toString()+')(...'+JSON.stringify([target,extension.site(target)])+')');
+    assert.equal(result.turns.length,28);
+    assert.equal(result.turns.at(-1).text,last);
+  }
   assert.deepEqual(errors,[]);
 });

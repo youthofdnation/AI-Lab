@@ -221,3 +221,61 @@ test('MCP rian_v2_collab_command runs 4-mode cross-review on EEM PC and keeps ex
     /PAID_API_DISABLED/,
   );
 });
+
+test('Hub to panel delivery is room-scoped, receiver-specific, idempotent and separate from API connectors',async t=>{
+  const f=await fixture(t);
+  const project_id='project-a';
+  const room_id=f.room;
+  const sessions=[],links=[];
+  for(const [provider,url,scope] of [
+    ['chatgpt-web','https://chatgpt.com/c/testing12345678','shared'],
+    ['claude-web','https://claude.ai/chat/testing12345678','room'],
+    ['gemini-web','https://gemini.google.com/app/testing12345678','shared']
+  ]){
+    const link=f.act('bind',{provider,url,start_after:0}).links.find(l=>l.provider===provider);
+    const info={provider,link_id:link.link_id};
+    links.push(info);
+    const {code}=f.act('live_start',{...info,scope,confirm:true,dedicated_room:true,mode:'panel'});
+    sessions.push(await pair(code,'panel',await fingerprint([url]),f.base));
+  }
+  const c=f.act('live_start',{...links[2],scope:'shared',confirm:true,mode:'connector'});
+  const connector=await pair(c.code,'connector',sessions[2].target,f.base);
+  const send=(s,action,params={})=>exchange(s,action,params,f.base);
+  const post=async (extra={})=>{
+    const res=await fetch(f.base+'/v2/rooms/api/hub/command',{method:'POST',
+      headers:{authorization:'Bearer '+f.own,'content-type':'application/json'},
+      body:JSON.stringify({project_id,room_id,command:'서로 반박해 주세요',mode:'cross_review',
+        draft_text:'WEB-REQUEST',idempotency_key:'hub-key-001',execution_path:'web_live',...extra})});
+    return res.json();
+  };
+  assert.equal((await post()).delivery_state,'panel_queued');
+  assert.equal((await post()).deduplicated,true);
+  assert.equal((await post({draft_text:'changed'})).error,'WEB_REPLY_CONFLICT');
+  assert.equal((await post({focus_provider:'claude-code'})).error,'WEB_REPLY_CONFLICT');
+  f.rooms.postMessage(f.actor,room_id,{kind:'assignment',body:'PRIVATE-IGNORE',fromId:'owner:ann'});
+  for(const s of sessions){
+    const feed=await send(s,'feed');
+    assert.deepEqual(feed.events.map(e=>e.seq),[1]);
+    assert.equal(feed.events[0].origin,'directive');
+    assert.match(feed.events[0].body,/WEB-REQUEST/);
+  }
+  assert.equal((await post({mode:'single',focus_provider:'claude-code',idempotency_key:'hub-key-002'})).message_seq,3);
+  for(const s of sessions){
+    const feed=await send(s,'feed',{after:2});
+    assert.equal(feed.events.length,Number(s.provider==='claude-web'));
+  }
+  const body='가'.repeat(36000)+'END';
+  const saved=await send(sessions[0],'publish',{event_id:'long-test-id',role:'assistant',body,auto:true});
+  assert.equal(saved.seq,4);
+  assert.ok((await send(sessions[1],'feed',{after:3})).events[0].body.endsWith(body));
+  await assert.rejects(send(sessions[0],'publish',{event_id:'huge-test-id',role:'assistant',body:'x'.repeat(64001),auto:true}),/INVALID/);
+  assert.ok(!(await send(connector,'take')).item);
+  const preview=f.act('preview',{...links[0],after:0,through:4});
+  assert.deepEqual(preview.omitted,[3,4]);
+  f.act('sync_toggle',{...links[1],paused:true});
+  assert.equal((await post({idempotency_key:'hub-key-003'})).error,'WEB_PANEL_REQUIRED');
+  f.act('sync_toggle',{...links[1],paused:false});
+  await send(sessions[2],'disconnect');
+  assert.equal((await post({idempotency_key:'hub-key-004'})).error,'WEB_PANEL_REQUIRED');
+  assert.equal(f.list().head,4);
+});
