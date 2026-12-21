@@ -28,6 +28,7 @@ import {StagingSqlite} from './staging-sqlite.mjs';
 import {ReadPolicyStore} from './read-policy-store.mjs';
 import {LongJobKinds} from './long-job-kinds.mjs';
 import {planMailReview,reviewAllows,reviewMessageHash,recentMessageHashes} from './mail-review-scope.mjs';
+import {REMOTE_EXEC_KINDS,validateScopedGrantScope,scopedGrantAllows} from './remote-exec-scope.mjs';
 
 const KEY=/^[A-Za-z0-9_-]{16,80}$/;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -93,6 +94,14 @@ export class LongJobQueue {
   #reviewForJob(jobId){
     return this.#db().prepare('SELECT s.* FROM mail_review_job_links l JOIN mail_review_sessions s ON s.id=l.session_id WHERE l.job_id=?').get(jobId);
   }
+  #scopedGrantForJob(jobId){
+    return this.#db().prepare('SELECT g.* FROM scoped_exec_job_links l JOIN scoped_exec_grants g ON g.id=l.grant_id WHERE l.job_id=?').get(jobId);
+  }
+  #stopScopedGrantJobs(grantId,now){
+    const db=this.#db();
+    db.prepare("UPDATE long_jobs SET state='CANCELLED',finished=? WHERE state='QUEUED' AND id IN (SELECT job_id FROM scoped_exec_job_links WHERE grant_id=?)").run(now,grantId);
+    db.prepare("UPDATE long_jobs SET state='CANCEL_REQUESTED' WHERE state='RUNNING' AND id IN (SELECT job_id FROM scoped_exec_job_links WHERE grant_id=?)").run(grantId);
+  }
   #stopReviewJobs(sessionId,now){
     const db=this.#db();
     db.prepare("UPDATE long_jobs SET state='CANCELLED',finished=? WHERE state='QUEUED' AND id IN (SELECT job_id FROM mail_review_job_links WHERE session_id=?)").run(now,sessionId);
@@ -127,6 +136,7 @@ export class LongJobQueue {
       run_deadline:j.run_deadline,via_standing_grant:!!j.grant_id,
       via_mail_review_session:!!this.#db().prepare('SELECT session_id FROM mail_review_job_links WHERE job_id=?').get(j.id),
       via_read_policy:!!this.#policies.forJob(j.id),
+      via_scoped_exec_grant:!!this.#scopedGrantForJob(j.id),
       progress:j.progress_pct===null&&j.progress_stage===null?null:{percent:j.progress_pct,stage:j.progress_stage,done:j.progress_done,total:j.progress_total},
       outcome:j.outcome,exit_code:j.exit_code,
       result:withResult&&terminal?this.#result(j):null,
@@ -157,6 +167,13 @@ export class LongJobQueue {
       db.prepare("UPDATE mail_review_sessions SET state='EXPIRED' WHERE id=?").run(session.id);
       this.#stopReviewJobs(session.id,now);
       this.#store.audit(session.tenant,session.owner,session.id,'MAIL_REVIEW_EXPIRED',now);
+    }
+    db.prepare("UPDATE scoped_exec_grant_requests SET state='EXPIRED' WHERE state='PENDING' AND approval_expires<=?").run(now);
+    const expiredScoped=db.prepare("SELECT id,tenant,owner FROM scoped_exec_grants WHERE state='ACTIVE' AND expires<=?").all(now);
+    for(const sg of expiredScoped){
+      db.prepare("UPDATE scoped_exec_grants SET state='EXPIRED' WHERE id=?").run(sg.id);
+      this.#stopScopedGrantJobs(sg.id,now);
+      this.#store.audit(sg.tenant,sg.owner,sg.id,'SCOPED_EXEC_GRANT_EXPIRED',now);
     }
     // A selected mail body is kept (encrypted) only long enough for the owner to read it.
     db.prepare("UPDATE long_jobs SET result_cipher=NULL,result_iv=NULL,result_tag=NULL WHERE kind='mail.read' AND result_cipher IS NOT NULL AND finished<=?").run(now-this.#limits.mailBodyRetentionSeconds);
@@ -202,6 +219,85 @@ export class LongJobQueue {
   listReadPolicyRequests(actor,limit=50){this.#directory.assertOwner(actor);return this.#policies.listRequests(actor,limit);}
   readPolicyPreview(id){return this.#policies.preview(id);}
   approveReadPolicy({id,tenant,owner,scopeOverride=null}){return this.#policies.approve({id,tenant,owner,scopeOverride});}
+  prepareScopedGrant({actor,deviceId,clientRef=null,scope}){
+    this.#directory.assertOwner(actor);this.#directory.assertDevice(actor.tenantId,deviceId);
+    if(clientRef!==null&&(typeof clientRef!=='string'||!/^[a-f0-9]{16,64}$/.test(clientRef)))throw Error('INVALID_CLIENT_REF');
+    const safe=validateScopedGrantScope(scope,{allowLoopbackOrigins:this.#kinds.allowLoopbackOrigins});
+    for(const k of safe.allowedKinds){
+      if(!this.#kinds.names().includes(k)||!this.#kindAllowed(deviceId,k))throw Error('KIND_NOT_ALLOWED_FOR_DEVICE');
+    }
+    const now=this.#now(),db=this.#db();
+    return this.#store.transaction(()=>{
+      this.#reapLocked(now);
+      const id=randomUUID();
+      const approvalExpires=now+this.#limits.approvalTtlSeconds;
+      db.prepare("INSERT INTO scoped_exec_grant_requests(id,tenant,owner,device,client_ref,label,allowed_kinds,allowed_paths,allowed_origins,allow_submit,ttl_minutes,max_runs,created,approval_expires,state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'PENDING')")
+        .run(id,actor.tenantId,actor.id,deviceId,clientRef,safe.label,JSON.stringify(safe.allowedKinds),JSON.stringify(safe.allowedPaths),JSON.stringify(safe.allowedOrigins),safe.allowSubmit?1:0,safe.ttlMinutes,safe.maxRuns,now,approvalExpires);
+      this.#store.audit(actor.tenantId,actor.id,id,'SCOPED_EXEC_GRANT_REQUESTED',now);
+      return {request_id:id,device:deviceId,state:'PENDING',label:safe.label,allowed_kinds:safe.allowedKinds,
+        allowed_paths:safe.allowedPaths,allowed_origins:safe.allowedOrigins,allow_submit:safe.allowSubmit,
+        ttl_minutes:safe.ttlMinutes,max_runs:safe.maxRuns,approval_expires_at:approvalExpires};
+    });
+  }
+  #formatScopedRequest(r,now){
+    const renewable=r.state==='EXPIRED'&&now-r.created<=86400;
+    return {request_id:r.id,tenant:r.tenant,owner:r.owner,device:r.device,client_ref:r.client_ref,label:r.label,
+      allowed_kinds:JSON.parse(r.allowed_kinds),allowed_paths:JSON.parse(r.allowed_paths),allowed_origins:JSON.parse(r.allowed_origins),
+      allow_submit:r.allow_submit===1,ttl_minutes:r.ttl_minutes,max_runs:r.max_runs,
+      created_at:r.created,approval_expires_at:r.approval_expires,state:r.state,renewable,renewable_until_at:r.created+86400};
+  }
+  listScopedGrantRequests(actor,limit=50){
+    this.#directory.assertOwner(actor);
+    const now=this.#now();
+    this.reap();
+    return this.#db().prepare('SELECT * FROM scoped_exec_grant_requests WHERE tenant=? AND owner=? ORDER BY created DESC LIMIT ?')
+      .all(actor.tenantId,actor.id,limit).map(r=>this.#formatScopedRequest(r,now));
+  }
+  scopedGrantPreview(id){
+    if(typeof id!=='string'||!UUID.test(id))throw Error('GRANT_REQUEST_NOT_FOUND');
+    const now=this.#now();
+    this.reap();
+    const r=this.#db().prepare('SELECT * FROM scoped_exec_grant_requests WHERE id=?').get(id);
+    if(!r)throw Error('GRANT_REQUEST_NOT_FOUND');
+    return this.#formatScopedRequest(r,now);
+  }
+  approveScopedGrant({id,tenant,owner,scopeOverride=null}){
+    if(typeof id!=='string'||!UUID.test(id))throw Error('GRANT_REQUEST_NOT_FOUND');
+    const now=this.#now(),db=this.#db();
+    return this.#store.transaction(()=>{
+      this.#reapLocked(now);
+      const r=db.prepare('SELECT * FROM scoped_exec_grant_requests WHERE id=? AND tenant=? AND owner=?').get(id,tenant,owner);
+      if(!r)throw Error('GRANT_REQUEST_NOT_FOUND');
+      const renewable=r.state==='EXPIRED'&&now-r.created<=86400;
+      if(r.state!=='PENDING'&&!renewable)throw Error('APPROVAL_NOT_PENDING');
+      const reqScope={
+        allowedKinds:JSON.parse(r.allowed_kinds),
+        allowedPaths:JSON.parse(r.allowed_paths),
+        allowedOrigins:JSON.parse(r.allowed_origins),
+        allowSubmit:r.allow_submit===1,
+        ttlMinutes:r.ttl_minutes,
+        maxRuns:r.max_runs,
+        label:r.label,
+      };
+      const chosen=scopeOverride?validateScopedGrantScope(scopeOverride,{allowLoopbackOrigins:this.#kinds.allowLoopbackOrigins}):reqScope;
+      // Owner may narrow scope at approval time, never widen beyond what was requested.
+      if(chosen.allowedKinds.some(k=>!reqScope.allowedKinds.includes(k))||
+        chosen.allowedPaths.some(p=>!reqScope.allowedPaths.includes(p))||
+        chosen.allowedOrigins.some(o=>!reqScope.allowedOrigins.includes(o))||
+        (chosen.allowSubmit&&!reqScope.allowSubmit)||
+        chosen.ttlMinutes>reqScope.ttlMinutes||chosen.maxRuns>reqScope.maxRuns){
+        throw Error('SCOPED_GRANT_WIDENED');
+      }
+      const grantId=randomUUID(),expires=now+chosen.ttlMinutes*60;
+      db.prepare("UPDATE scoped_exec_grant_requests SET state='APPROVED' WHERE id=?").run(r.id);
+      db.prepare("INSERT INTO scoped_exec_grants(id,tenant,owner,device,client_ref,label,allowed_kinds,allowed_paths,allowed_origins,allow_submit,created,expires,max_runs,runs_left,state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ACTIVE')")
+        .run(grantId,r.tenant,r.owner,r.device,r.client_ref,chosen.label,JSON.stringify(chosen.allowedKinds),JSON.stringify(chosen.allowedPaths),JSON.stringify(chosen.allowedOrigins),chosen.allowSubmit?1:0,now,expires,chosen.maxRuns,chosen.maxRuns);
+      this.#store.audit(r.tenant,r.owner,grantId,'SCOPED_EXEC_GRANT_APPROVED',now);
+      return {grant_id:grantId,request_id:r.id,device:r.device,state:'ACTIVE',label:chosen.label,
+        allowed_kinds:chosen.allowedKinds,allowed_paths:chosen.allowedPaths,allowed_origins:chosen.allowedOrigins,
+        allow_submit:chosen.allowSubmit,expires_at:expires,runs_left:chosen.maxRuns};
+    });
+  }
   request({actor,deviceId,kind,params,requestKey,clientRef=null}){
     this.#directory.assertOwner(actor);
     this.#directory.assertDevice(actor.tenantId,deviceId);
@@ -253,13 +349,26 @@ export class LongJobQueue {
         }
       }
       const policy=!grant&&!review&&clientRef!==null?this.#policies.find({actor,device:deviceId,clientRef,kind,params:safe}):null;
+      let scopedExec=null;
+      if(!grant&&!review&&!policy&&REMOTE_EXEC_KINDS.includes(kind)){
+        const candidates=db.prepare("SELECT * FROM scoped_exec_grants WHERE tenant=? AND owner=? AND device=? AND state='ACTIVE' AND expires>? AND runs_left>0 ORDER BY expires ASC")
+          .all(actor.tenantId,actor.id,deviceId,now);
+        scopedExec=candidates.find(g=>(g.client_ref===null||g.client_ref===clientRef)&&scopedGrantAllows(g,{deviceId,kind,params:safe}))||null;
+      }
       const row={id,tenant:actor.tenantId};
       const enc=this.#store.encrypt(Buffer.from(JSON.stringify(safe),'utf8'),this.#aad('params',row));
-      const state=(grant||review||policy)?'QUEUED':'AWAITING_APPROVAL';
+      const approvedNow=Boolean(grant||review||policy||scopedExec);
+      const state=approvedNow?'QUEUED':'AWAITING_APPROVAL';
       db.prepare('INSERT INTO long_jobs(id,tenant,owner,client_ref,request_key,spec_sha,device,kind,lock_group,params_cipher,params_iv,params_tag,state,grant_id,created,approval_expires,queue_deadline,approved_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
         .run(id,actor.tenantId,actor.id,clientRef,requestKey||null,specSha,deviceId,kind,spec.lockGroup,enc.cipher,enc.iv,enc.tag,state,grant?grant.id:null,now,
-          (grant||review||policy)?null:now+this.#limits.approvalTtlSeconds,(grant||review||policy)?now+this.#limits.queueTtlSeconds:null,(grant||review||policy)?now:null);
+          approvedNow?null:now+this.#limits.approvalTtlSeconds,approvedNow?now+this.#limits.queueTtlSeconds:null,approvedNow?now:null);
       if(policy)this.#policies.link(id,policy,kind,safe);
+      if(scopedExec){
+        const left=scopedExec.runs_left-1;
+        db.prepare('INSERT INTO scoped_exec_job_links(job_id,grant_id) VALUES(?,?)').run(id,scopedExec.id);
+        db.prepare('UPDATE scoped_exec_grants SET runs_left=?,state=? WHERE id=?').run(left,left>0?'ACTIVE':'EXHAUSTED',scopedExec.id);
+        this.#store.audit(actor.tenantId,actor.id,scopedExec.id,'SCOPED_EXEC_GRANT_USED',now);
+      }
       if(review){
         db.prepare('INSERT INTO mail_review_job_links(job_id,session_id) VALUES(?,?)').run(id,review.id);
         db.prepare('UPDATE mail_review_sessions SET runs_left=runs_left-1, reads_left=reads_left-? WHERE id=?')
@@ -272,8 +381,8 @@ export class LongJobQueue {
         db.prepare("UPDATE long_job_grants SET runs_left=?,state=? WHERE id=?").run(left,left>0?'ACTIVE':'EXHAUSTED',grant.id);
         this.#store.audit(actor.tenantId,actor.id,grant.id,'LONG_JOB_GRANT_USED',now);
       }
-      this.#store.audit(actor.tenantId,actor.id,id,policy?'LONG_JOB_QUEUED_BY_READ_POLICY':review?'LONG_JOB_QUEUED_BY_MAIL_REVIEW':grant?'LONG_JOB_QUEUED_BY_GRANT':'LONG_JOB_AWAITING_APPROVAL',now);
-      return {...this.#summary(this.#row(id),{withResult:false}),deduplicated:false,approval_required:!(grant||review||policy)};
+      this.#store.audit(actor.tenantId,actor.id,id,scopedExec?'LONG_JOB_QUEUED_BY_SCOPED_GRANT':policy?'LONG_JOB_QUEUED_BY_READ_POLICY':review?'LONG_JOB_QUEUED_BY_MAIL_REVIEW':grant?'LONG_JOB_QUEUED_BY_GRANT':'LONG_JOB_AWAITING_APPROVAL',now);
+      return {...this.#summary(this.#row(id),{withResult:false}),deduplicated:false,approval_required:!approvedNow};
     });
   }
   /** Unauthenticated approval page preview: the job id is an unguessable UUID shown only to its owner. */
@@ -376,7 +485,11 @@ export class LongJobQueue {
       .map(g=>({grant_id:g.id,device:g.device,kind:g.kind,created_at:g.created,expires_at:g.expires,runs_left:g.runs_left,state:g.state}));
     const review=this.#db().prepare("SELECT id,device,created,expires,runs_left,reads_left,max_days,max_messages,state FROM mail_review_sessions WHERE tenant=? AND owner=? AND state IN ('ACTIVE','PENDING_SYNC') ORDER BY expires").all(actor.tenantId,actor.id)
       .map(g=>({grant_id:g.id,device:g.device,kind:'mail.review.readonly',created_at:g.created,expires_at:g.expires,runs_left:g.runs_left,body_reads_left:g.reads_left,max_sync_days:g.max_days,max_sync_messages:g.max_messages,state:g.state}));
-    return [...exact,...review,...this.#policies.list(actor)];
+    const scoped=this.#db().prepare("SELECT * FROM scoped_exec_grants WHERE tenant=? AND owner=? AND state='ACTIVE' ORDER BY expires").all(actor.tenantId,actor.id)
+      .map(g=>({grant_id:g.id,device:g.device,kind:'remote.scoped_exec',label:g.label,
+        allowed_kinds:JSON.parse(g.allowed_kinds),allowed_paths:JSON.parse(g.allowed_paths),allowed_origins:JSON.parse(g.allowed_origins),
+        allow_submit:g.allow_submit===1,created_at:g.created,expires_at:g.expires,max_runs:g.max_runs,runs_left:g.runs_left,state:g.state}));
+    return [...exact,...review,...scoped,...this.#policies.list(actor)];
   }
   revokeGrant({actor,grantId}){
     this.#directory.assertOwner(actor);
@@ -384,6 +497,13 @@ export class LongJobQueue {
     if(this.#db().prepare('SELECT 1 FROM read_policies WHERE id=? AND tenant=? AND owner=?').get(grantId,actor.tenantId,actor.id))
       return this.#policies.revoke(actor,grantId);
     return this.#store.transaction(()=>{
+      const sg=this.#db().prepare('SELECT * FROM scoped_exec_grants WHERE id=? AND tenant=? AND owner=?').get(grantId,actor.tenantId,actor.id);
+      if(sg){
+        this.#db().prepare("UPDATE scoped_exec_grants SET state='REVOKED',runs_left=0 WHERE id=?").run(sg.id);
+        this.#stopScopedGrantJobs(sg.id,this.#now());
+        this.#store.audit(sg.tenant,actor.id,sg.id,'SCOPED_EXEC_GRANT_REVOKED',this.#now());
+        return {grant_id:sg.id,state:'REVOKED'};
+      }
       const g=this.#db().prepare('SELECT * FROM long_job_grants WHERE id=? AND tenant=? AND owner=?').get(grantId,actor.tenantId,actor.id);
       if(!g){
         const review=this.#db().prepare('SELECT * FROM mail_review_sessions WHERE id=? AND tenant=? AND owner=?').get(grantId,actor.tenantId,actor.id);
@@ -421,6 +541,12 @@ export class LongJobQueue {
       if(review&&(!((review.state==='ACTIVE')||(review.state==='PENDING_SYNC'&&review.initial_job_id===j.id))||review.expires<=now)){
         db.prepare("UPDATE long_jobs SET state='CANCELLED',finished=? WHERE id=? AND state='QUEUED'").run(now,j.id);
         this.#audit(j,'system','MAIL_REVIEW_NO_LONGER_VALID');
+        return {job:null};
+      }
+      const scopedExec=this.#scopedGrantForJob(j.id);
+      if(scopedExec&&(!['ACTIVE','EXHAUSTED'].includes(scopedExec.state)||scopedExec.expires<=now)){
+        db.prepare("UPDATE long_jobs SET state='CANCELLED',finished=? WHERE id=? AND state='QUEUED'").run(now,j.id);
+        this.#audit(j,'system','SCOPED_EXEC_GRANT_NO_LONGER_VALID');
         return {job:null};
       }
       if(!this.#kindAllowed(deviceId,j.kind)){

@@ -364,7 +364,16 @@ function render(state){
         (t.state==='AWAITING_APPROVAL'?(t.transport==='DIRECT'?'':'<label><input type="checkbox" name="transfer_selected" value="'+esc(t.request_id)+'"> 이 파일을 일괄 승인 목록에 포함</label>')+'<button data-action="'+(t.click_allowed?'confirm-transfer':'approve-transfer')+'" data-sha="'+esc(t.sha256)+'" data-id="'+esc(t.request_id)+'">'+(t.click_allowed?'확인한 파일 한 건 전송 승인':t.project?'표시된 프로젝트 목록을 패스키로 승인':'이 파일만 패스키로 승인')+'</button>':'')+
         (['INSPECTING','AWAITING_APPROVAL','TRANSFERRING'].includes(t.state)?'<button data-action="cancel-transfer" data-id="'+esc(t.request_id)+'">전송 취소</button>':'')+
         '</article>').join('')+'</section>':'')+
-    (memoryPage&&!pending.length&&!state.pending_jobs.length&&!state.grants.length?'':'<section><h2>승인 대기 <small>자동 갱신</small></h2>'+
+    (memoryPage&&!pending.length&&!state.pending_jobs.length&&!state.grants.length&&!(state.scoped_grant_requests?.length)?'':'<section><h2>승인 대기 <small>자동 갱신</small></h2>'+
+    (state.scoped_grant_requests?.length?'<h3>반복 원격 실행·웹 제어 범위 승인 대기</h3>'+state.scoped_grant_requests.map(r=>'<article><h4>'+esc(r.device)+' · '+esc(r.label)+'</h4><p>요청 ID: <code>'+esc(r.request_id)+'</code> · 상태: '+esc(r.state)+
+      ' · 최종 가능: '+esc(when(r.renewable_until_at))+'</p><form data-action="approve-scoped-grant" data-id="'+esc(r.request_id)+'" data-label="'+esc(r.label)+'">'+
+      '<p>허용 작업 종류</p>'+r.allowed_kinds.map(k=>'<label class="inline"><input type="checkbox" name="allowedKinds" value="'+esc(k)+'" checked> '+esc(k)+'</label>').join('')+
+      (r.allowed_paths?.length?'<p>허용 경로</p>'+r.allowed_paths.map(fp=>'<label><input type="checkbox" name="allowedPaths" value="'+esc(fp)+'" checked> <code>'+esc(fp)+'</code></label>').join(''):'')+
+      (r.allowed_origins?.length?'<p>허용 웹사이트</p>'+r.allowed_origins.map(o=>'<label><input type="checkbox" name="allowedOrigins" value="'+esc(o)+'" checked> <code>'+esc(o)+'</code></label>').join(''):'')+
+      (r.allow_submit?'<label><input type="checkbox" name="allowSubmit" value="1"> 실제 등록/저장(submit)까지 범위 승인 포함 (미체크 시 조회·미리보기·초안 입력만 허용)</label>':'<p class="muted">실제 등록/저장(submit)은 미포함(건별 별도 승인)</p>')+
+      '<label>유효시간(분, 1~'+esc(r.ttl_minutes)+') <input type="number" name="ttlMinutes" min="1" max="'+esc(r.ttl_minutes)+'" value="'+esc(r.ttl_minutes)+'" required></label>'+
+      '<label>최대 실행 횟수(1~'+esc(r.max_runs)+') <input type="number" name="maxRuns" min="1" max="'+esc(r.max_runs)+'" value="'+esc(r.max_runs)+'" required></label>'+
+      '<button type="submit">패스키로 이 범위 승인</button></form></article>').join(''):'')+
     (pending.length?pending.map(p=>'<article><h3>'+esc(p.device)+' · '+esc(p.account)+'</h3><p>계정: '+esc(p.account_type)+
       ' · OAuth 연결 …'+esc(p.client_ref_suffix)+' · 상태: '+(p.state==='EXPIRED'?'원래 15분 경과, 같은 요청에서 승인 가능':'승인 대기')+
       ' · 최종 가능 시간: '+esc(when(p.renewable_until_at))+'</p>'+
@@ -372,13 +381,18 @@ function render(state){
       '<p>대기 중인 읽기 전용 정책이 없습니다. ChatGPT의 기존 MCP에서 최초 정책 요청을 준비하면 이곳에 자동 표시됩니다.</p>')+
     (state.pending_jobs.length?'<h3>작업별 승인 대기</h3>'+state.pending_jobs.map(j=>'<article><p>'+esc(j.device)+' · '+esc(j.label)+
       ' · '+esc(j.state)+'</p><ul>'+j.lines.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul><p><code>'+esc(JSON.stringify(j.params))+
-      '</code></p><button data-action="approve-job" data-id="'+esc(j.job_id)+'">이번 작업만 승인 · <span data-method-label>'+selectedMethod().label+'</span></button>'+(j.kind==='storage.inventory'?'<button data-action="repeat-inventory" data-id="'+esc(j.job_id)+'">동일 장치 저장장치 조회를 24시간 동안 추가 12회 승인</button>':'')+'</article>').join(''):'')+
+      '</code></p><button data-action="approve-job" data-id="'+esc(j.job_id)+'">이번 작업만 승인 · <span data-method-label>'+selectedMethod().label+'</span></button>'+
+      '<button data-action="cancel-job" data-id="'+esc(j.job_id)+'">요청 취소</button>'+
+      (j.kind==='storage.inventory'?'<button data-action="repeat-inventory" data-id="'+esc(j.job_id)+'">동일 장치 저장장치 조회를 24시간 동안 추가 12회 승인</button>':'')+'</article>').join(''):'')+
     '</section><section><h2>활성 권한</h2>'+(state.grants.length?state.grants.map(g=>{
       const p=state.requests.find(x=>x.request_id===g.grant_id);
-      return '<article><h3>'+esc(g.device)+' · '+esc(g.account||accountFor(g.grant_id))+'</h3><p>'+esc(g.kind)+' · '+esc(g.state)+
+      return '<article><h3>'+esc(g.device)+' · '+esc(g.label||g.account||accountFor(g.grant_id))+'</h3><p>'+esc(g.kind)+' · '+esc(g.state)+
         (p?' · OAuth 연결 …'+esc(p.client_ref_suffix):'')+
-        ' · 만료: '+esc(when(g.expires_at))+' · 사용: '+esc(g.calls_used??0)+
-        (g.runs_left===undefined?'':' · 남은 실행: '+esc(g.runs_left))+'</p><p>허용 기능: '+esc((g.features||[]).join(', ')||g.kind)+'</p>'+
+        ' · 만료: '+esc(when(g.expires_at))+(g.calls_used!==undefined?' · 사용: '+esc(g.calls_used):'')+
+        (g.runs_left===undefined?'':' · 남은 실행: '+esc(g.runs_left))+'</p><p>허용 기능: '+esc((g.allowed_kinds||g.features||[]).join(', ')||g.kind)+
+        (g.allowed_paths?.length?' · 경로: '+esc(g.allowed_paths.join(', ')):'')+
+        (g.allowed_origins?.length?' · 사이트: '+esc(g.allowed_origins.join(', ')):'')+
+        (g.kind==='remote.scoped_exec'?(g.allow_submit?' · 등록(submit) 포함':' · 등록(submit) 별도 승인'):'')+'</p>'+
         '<button data-action="revoke" data-id="'+esc(g.grant_id)+'">즉시 철회</button>'+
         (g.kind==='read.policy'&&p?scopeForm(g.grant_id,g.features,allMail,p.duration,p.max_days,p.max_messages,
           '변경 요청 만들기 (적용 전 패스키 재승인)','change-policy'):'')+'</article>';}).join(''):'<p>활성 권한이 없습니다.</p>')+
@@ -387,7 +401,10 @@ function render(state){
       '<li>'+esc(p.device)+' · '+esc(p.account)+' · '+esc(p.state==='APPROVED'?(p.grant?.state||'APPROVED'):'EXPIRED')+
       ' · 요청 '+esc(p.request_id.slice(0,8))+'</li>').join('')+'</ul>'+
     '<div class="grid"><article><h3>최근 작업</h3><ul>'+state.jobs.map(j=>'<li>'+esc(j.device)+' · '+esc(j.kind)+' · '+esc(j.state)+
-      ' · '+esc(when(j.created_at))+'</li>').join('')+'</ul></article><article><h3>승인·철회 감사 기록</h3><ul>'+state.audit.map(a=>
+      (j.outcome?' ('+esc(j.outcome)+(j.exit_code!==null&&j.exit_code!==undefined?' exit='+esc(j.exit_code):'')+')':'')+
+      ' · '+esc(when(j.created_at))+
+      (['AWAITING_APPROVAL','QUEUED','RUNNING'].includes(j.state)?' <button data-action="cancel-job" data-id="'+esc(j.job_id)+'">중단/취소</button>':'')+
+      '</li>').join('')+'</ul></article><article><h3>승인·철회 감사 기록</h3><ul>'+state.audit.map(a=>
       '<li>'+esc(a.action)+' · '+esc(when(a.ts))+' · '+esc(a.object_id.slice(0,8))+'</li>').join('')+'</ul></article></div></section>';
 }
 let last='';
@@ -520,6 +537,24 @@ async function approveTransferBatch(){
   notify('일괄 승인 결과 · '+result.state+' · 승인 '+result.admitted.length+'건 / 차단 '+result.blocked.length+'건',result.blocked.length>0);
   await refresh(true);
 }
+async function approveScopedGrant(form){
+  if(!available())return;
+  const data=new FormData(form);
+  const scope={
+    allowedKinds:data.getAll('allowedKinds'),
+    allowedPaths:data.getAll('allowedPaths'),
+    allowedOrigins:data.getAll('allowedOrigins'),
+    allowSubmit:data.get('allowSubmit')==='1',
+    ttlMinutes:Number(data.get('ttlMinutes')),
+    maxRuns:Number(data.get('maxRuns')),
+    label:form.dataset.label||'V2 범위 승인'
+  };
+  notify('선택한 PC·작업종류·경로·사이트·유효시간·횟수 범위에 대한 패스키 인증을 시작합니다.');
+  const result=await memoryCeremony('approve',{scoped_grant_request_id:form.dataset.id,scope});
+  if(!result)return;
+  notify('범위 승인 완료 · grant_id '+result.grant_id+' · 남은 실행 '+result.runs_left+'회 · 만료 '+when(result.expires_at));
+  await refresh(true);
+}
 center?.addEventListener('submit',async event=>{
   const form=event.target.closest('form[data-action]');if(!form)return;
   event.preventDefault();
@@ -527,6 +562,7 @@ center?.addEventListener('submit',async event=>{
   const button=form.querySelector('button[type=submit]');if(button)button.disabled=true;
   try{
     if(form.dataset.action==='approve-policy')await approvePolicy(form);
+    else if(form.dataset.action==='approve-scoped-grant')await approveScopedGrant(form);
     else if(form.dataset.action==='change-policy'){
       const result=await post('change',{grant_id:form.dataset.id,scope:scopeFrom(form)});
       notify('변경 요청이 생성됐습니다. 새 범위는 패스키로 승인할 때까지 적용되지 않습니다. 요청 ID '+result.request_id);
@@ -549,6 +585,12 @@ center?.addEventListener('click',async event=>{
     }
     else if(button.dataset.action==='repeat-inventory')await approveJob(button.dataset.id,true);
     else if(button.dataset.action==='approve-job')await approveJob(button.dataset.id);
+    else if(button.dataset.action==='cancel-job'){
+      if(confirm('이 작업을 취소/중단하시겠습니까?')){
+        const r=await post('job/cancel',{job_id:button.dataset.id});
+        notify('작업 취소 요청 완료 · 상태 '+r.state);await refresh(true);
+      }
+    }
     else if(button.dataset.action==='confirm-transfer'){
       await post('transfer/confirm',{id:button.dataset.id,sha256:button.dataset.sha});await refresh(true);
       notify('확인한 파일의 전송을 승인했습니다.');

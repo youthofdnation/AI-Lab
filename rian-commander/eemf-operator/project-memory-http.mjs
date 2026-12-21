@@ -80,11 +80,24 @@ export function memoryHandler(memory,publicOrigin,oauth,roomsCtx=null) {
       const permittedRooms = hasRooms ? roomTools.filter(t => client.permissions.includes(t.permission)) : [];
       const permittedWeb = hasRooms && client.webProvider
         ? webTools.filter(t=>client.permissions.includes(t.permission)) : [];
+      const permittedExec = roomsCtx?.remoteExecHandler
+        ? roomsCtx.remoteExecHandler.v2ExecTools().filter(t => client.permissions.includes(t.permission))
+        : [];
       if (x.method === 'tools/list') {
-        return reply({tools:[...permittedMem.map(t => t.tool), ...permittedRooms.map(t => t.tool), ...permittedWeb.map(t => t.tool)]});
+        return reply({tools:[...permittedMem.map(t => t.tool), ...permittedRooms.map(t => t.tool), ...permittedWeb.map(t => t.tool), ...permittedExec.map(t => t.tool)]});
       }
       if (x.method !== 'tools/call') return error(-32601,'Unknown method');
       const toolName = x.params?.name;
+      const execTool = permittedExec.find(t => t.tool.name === toolName);
+      if (execTool) {
+        const result = await roomsCtx.remoteExecHandler.callV2ExecTool(
+          client.actor,
+          toolName,
+          x.params.arguments === undefined ? {} : x.params.arguments,
+          client.clientId,
+        );
+        return reply({content:[{type:'text',text:JSON.stringify(result)}],structuredContent:result});
+      }
       const webTool = permittedWeb.find(t=>t.tool.name===toolName);
       if (webTool) {
         const args=x.params.arguments;

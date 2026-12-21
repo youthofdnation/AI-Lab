@@ -79,7 +79,12 @@ export class StagingSqlite {
         "CREATE TABLE IF NOT EXISTS model_copies (scope TEXT NOT NULL,release_key TEXT NOT NULL,device TEXT NOT NULL,volume TEXT NOT NULL,verification TEXT NOT NULL,verified_at INTEGER NOT NULL,layout TEXT NOT NULL,execution TEXT NOT NULL DEFAULT 'UNKNOWN',execution_at INTEGER,PRIMARY KEY(scope,release_key,device,volume))",
         'CREATE TABLE IF NOT EXISTS model_devices (scope TEXT NOT NULL,device TEXT NOT NULL,volume TEXT NOT NULL,payload TEXT NOT NULL,observed_at INTEGER NOT NULL,PRIMARY KEY(scope,device,volume))',
         'CREATE INDEX IF NOT EXISTS idx_direct_members_project ON direct_members(project_id)',
-        'CREATE INDEX IF NOT EXISTS idx_direct_transfer_agent ON direct_transfer_intents(tenant,src,state,created)'
+        'CREATE INDEX IF NOT EXISTS idx_direct_transfer_agent ON direct_transfer_intents(tenant,src,state,created)',
+        // Additive V2 scoped execution grants (remote command, file write, app launch, business web site).
+        'CREATE TABLE IF NOT EXISTS scoped_exec_grant_requests (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, owner TEXT NOT NULL, device TEXT NOT NULL, client_ref TEXT, label TEXT NOT NULL, allowed_kinds TEXT NOT NULL, allowed_paths TEXT NOT NULL, allowed_origins TEXT NOT NULL, allow_submit INTEGER NOT NULL DEFAULT 0, ttl_minutes INTEGER NOT NULL, max_runs INTEGER NOT NULL, created INTEGER NOT NULL, approval_expires INTEGER NOT NULL, state TEXT NOT NULL)',
+        'CREATE TABLE IF NOT EXISTS scoped_exec_grants (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, owner TEXT NOT NULL, device TEXT NOT NULL, client_ref TEXT, label TEXT NOT NULL, allowed_kinds TEXT NOT NULL, allowed_paths TEXT NOT NULL, allowed_origins TEXT NOT NULL, allow_submit INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL, expires INTEGER NOT NULL, max_runs INTEGER NOT NULL, runs_left INTEGER NOT NULL, state TEXT NOT NULL)',
+        'CREATE INDEX IF NOT EXISTS idx_scoped_exec_grants_scope ON scoped_exec_grants(tenant,owner,device,state,expires)',
+        'CREATE TABLE IF NOT EXISTS scoped_exec_job_links (job_id TEXT PRIMARY KEY REFERENCES long_jobs(id) ON DELETE CASCADE, grant_id TEXT NOT NULL REFERENCES scoped_exec_grants(id))'
       ];
       this.#db.exec(ddl.join(';')+';');
       const modelColumns=this.#db.prepare('PRAGMA table_info(model_requests)').all().map(c=>c.name);
@@ -158,6 +163,8 @@ export class StagingSqlite {
       this.db.prepare("DELETE FROM long_job_grants WHERE expires < ?").run(now-86400);
       // Keep review rows longer than the seven-day job retention so audit links stay valid.
       this.db.prepare("DELETE FROM mail_review_sessions WHERE expires < ?").run(now-9*86400);
+      this.db.prepare("DELETE FROM scoped_exec_grant_requests WHERE approval_expires < ? AND state!='PENDING'").run(now-7*86400);
+      this.db.prepare("DELETE FROM scoped_exec_grants WHERE expires < ?").run(now-9*86400);
     });
   }
   bootSequence() {

@@ -41,7 +41,11 @@ _spec.loader.exec_module(_artifact)
 Client, TransferError = _artifact.Client, _artifact.TransferError
 
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-KNOWN_KINDS = {"storage.inventory", "mail.sync", "mail.search", "mail.read", "mail.status", "mail.recent", "mail.review_pending", "diag.wait"}
+KNOWN_KINDS = {
+    "storage.inventory", "mail.sync", "mail.search", "mail.read",
+    "mail.status", "mail.recent", "mail.review_pending", "diag.wait",
+    "exec.command", "file.write", "app.launch", "web.site",
+}
 MAX_OUTPUT = 96 * 1024
 # The result travels as an ASCII-escaped JSON string (Korean = 6 bytes/char) inside a
 # request the relay caps at 110,000 bytes, so bound the *wire* size, not the UTF-8 size.
@@ -130,6 +134,12 @@ def validate_local(kind, params, cfg):
     elif kind == "mail.read":
         if keys != {"messageId"} or not mail.MESSAGE_ID.fullmatch(str(params["messageId"])):
             raise mail.MailError("INVALID_MESSAGE_ID")
+    elif kind in {"exec.command", "file.write", "app.launch", "web.site"}:
+        from remote_exec_runner import validate_remote_exec_local, RemoteExecError
+        try:
+            validate_remote_exec_local(kind, params, cfg)
+        except RemoteExecError as err:
+            raise mail.MailError(str(err)) from err
 
 
 # ------------------------------------------------------------------ runner
@@ -163,6 +173,21 @@ def run_job(job_dir, cfg):
         if job["kind"] == "storage.inventory":
             from storage_inventory import inventory
             output = inventory()
+        elif job["kind"] in {"exec.command", "file.write", "app.launch", "web.site"}:
+            from remote_exec_runner import (
+                run_exec_command, run_file_write, run_app_launch, run_web_site, RemoteExecError
+            )
+            try:
+                if job["kind"] == "exec.command":
+                    output = run_exec_command(params, cfg, progress=progress, should_cancel=cancelled)
+                elif job["kind"] == "file.write":
+                    output = run_file_write(params, cfg, progress=progress)
+                elif job["kind"] == "app.launch":
+                    output = run_app_launch(params, cfg, progress=progress, should_cancel=cancelled)
+                else:
+                    output = run_web_site(job["jobId"], params, cfg, progress=progress, should_cancel=cancelled)
+            except RemoteExecError as err:
+                raise mail.MailError(str(err)) from err
         elif job["kind"] == "diag.wait":
             total = params["seconds"]
             start = time.time()

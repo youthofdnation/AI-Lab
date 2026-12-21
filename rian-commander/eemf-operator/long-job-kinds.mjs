@@ -12,6 +12,12 @@
  */
 import {createHash} from 'node:crypto';
 import {planOutlookOperation} from './outlook-ops-scope.mjs';
+import {
+  validateExecCommandParams,
+  validateFileWriteParams,
+  validateAppLaunchParams,
+  validateWebSiteParams,
+} from './remote-exec-scope.mjs';
 
 const sha=x=>createHash('sha256').update(x).digest('hex');
 function exactKeys(params,allowed,required=allowed){
@@ -115,15 +121,68 @@ const DIAG_KINDS={
   }
 };
 
+function makeRemoteExecKinds({allowLoopbackOrigins=false}={}){
+  return {
+    'exec.command':{
+      label:'원격 명령 실행 (허용 실행파일·작업경로, 셸 미사용)',
+      lockGroup:null,maxRuntimeSeconds:300,leaseSeconds:60,grantable:true,
+      validate:validateExecCommandParams,
+      describe:p=>[
+        '목적: '+p.purpose,
+        '명령(argv): '+p.argv.join(' '),
+        '작업 경로(cwd): '+p.cwd,
+        '최대 실행 시간: '+p.timeoutSeconds+'초 · 셸 해석기 미사용(shell=false)'
+      ]
+    },
+    'file.write':{
+      label:'파일 생성 및 수정 (허용 경로 내 원자적 쓰기·자동 백업)',
+      lockGroup:null,maxRuntimeSeconds:120,leaseSeconds:60,grantable:true,
+      validate:validateFileWriteParams,
+      describe:p=>[
+        '목적: '+p.purpose,
+        '대상 파일: '+p.path,
+        '크기: '+Buffer.byteLength(p.content,'utf8')+'바이트 · 덮어쓰기 '+(p.overwrite?'허용(기존 파일 자동 백업)':'금지'),
+        '쓰기 후 SHA-256 무결성 검증 자동 수행'
+      ]
+    },
+    'app.launch':{
+      label:'허용 프로그램 실행',
+      lockGroup:null,maxRuntimeSeconds:300,leaseSeconds:60,grantable:true,
+      validate:validateAppLaunchParams,
+      describe:p=>[
+        '목적: '+p.purpose,
+        '프로그램: '+p.program+(p.args.length?' '+p.args.join(' '):''),
+        '작업 경로: '+(p.cwd||'(기본 허용 경로)')+' · 완료 대기 '+(p.wait?'예':'아니오')
+      ]
+    },
+    'web.site':{
+      label:'승인 PC Chrome 업무 웹사이트 제어 (로그인 쿠키 외부 추출 없음)',
+      lockGroup:'web-site',maxRuntimeSeconds:180,leaseSeconds:60,grantable:true,
+      validate:p=>validateWebSiteParams(p,{allowLoopbackOrigins}),
+      describe:p=>[
+        '목적: '+p.purpose,
+        '대상 사이트: '+p.origin+(p.path||'/'),
+        '작업 종류: '+p.action+(p.previewPlanHash?' (미리보기 planHash 검증 포함)':''),
+        ...(p.attachmentPaths?.length?['첨부파일 '+p.attachmentPaths.length+'건: '+p.attachmentPaths.join(', ')]:[]),
+        '로그인 정보·쿠키·세션 토큰은 PC 브라우저 내부에서만 사용하며 외부로 추출하지 않습니다.',
+        '고객사 서명·메일 발송·기존 보고서 삭제·임의 종결은 영구 차단됩니다.'
+      ]
+    }
+  };
+}
+
 export class LongJobKinds {
   #kinds;
-  constructor({allowStorageInventory=false,allowDiagnostics=false,allowMailReviewTools=false}={}){
+  #allowLoopbackOrigins;
+  constructor({allowStorageInventory=false,allowDiagnostics=false,allowMailReviewTools=false,allowRemoteExec=false,allowLoopbackOrigins=false}={}){
+    this.#allowLoopbackOrigins=allowLoopbackOrigins===true;
     this.#kinds=new Map(Object.entries({...MAIL_KINDS,...(allowStorageInventory ? {
       'storage.inventory': {label:'저장장치 메타데이터 조회',lockGroup:'storage-inventory',maxRuntimeSeconds:180,
         leaseSeconds:60,grantable:true,validate(params){exactKeys(params,[]);return {};},
         describe:()=>['물리 디스크, 파티션, 마운트된 볼륨의 식별자·파일시스템·용량·암호화 상태 조회']}
-    }:{}),...(allowMailReviewTools===true?RECENT_KINDS:{}),...(allowDiagnostics===true?DIAG_KINDS:{})}));
+    }:{}),...(allowMailReviewTools===true?RECENT_KINDS:{}),...(allowRemoteExec===true?makeRemoteExecKinds({allowLoopbackOrigins:this.#allowLoopbackOrigins}):{}),...(allowDiagnostics===true?DIAG_KINDS:{})}));
   }
+  get allowLoopbackOrigins(){return this.#allowLoopbackOrigins;}
   names(){return [...this.#kinds.keys()];}
   get(kind){
     const k=typeof kind==='string'?this.#kinds.get(kind):undefined;

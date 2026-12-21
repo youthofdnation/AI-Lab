@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RIAN 업무 웹사이트 제어 V2</title>
+<style>
+  body { width: 340px; margin: 0; padding: 14px; background: #0b1423; color: #e8f0fe; font: 13px/1.5 system-ui, -apple-system, sans-serif; }
+  h1 { font-size: 15px; margin: 0 0 8px; }
+  .card { background: #14243a; border: 1px solid #2e4663; border-radius: 10px; padding: 10px; margin: 8px 0; }
+  button { background: #367afa; color: #fff; border: 0; border-radius: 7px; padding: 7px 10px; font: inherit; font-weight: 600; cursor: pointer; margin: 4px 4px 0 0; }
+  button.secondary { background: #263e5c; }
+  small { color: #9bb3cf; display: block; }
+  ul { padding-left: 16px; margin: 6px 0 0; max-height: 160px; overflow: auto; }
+  li { font-size: 12px; margin-bottom: 4px; }
+  .ok { color: #7ce2a8; }
+  .err { color: #ffab76; }
+</style>
+</head>
+<body>
+  <h1>RIAN 업무 웹사이트 제어 V2</h1>
+  <small>AI 3사 대화 확장과 분리된 일반 업무사이트 전용 제어기입니다. 로그인 쿠키·토큰을 외부로 추출하지 않습니다.</small>
+  <div class="card">
+    <div id="status">상태 확인 중...</div>
+    <button id="toggle-pause" class="secondary">일시정지</button>
+    <button id="poll-now">지금 동기화</button>
+  </div>
+  <div class="card">
+    <strong>허용 사이트 권한</strong>
+    <div id="perm-mpole">as.mpole.co.kr 권한 확인 중...</div>
+    <button id="grant-mpole">https://as.mpole.co.kr/ 권한 허용</button>
+  </div>
+  <div class="card">
+    <strong>최근 실행 이력 (메타데이터만)</strong>
+    <ul id="logs"></ul>
+  </div>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>
