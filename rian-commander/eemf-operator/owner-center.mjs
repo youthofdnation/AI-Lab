@@ -8,6 +8,7 @@ import {OwnerCenterStore} from './owner-center-store.mjs';
 import {DirectOwnerOAuth} from './direct-owner-oauth.mjs';
 import {memoryFlowCookie} from './project-memory-oauth.mjs';
 import {planReadPolicy} from './read-policy-scope.mjs';
+import {validateScopedGrantScope,scopedGrantDigest} from './remote-exec-scope.mjs';
 
 const CLIENT=Buffer.concat(['owner-device.js','owner-center-client.js'].map(file=>readFileSync(new URL(file,import.meta.url))));
 const BROWSER=readFileSync(new URL('./node_modules/@simplewebauthn/browser/dist/bundle/index.umd.min.js',import.meta.url));
@@ -150,10 +151,12 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
         client_ref_suffix:p.client_ref.slice(-8),
         features:p.features,duration:p.duration,max_days:p.max_days,max_messages:p.max_messages,state:p.state,
         renewable:p.renewable,renewable_until_at:p.renewable_until_at,replace_policy_id:p.replace_policy_id,grant:p.grant})),
-      grants:queue.listGrants(a),pending_jobs:pendingJobs.map(p=>({job_id:p.jobId,device:p.device,kind:p.kind,
+      grants:queue.listGrants(a),
+      scoped_grant_requests:queue.listScopedGrantRequests(a,30).filter(r=>r.state==='PENDING'||r.renewable),
+      pending_jobs:pendingJobs.map(p=>({job_id:p.jobId,device:p.device,kind:p.kind,
         label:p.label,lines:p.lines,params:p.params,state:p.state,renewable:p.renewable})),
-      jobs:queue.list({actor:a,limit:30}).map(j=>({job_id:j.job_id,device:j.device,kind:j.kind,state:j.state,
-        created_at:j.created_at,finished_at:j.finished_at,outcome:j.outcome})),
+      jobs:queue.list({actor:a,limit:30}).map(j=>({job_id:j.job_id,device:j.device,kind:j.kind,label:j.label,state:j.state,
+        created_at:j.created_at,started_at:j.started_at,finished_at:j.finished_at,outcome:j.outcome,exit_code:j.exit_code})),
       transfers:transferIntents?transferIntents.list(a):[],audit};
   };
   const scopeFor=(p,input)=>{
@@ -292,13 +295,17 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       exact(x,['grant_id'],['grant_id']);
       return json(queue.revokeGrant({actor:actor(s),grantId:x.grant_id}));
     }
+    if(path==='/v2/permissions/api/job/cancel'){
+      exact(x,['job_id'],['job_id']);
+      return json(queue.cancel({actor:actor(s),jobId:x.job_id}));
+    }
     if(path==='/v2/permissions/api/transfer/cancel'){
       exact(x,['request_id'],['request_id']);
       if(!transferIntents)throw Error('TRANSFER_NOT_CONFIGURED');
       return json(transferIntents.cancel(actor(s),x.request_id));
     }
     if(path==='/v2/permissions/api/approve/options'){
-      const targets=['request_id','job_id','transfer_id','transfer_ids'];
+      const targets=['request_id','scoped_grant_request_id','job_id','transfer_id','transfer_ids'];
       if(memory)targets.push('memory_id','import_session');
       exact(x,[...targets,'scope']);
       if(targets.filter(k=>x[k]).length!==1)throw Error('INVALID_APPROVAL_TARGET');
@@ -324,6 +331,19 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
         const p=transferIntents.preview(actor(s),x.transfer_id);
         if(p.state!=='AWAITING_APPROVAL')throw Error('APPROVAL_NOT_PENDING');
         kind=p.transport==='DIRECT'?'approve_direct':'approve_transfer';requestId=p.request_id;scopeHash=transferDigest(p);
+      }else if(x.scoped_grant_request_id){
+        const p=queue.scopedGrantPreview(x.scoped_grant_request_id);
+        if(p.tenant!==s.tenant||p.owner!==s.owner||!(p.state==='PENDING'||p.renewable))throw Error('APPROVAL_NOT_PENDING');
+        const chosen=x.scope?validateScopedGrantScope(x.scope,{allowLoopbackOrigins:queue.kinds.allowLoopbackOrigins}):{
+          allowedKinds:p.allowed_kinds,allowedPaths:p.allowed_paths,allowedOrigins:p.allowed_origins,
+          allowSubmit:p.allow_submit,ttlMinutes:p.ttl_minutes,maxRuns:p.max_runs,label:p.label
+        };
+        if(chosen.allowedKinds.some(k=>!p.allowed_kinds.includes(k))||
+          chosen.allowedPaths.some(fp=>!p.allowed_paths.includes(fp))||
+          chosen.allowedOrigins.some(o=>!p.allowed_origins.includes(o))||
+          (chosen.allowSubmit&&!p.allow_submit)||
+          chosen.ttlMinutes>p.ttl_minutes||chosen.maxRuns>p.max_runs)throw Error('SCOPED_GRANT_WIDENED');
+        kind='approve_scoped_grant';requestId=p.request_id;scopeHash=scopedGrantDigest(p,chosen);scopeJson=JSON.stringify(chosen);
       }else if(x.request_id){
         const p=queue.readPolicyPreview(x.request_id);
         if(p.tenant!==s.tenant||p.owner!==s.owner||!(p.state==='PENDING'||p.renewable))throw Error('APPROVAL_NOT_PENDING');
@@ -351,7 +371,7 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
       const keys=['challenge_id','response','kind'];
       if(memory&&x.kind==='import_memory')keys.push('import_session');
       exact(x,keys,keys);
-      const kinds=['approve_policy','approve_job','approve_transfer','approve_direct','approve_transfer_batch'];
+      const kinds=['approve_policy','approve_scoped_grant','approve_job','approve_transfer','approve_direct','approve_transfer_batch'];
       if(memory)kinds.push('approve_memory','import_memory');
       if(!kinds.includes(x.kind))throw Error('INVALID_APPROVAL_TARGET');
       const c=auth.consumeChallenge({id:x.challenge_id,kind:x.kind,tenant:s.tenant,owner:s.owner,sessionSha:s.sha});
@@ -380,6 +400,14 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
         if((p.transport==='DIRECT')!==(c.kind==='approve_direct'))throw Error('TRANSFER_SCOPE_CHANGED');
         if(p.state!=='AWAITING_APPROVAL'||transferDigest(p)!==c.scope_hash)throw Error('TRANSFER_SCOPE_CHANGED');
         return json(transferIntents.approve(actor(s),c.request_id));
+      }
+      if(c.kind==='approve_scoped_grant'){
+        const p=queue.scopedGrantPreview(c.request_id),chosen=JSON.parse(c.scope_json);
+        if(p.tenant!==s.tenant||p.owner!==s.owner||scopedGrantDigest(p,chosen)!==c.scope_hash)
+          throw Error('SCOPED_GRANT_SCOPE_CHANGED');
+        const result=queue.approveScopedGrant({id:p.request_id,tenant:s.tenant,owner:s.owner,scopeOverride:chosen});
+        store.audit(s.tenant,s.owner,p.request_id,'SCOPED_EXEC_GRANT_APPROVED_WITH_PASSKEY',now());
+        return json(result);
       }
       if(c.kind==='approve_policy'){
         const p=queue.readPolicyPreview(c.request_id),chosen=JSON.parse(c.scope_json);

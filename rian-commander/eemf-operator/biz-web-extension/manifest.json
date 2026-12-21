@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "RIAN 업무 웹사이트 제어 V2",
+  "version": "0.1.0",
+  "description": "승인된 PC의 로그인된 Chrome 브라우저 내부에서 허용된 업무 웹사이트(예: as.mpole.co.kr)를 조회·초안 입력·미리보기·승인 후 등록·재검증합니다. 쿠키와 로그인 토큰은 외부로 추출하지 않습니다.",
+  "minimum_chrome_version": "116",
+  "permissions": [
+    "tabs",
+    "scripting",
+    "storage",
+    "alarms",
+    "nativeMessaging"
+  ],
+  "optional_host_permissions": [
+    "https://as.mpole.co.kr/*",
+    "http://127.0.0.1/*"
+  ],
+  "action": {
+    "default_title": "RIAN 업무 웹사이트 제어 V2",
+    "default_popup": "popup.html"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  }
+}

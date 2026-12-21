@@ -10,7 +10,7 @@ COPY project-memory.mjs project-memory-http.mjs project-memory-oauth.mjs ./
 COPY chrome-enrollment.mjs chrome-control.mjs web-live.mjs web-chat-links.mjs web-chat-panel.js cross-review-modes.mjs ./
 COPY agent-handoff.mjs agent-room-providers.mjs agent-rooms.mjs agent-room-adapters.mjs agent-room-runner.mjs agent-rooms-mcp.mjs agent-rooms-http.mjs agent-rooms-client.js agent-rooms-view.js agent-room-bridge.mjs agent-room-sessions.mjs ./
 COPY model-registry.mjs model-registry-http.mjs transfer-http.mjs transfer-intents.mjs direct-transfer-control.mjs ./
-COPY outlook-ops-scope.mjs long-job-kinds.mjs mail-review-scope.mjs read-policy-scope.mjs read-policy-store.mjs durable-long-jobs.mjs long-job-http.mjs owner-center-store.mjs owner-center.mjs owner-device.js owner-center-client.js staging-server.mjs ./
+COPY outlook-ops-scope.mjs remote-exec-scope.mjs long-job-kinds.mjs mail-review-scope.mjs read-policy-scope.mjs read-policy-store.mjs durable-long-jobs.mjs long-job-http.mjs owner-center-store.mjs owner-center.mjs owner-device.js owner-center-client.js staging-server.mjs ./
 COPY direct-owner-oauth.mjs staging-entry.mjs web-chat-snapshot.mjs ./
 EXPOSE 3000
 CMD ["node","staging-entry.mjs"]

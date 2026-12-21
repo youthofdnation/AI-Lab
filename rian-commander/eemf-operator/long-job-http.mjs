@@ -84,6 +84,35 @@ export function hashApprovalPassword(password,saltHex=randomBytes(16).toString('
   return {salt:saltHex,hash:scryptSync(password,Buffer.from(saltHex,'hex'),32).toString('hex')};
 }
 
+function remoteExecTools(kindNames){
+  const list=[];
+  if(kindNames.includes('exec.command')){
+    list.push({name:'rian_v2_request_command',description:'Request remote command execution on an approved PC via V2 Permission Center (no shell, fixed argv, bounded cwd). Returns job_id and V2 Permission Center URL if owner approval is required; executes immediately only if an active owner-approved scoped grant covers device+cwd.',
+      inputSchema:{type:'object',properties:{device:{type:'string'},argv:{type:'array',items:{type:'string'},minItems:1,maxItems:25},cwd:{type:'string'},timeout_seconds:{type:'integer',minimum:1,maximum:300},purpose:{type:'string'},request_key:{type:'string',pattern:'^[A-Za-z0-9_-]{16,80}$'}},required:['device','argv','cwd','purpose'],additionalProperties:false}});
+  }
+  if(kindNames.includes('file.write')){
+    list.push({name:'rian_v2_request_file_write',description:'Request file creation or modification on an approved PC via V2 Permission Center (atomic write, automatic backup on overwrite, SHA-256 verification). Returns job_id and approval URL unless covered by an active scoped grant.',
+      inputSchema:{type:'object',properties:{device:{type:'string'},path:{type:'string'},content:{type:'string',maxLength:65536},overwrite:{type:'boolean'},create_parents:{type:'boolean'},expected_sha256:{type:'string',pattern:'^[a-fA-F0-9]{64}$'},purpose:{type:'string'},request_key:{type:'string',pattern:'^[A-Za-z0-9_-]{16,80}$'}},required:['device','path','content','purpose'],additionalProperties:false}});
+  }
+  if(kindNames.includes('app.launch')){
+    list.push({name:'rian_v2_request_app_launch',description:'Request launching an allowlisted program on an approved PC via V2 Permission Center (no shell).',
+      inputSchema:{type:'object',properties:{device:{type:'string'},program:{type:'string'},args:{type:'array',items:{type:'string'},maxItems:25},cwd:{type:'string'},wait:{type:'boolean'},timeout_seconds:{type:'integer',minimum:1,maximum:300},purpose:{type:'string'},request_key:{type:'string',pattern:'^[A-Za-z0-9_-]{16,80}$'}},required:['device','program','purpose'],additionalProperties:false}});
+  }
+  if(kindNames.includes('web.site')){
+    list.push({name:'rian_v2_request_web_site',description:'Request controlled access to an approved business website (e.g. https://as.mpole.co.kr) inside the user\'s already-logged-in Chrome browser on an approved PC. Cookies and login tokens are never extracted externally. Supports open, list, read, inspect_form, fill_draft, preview, submit (requires explicit approval), verify. Customer signing, mail sending, deletion, and closing are permanently blocked.',
+      inputSchema:{type:'object',properties:{device:{type:'string'},origin:{type:'string'},action:{type:'string',enum:['open','list','read','inspect_form','fill_draft','preview','submit','verify']},path:{type:'string'},query:{type:'object'},payload:{type:'object'},preview_plan_hash:{type:'string'},attachment_paths:{type:'array',items:{type:'string'},maxItems:5},purpose:{type:'string'},request_key:{type:'string',pattern:'^[A-Za-z0-9_-]{16,80}$'}},required:['device','origin','action','purpose'],additionalProperties:false}});
+  }
+  if(list.length){
+    list.push(
+      {name:'rian_v2_request_scoped_grant',description:'Create a pending V2 Permission Center request for a reusable bounded execution scope (target PC, job kinds, allowed folder paths, allowed HTTPS site origins, TTL minutes, max runs). Nothing executes until the owner approves at /v2/permissions.',
+        inputSchema:{type:'object',properties:{device:{type:'string'},allowed_kinds:{type:'array',items:{type:'string',enum:['exec.command','file.write','app.launch','web.site']},minItems:1,maxItems:4},allowed_paths:{type:'array',items:{type:'string'},maxItems:16},allowed_origins:{type:'array',items:{type:'string'},maxItems:16},allow_submit:{type:'boolean'},ttl_minutes:{type:'integer',minimum:1,maximum:1440},max_runs:{type:'integer',minimum:1,maximum:50},label:{type:'string',maxLength:120}},required:['device','allowed_kinds','ttl_minutes','max_runs'],additionalProperties:false}},
+      {name:'rian_v2_scoped_grant_status',description:'Check whether a pending V2 scoped execution grant request was approved by the owner.',
+        inputSchema:{type:'object',properties:{request_id:{type:'string'},wait_seconds:{type:'integer',minimum:0,maximum:20}},required:['request_id'],additionalProperties:false}}
+    );
+  }
+  return list;
+}
+
 function tools(kinds){
   const kindNames=kinds.names();
   const mailTools=[
@@ -96,6 +125,7 @@ function tools(kinds){
   ];
   const kindForTool={mail_status:'mail.status',mail_sync:'mail.sync',mail_search:'mail.search',mail_read:'mail.read',mail_recent:'mail.recent',mail_review_pending:'mail.review_pending'};
   return [...(kindNames.includes('storage.inventory')?[{name:'rian_v2_storage_inventory',description:'Read disk, partition, mount and volume metadata using the device inventory grant.',inputSchema:{type:'object',properties:{device:{type:'string'},request_key:{type:'string'}},required:['device'],additionalProperties:false}}]:[]),...mailTools.filter(t=>kindNames.includes(kindForTool[t.name])),
+    ...remoteExecTools(kindNames),
     {name:'rian_v2_devices',description:'List this tenant\'s registered PCs and whether each V2 agent is online. Read only.',inputSchema:{type:'object',properties:{},additionalProperties:false}},
     {name:'rian_v2_start_job',description:'Start a long-running remote job and return job_id IMMEDIATELY (no 28 s limit). If approval is required, the result points to one fixed permission center for the owner to review and approve with a passkey. Kinds: mail.sync {days 1-14, maxMessages 1-1000} merges new mail into the local index with automatic backup; mail.search {query, limit 1-20} returns metadata only; mail.read {messageId} returns ONE selected message body (normally a separate approval; an explicitly approved time-bounded mail-review session can read only recent IDs returned by its own successful searches)'+(kindNames.includes('diag.wait')?'; diag.wait {seconds 1-900} is a synthetic progress-only test job':'')+'. Never sends, deletes or moves mail. Re-sending the same request returns the same job (duplicate prevention).',
       inputSchema:{type:'object',properties:{device:{type:'string'},kind:{type:'string',enum:kindNames},params:{type:'object'},request_key:{type:'string',pattern:'^[A-Za-z0-9_-]{16,80}$'}},required:['device','kind','params'],additionalProperties:false}},
@@ -155,6 +185,52 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
       if(typeof args.device!=='string')throw Error('INVALID_ARGUMENTS');
       const params=Object.fromEntries(fields.filter(k=>args[k]!==undefined).map(k=>[k==='max_messages'?'maxMessages':k==='message_id'?'messageId':k,args[k]]));
       return withApproval(queue.request({actor,deviceId:args.device,kind,params,requestKey:args.request_key,clientRef}));
+    }
+    if(name==='rian_v2_request_command' && queue.kinds.names().includes('exec.command')){
+      exact(args,['device','argv','cwd','timeout_seconds','purpose','request_key'],['device','argv','cwd','purpose']);
+      if(typeof args.device!=='string')throw Error('INVALID_ARGUMENTS');
+      return withApproval(queue.request({actor,deviceId:args.device,kind:'exec.command',params:{argv:args.argv,cwd:args.cwd,...(args.timeout_seconds!==undefined?{timeoutSeconds:args.timeout_seconds}:{}),purpose:args.purpose},requestKey:args.request_key,clientRef}));
+    }
+    if(name==='rian_v2_request_file_write' && queue.kinds.names().includes('file.write')){
+      exact(args,['device','path','content','overwrite','create_parents','expected_sha256','purpose','request_key'],['device','path','content','purpose']);
+      if(typeof args.device!=='string')throw Error('INVALID_ARGUMENTS');
+      return withApproval(queue.request({actor,deviceId:args.device,kind:'file.write',params:{path:args.path,content:args.content,overwrite:args.overwrite===true,createParents:args.create_parents===true,...(args.expected_sha256!==undefined?{expectedSha256:args.expected_sha256}:{}),purpose:args.purpose},requestKey:args.request_key,clientRef}));
+    }
+    if(name==='rian_v2_request_app_launch' && queue.kinds.names().includes('app.launch')){
+      exact(args,['device','program','args','cwd','wait','timeout_seconds','purpose','request_key'],['device','program','purpose']);
+      if(typeof args.device!=='string')throw Error('INVALID_ARGUMENTS');
+      return withApproval(queue.request({actor,deviceId:args.device,kind:'app.launch',params:{program:args.program,...(args.args!==undefined?{args:args.args}:{}),...(args.cwd!==undefined?{cwd:args.cwd}:{}),...(args.wait!==undefined?{wait:args.wait}:{}),...(args.timeout_seconds!==undefined?{timeoutSeconds:args.timeout_seconds}:{}),purpose:args.purpose},requestKey:args.request_key,clientRef}));
+    }
+    if(name==='rian_v2_request_web_site' && queue.kinds.names().includes('web.site')){
+      exact(args,['device','origin','action','path','query','payload','preview_plan_hash','attachment_paths','purpose','request_key'],['device','origin','action','purpose']);
+      if(typeof args.device!=='string')throw Error('INVALID_ARGUMENTS');
+      return withApproval(queue.request({actor,deviceId:args.device,kind:'web.site',params:{origin:args.origin,action:args.action,...(args.path!==undefined?{path:args.path}:{}),...(args.query!==undefined?{query:args.query}:{}),...(args.payload!==undefined?{payload:args.payload}:{}),...(args.preview_plan_hash!==undefined?{previewPlanHash:args.preview_plan_hash}:{}),...(args.attachment_paths!==undefined?{attachmentPaths:args.attachment_paths}:{}),purpose:args.purpose},requestKey:args.request_key,clientRef}));
+    }
+    if(name==='rian_v2_request_scoped_grant' && remoteExecTools(queue.kinds.names()).length){
+      exact(args,['device','allowed_kinds','allowed_paths','allowed_origins','allow_submit','ttl_minutes','max_runs','label'],['device','allowed_kinds','ttl_minutes','max_runs']);
+      if(typeof args.device!=='string')throw Error('INVALID_ARGUMENTS');
+      const req=queue.prepareScopedGrant({actor,deviceId:args.device,clientRef,scope:{
+        allowedKinds:args.allowed_kinds,allowedPaths:args.allowed_paths??[],allowedOrigins:args.allowed_origins??[],
+        allowSubmit:args.allow_submit===true,ttlMinutes:args.ttl_minutes,maxRuns:args.max_runs,label:args.label
+      }});
+      return {...req,approval_url:managementUrl,management_url:managementUrl};
+    }
+    if(name==='rian_v2_scoped_grant_status' && remoteExecTools(queue.kinds.names()).length){
+      exact(args,['request_id','wait_seconds'],['request_id']);
+      const wait=args.wait_seconds??0;
+      if(!Number.isInteger(wait)||wait<0||wait>20)throw Error('INVALID_ARGUMENTS');
+      const load=()=>{
+        const p=queue.scopedGrantPreview(args.request_id);
+        if(p.tenant!==actor.tenantId||p.owner!==actor.id||(p.client_ref!==null&&p.client_ref!==clientRef))throw Error('GRANT_REQUEST_NOT_FOUND');
+        return p;
+      };
+      let p=load();const before=p.state,until=Date.now()+wait*1000;
+      while(p.state==='PENDING'&&Date.now()<until){
+        await sleep(Math.min(1000,until-Date.now()));p=load();if(p.state!==before)break;
+      }
+      return {request_id:p.request_id,device:p.device,state:p.state,label:p.label,allowed_kinds:p.allowed_kinds,
+        allowed_paths:p.allowed_paths,allowed_origins:p.allowed_origins,allow_submit:p.allow_submit,
+        ttl_minutes:p.ttl_minutes,max_runs:p.max_runs,management_url:managementUrl};
     }
     if(name==='rian_v2_storage_inventory' && queue.kinds.names().includes('storage.inventory')){
       exact(args,['device','request_key'],['device']);
@@ -373,7 +449,7 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
     return json(queue.complete({actor,jobId:m[1],...body}));
   }
 
-  return async function handle(request){
+  const handler = async function handle(request){
     const url=new URL(request.url),path=url.pathname,method=request.method.toUpperCase();
     try{
       const approveMatch=/^\/v2\/approve\/([0-9a-f-]{36})$/.exec(path);
@@ -412,6 +488,39 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
       return json({error:code},400);
     }
   };
+  const v2ExecToolNames = new Set([
+    'rian_v2_devices',
+    'rian_v2_request_command',
+    'rian_v2_request_file_write',
+    'rian_v2_request_app_launch',
+    'rian_v2_request_web_site',
+    'rian_v2_request_scoped_grant',
+    'rian_v2_scoped_grant_status',
+    'rian_v2_job_status',
+    'rian_v2_list_jobs',
+    'rian_v2_cancel_job',
+    'rian_v2_list_grants',
+    'rian_v2_revoke_grant',
+  ]);
+  const readOnlyExecNames = new Set([
+    'rian_v2_devices',
+    'rian_v2_scoped_grant_status',
+    'rian_v2_job_status',
+    'rian_v2_list_jobs',
+    'rian_v2_list_grants',
+  ]);
+  handler.v2ExecTools = () => remoteExecTools(queue.kinds.names()).length
+    ? tools(queue.kinds).filter(t => v2ExecToolNames.has(t.name)).map(t => ({
+        permission: readOnlyExecNames.has(t.name) ? 'read' : 'append',
+        tool: t,
+      }))
+    : [];
+  handler.callV2ExecTool = (actor, name, args, clientId) => {
+    if (!v2ExecToolNames.has(name)) throw Error('UNKNOWN_TOOL');
+    const cRef = clientId ? clientRefFor(clientId) : null;
+    return callTool(actor, name, args, cRef);
+  };
+  return handler;
 }
 export const _test={publicError};
 export const clientRefFor=clientId=>createHash('sha256').update('rian-v2-client|'+clientId).digest('hex').slice(0,32);
