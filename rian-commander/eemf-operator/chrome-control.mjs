@@ -1,4 +1,5 @@
 // V2 only. A device can consume a bounded plan, never arbitrary Chrome actions.
+import {chromeEnrollment} from './chrome-enrollment.mjs';
 import {createHash, randomUUID} from 'node:crypto';
 const digest=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
 const names={'chatgpt-web':'ChatGPT','claude-web':'Claude','gemini-web':'Gemini'};
@@ -7,7 +8,7 @@ const check=(ok,reason='CHROME_SCOPE')=>{if(!ok)throw Error(reason);};
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const active="state IN ('ready','sending','verify')";
 const LIMIT=600;
-export function chromeControl({store,rooms,authStore,authenticationOptions,verifyAssertion,clock}){
+export function chromeControl({store,rooms,directory,authStore,authenticationOptions,verifyAssertion,clock}){
   const db=store.db,now=()=>Math.floor(clock()/1000);
   db.exec(`CREATE TABLE IF NOT EXISTS chrome_profiles_v1(
     tenant TEXT,owner TEXT,device TEXT,profile TEXT,host TEXT,seen INTEGER,
@@ -19,7 +20,9 @@ export function chromeControl({store,rooms,authStore,authenticationOptions,verif
     cipher BLOB,iv BLOB,tag BLOB);
     CREATE UNIQUE INDEX IF NOT EXISTS chrome_active_device ON chrome_cycles_v1(tenant,device) WHERE `+active+
     ';CREATE UNIQUE INDEX IF NOT EXISTS chrome_active_room ON chrome_cycles_v1(room) WHERE '+active);
+  const enrollment=chromeEnrollment({store,rooms,directory,authStore,authenticationOptions,verifyAssertion,clock});
   function expire(){
+    enrollment.expire();
     db.prepare("UPDATE chrome_cycles_v1 SET state='expired' WHERE "+active+` AND (deadline<=?
       OR NOT EXISTS(SELECT 1 FROM owner_center_sessions WHERE sha=session AND expires>?)
       OR NOT EXISTS(SELECT 1 FROM passkey_credentials WHERE id=credential AND status='ACTIVE'))`).run(now(),now());
@@ -51,6 +54,7 @@ export function chromeControl({store,rooms,authStore,authenticationOptions,verif
     check(auth?.via==='cookie','CHROME_OWNER_REQUIRED');
     const {actor,session}=auth,{tenant,owner,sha:sessionSha}=session;
     expire();
+    if(['pair-info','pair-options','pair','unpair'].includes(action))return enrollment.owner(auth,action,x,stillLoggedIn);
     if(action==='list'){
       const profiles=db.prepare('SELECT device,profile,host FROM chrome_profiles_v1 WHERE tenant=? AND owner=? AND seen>?').all(tenant,owner,now()-135);
       const jobs=db.prepare('SELECT id,device,project,room,state,step,receipts,reason,deadline FROM chrome_cycles_v1 WHERE tenant=? AND owner=? ORDER BY rowid DESC LIMIT 12')
@@ -62,7 +66,7 @@ export function chromeControl({store,rooms,authStore,authenticationOptions,verif
           choices.push({room:r.room_id,project:r.project_id,name:r.name,targets});
         }catch{ /* Only complete, active triplets are eligible. */ }
       }
-      return {profiles,choices,jobs};
+      return {profiles,choices,jobs,enrolled:enrollment.list(actor)};
     }
     if(action==='stop'){
       check(uuid.test(x.id));
@@ -95,7 +99,7 @@ export function chromeControl({store,rooms,authStore,authenticationOptions,verif
     return {id:x.id,deadline};
   }
   function worker(auth,x){
-    check(auth.via==='bridge-agent'&&auth.deviceId,'CHROME_DEVICE_REQUIRED');
+    check((auth.via==='bridge-agent'||auth.via==='chrome-profile')&&auth.deviceId,'CHROME_DEVICE_REQUIRED');
     const {actor,deviceId}=auth;
     check(uuid.test(x.profile)&&typeof x.host==='string'&&/^[A-Za-z0-9._-]{1,80}$/.test(x.host));
     const ids=[actor.tenantId,actor.id,deviceId,x.profile,x.host];
@@ -178,5 +182,5 @@ export function chromeControl({store,rooms,authStore,authenticationOptions,verif
     return {id:item.id,state:item.state,verified_steps:item.step,reason:item.reason,
       execution_path:'web_live',receipts:events(item).map(({provider,question,answer,verified})=>({provider,question,answer,verified}))};
   };
-  return {owner,worker};
+  return {owner,worker,enrollment};
 }

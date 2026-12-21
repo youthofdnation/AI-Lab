@@ -533,7 +533,7 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
   const rpID = new URL(publicOrigin).hostname;
   const authStore = new OwnerCenterStore({store, clock, rpID});
   const {authenticationOptions,verifyAssertion}=ownerAssertions(authStore,publicOrigin);
-  const chrome=chromeControl({store,rooms,authStore,authenticationOptions,verifyAssertion,clock});
+  const chrome=chromeControl({store,rooms,directory,authStore,authenticationOptions,verifyAssertion,clock});
   const sameOrigin = req => req.headers.get('origin') === publicOrigin
     || (req.headers.get('origin') === 'null' && req.headers.get('sec-fetch-site') === 'same-origin');
 
@@ -596,6 +596,16 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
       }
     }
 
+    const authorization=request.headers.get('authorization')||'';
+    if (path==='/v2/rooms/api/bridge/chrome' && authorization.startsWith('Bearer rcv1_')) {
+      if(method!=='POST')return fail('METHOD_NOT_ALLOWED',405);
+      try{
+        const data=await readJson(request);
+        const principal=chrome.enrollment.authenticate(authorization,data);
+        if(!principal)return json({idle:true,device:'PAIR_REQUIRED'});
+        return json(chrome.worker(principal,data));
+      }catch{return fail('CHROME_DEVICE_REQUIRED',403);}
+    }
     const isBridgePath = path.startsWith('/v2/rooms/api/bridge/');
     const auth = authenticate(request, {allowBridgeAgent: isBridgePath});
     if (method === 'GET' && path === '/v2/rooms') {
@@ -610,7 +620,7 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
       return fail('CROSS_ORIGIN_BLOCKED', 403);
     }
 
-    const chromePath=/^\/v2\/rooms\/api\/chrome\/(list|stop|options|approve)$/.exec(path);
+    const chromePath=/^\/v2\/rooms\/api\/chrome\/(list|stop|options|approve|pair-info|pair-options|pair|unpair)$/.exec(path);
     if(chromePath || path==='/v2/rooms/api/bridge/chrome'){
       if(method!=='POST')return fail('METHOD_NOT_ALLOWED',405);
       try {

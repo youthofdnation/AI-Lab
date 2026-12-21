@@ -611,6 +611,68 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
   };
   let data,busy=false,reading=false;
   for(const el of box.querySelectorAll('select,textarea')){el.style.maxWidth='100%';el.style.boxSizing='border-box';}
+  const pairing=document.createElement('details');
+  pairing.innerHTML='<summary>이 PC의 Chrome 처음 등록하기</summary>'+
+    '<p>설치한 PC에서 이 페이지의 R 아이콘을 눌러 V2 제어 연결을 허용하세요. 온라인 상태인 PC만 등록할 수 있습니다.</p>'+
+    '<label>설치 창에 표시된 16자리 등록 번호 <input autocomplete="off" spellcheck="false" maxlength="24" placeholder="0000-0000-0000-0000"></label>'+
+    '<button type="button" id="chrome-find">PC 확인</button><p role="status"></p>'+
+    '<button type="button" id="chrome-pair" hidden>패스키로 이 Chrome 등록</button>'+
+    '<p>직접 설치한 PC의 번호만 사용하세요. 등록은 30일간 유효하며, 대화 전송에는 매번 별도 승인이 필요합니다.</p>';
+  dev.parentElement.before(pairing);
+  const enrolled=document.createElement('div');
+  pairing.after(enrolled);
+  const field=pairing.querySelector('input'),lookup=find('#chrome-find'),accept=find('#chrome-pair');
+  const info=pairing.querySelector('[role=status]');
+  let candidate=null;
+  const clearPair=()=>{candidate=null;accept.hidden=true;info.textContent='';};
+  field.oninput=clearPair;
+  const pairError=e=>({
+    CHROME_PAIR_BRIDGE:'이 계정의 PC 연결 상태를 확인한 후 다시 시도하세요.',
+    CHROME_PAIR_NOT_FOUND:'등록 번호를 확인하고 Chrome 확장에서 연결을 허용한 뒤 다시 시도하세요.',
+    CHROME_PAIR_EXISTS:'이 PC에는 이미 등록된 Chrome이 있습니다.',
+    CHROME_PASSKEY_REQUIRED:'권한센터에서 패스키를 먼저 등록하세요.'
+  }[e.message]||'등록을 완료하지 못했습니다. PC 확인부터 다시 시도하세요.');
+  lookup.onclick=async()=>{
+    clearPair();
+    const code=field.value.trim().toLowerCase().replace(/[- ]/g,'');
+    if(!/^[a-f0-9]{16}$/.test(code)){info.textContent='설치 창의 16자리 등록 번호를 입력하세요.';return;}
+    field.disabled=lookup.disabled=true;
+    try{
+      const who=await call('pair-info',{code});
+      candidate={code,host:who.host,profile:who.profile,worker:who.worker};
+      info.textContent='PC '+who.host+' · Chrome 프로필 '+who.profile.slice(0,8)+' · 본인이 설치한 PC와 프로필이 맞는지 확인하세요.';
+      accept.hidden=false;
+    }catch(e){info.textContent=pairError(e);}
+    finally{field.disabled=lookup.disabled=false;}
+  };
+  accept.onclick=async()=>{
+    if(!candidate||busy||!available())return;
+    const item=candidate;
+    busy=accept.disabled=lookup.disabled=field.disabled=run.disabled=true;
+    try{
+      await exclusiveCeremony('approve',async()=>{
+        const o=await call('pair-options',item);
+        const response=await webauthn.startAuthentication({optionsJSON:deviceOptions(o.optionsJSON,{method:selectedMethod()})});
+        await call('pair',{...item,challenge_id:o.challenge_id,response});
+        field.value='';clearPair();info.textContent='등록 완료. 잠시 후 아래 PC 목록에 표시됩니다.';
+      });
+    }catch(e){clearPair();info.textContent=pairError(e);}
+    finally{busy=accept.disabled=lookup.disabled=field.disabled=false;await load();}
+  };
+  function showLinks(rows){
+    enrolled.replaceChildren();
+    for(const row of rows){
+      const p=document.createElement('p'),b=document.createElement('button');
+      p.textContent=row.host+' · Chrome '+row.profile.slice(0,8)+' · '+when(row.expires)+' 만료 ';
+      b.textContent='Chrome 등록 해제';
+      b.onclick=async()=>{
+        if(!window.confirm(row.host+'의 연결을 해제하고 남은 전송을 중지할까요?'))return;
+        try{await call('unpair',{device:row.device});await load();}
+        catch{notify('등록 해제 상태를 확인하세요.',true);}
+      };
+      p.append(b);enrolled.append(p);
+    }
+  }
   const deviceKey=p=>[p.device,p.profile,p.host].join('/');
   function selection(){
     const r=data?.choices.find(x=>x.room===room.value);
@@ -631,7 +693,8 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
       const next=await call('list');
       if(busy)return;
       data=next;
-      fill(dev,data.profiles,deviceKey,p=>p.host+' · '+p.device+' · '+p.profile.slice(0,8));
+      showLinks(data.enrolled||[]);
+      fill(dev,data.profiles,deviceKey,p=>p.host+' · '+(p.device.startsWith('chrome:')?'Chrome':p.device)+' · '+p.profile.slice(0,8));
       fill(room,data.choices,r=>r.room,r=>r.project+' · '+r.name);
       selection();
       msg.textContent=!data.profiles.length?'V2 Chrome 연결기가 온라인인 PC가 없습니다.':!data.choices.length?'세 대화를 연결하고 동기화를 허용한 작업방이 없습니다.':'';

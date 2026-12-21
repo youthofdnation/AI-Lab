@@ -116,10 +116,20 @@ test('V2 accepts exact room receipts, rejects changed reload and coalesces a pan
 // The browser renderer, draft functions, HTTP APIs, WebAuthn verification and DB are real.
 // Network is intercepted. Provider pages and the extension transport are local doubles.
 const chromiumPath=process.env.CHROMIUM_PATH;
-test('Three sites, two peer replies into ChatGPT, 8 distinct receipts and 4 persistent reloads',{skip:!chromiumPath},async t=>{
+for(const standalone of [false,true])test((standalone?'Paired Chrome':'Device agent')+' · Three sites, two peer replies into ChatGPT, 8 distinct receipts and 4 persistent reloads',{skip:!chromiumPath},async t=>{
   const {chromium}=createRequire(import.meta.url)('playwright');
-  const {f,owner,device,approve}=await setup(t);
-  await approve();
+  const s=standalone?await pairFixture(t):await setup(t);
+  const {f,owner}=s;
+  const device=x=>s.device(x,standalone?s.secret:s.dev);
+  if(standalone){
+    s.pulse();await s.hello();
+    const {device:id}=await owner('pair',await s.signPair());
+    await s.hello();
+    const command={...s.cmd,device:id};
+    const o=await owner('options',command);
+    const accepted=await owner('approve',{...command,challenge_id:o.challenge_id,response:s.key.assertion(o.optionsJSON.challenge,2)});
+    assert.equal(accepted.id,command.id);
+  }else await s.approve();
   const browser=await chromium.launch({executablePath:chromiumPath,headless:true,args:['--disable-background-networking']});
   t.after(()=>browser.close());
   const ctx=await browser.newContext({serviceWorkers:'block'});
@@ -198,14 +208,15 @@ test('Chrome rejects duplicate tabs, stale documents, and unapproved page change
 
 test('V2 permission center on a phone viewport displays exact targets and approves and revokes a single run',{skip:!chromiumPath,timeout:18000},async t=>{
   const {chromium}=createRequire(import.meta.url)('playwright');
-  const {f,key,session,device}=await setup(t);
+  const {f,key,session,device,code,pulse,hello}=await pairFixture(t);
+  pulse();await hello();
   const browser=await chromium.launch({executablePath:chromiumPath,headless:true,args:['--disable-background-networking']});
   t.after(()=>browser.close());
   const page=await browser.newPage({serviceWorkers:'block',viewport:{width:390,height:850}});
   const errors=[];
   page.on('pageerror',e=>errors.push(e.message));
   page.setDefaultTimeout(4000);
-  await page.exposeFunction('testSign',challenge=>key.assertion(challenge,1));
+  let signCount=0;await page.exposeFunction('testSign',challenge=>key.assertion(challenge,++signCount));
   await page.route('**/*',async route=>{
     const req=route.request(),url=new URL(req.url());
     if(url.origin!==f.origin)return route.abort();
@@ -218,6 +229,12 @@ test('V2 permission center on a phone viewport displays exact targets and approv
   });
   await page.goto(f.origin+'/v2/permissions');
   try{
+    await page.click('#chrome-control details summary');
+    await page.fill('#chrome-control details input',code.toUpperCase());
+    await page.click('#chrome-find');
+    await page.click('#chrome-pair');
+    await page.waitForFunction(()=>document.querySelector('#chrome-control details [role=status]').textContent.includes('등록 완료'));
+    assert.equal((await hello()).idle,true);
     await page.selectOption('#chrome-device',{index:1});
     await page.selectOption('#chrome-room',f.room);
     assert.ok((await page.innerText('#chrome-targets')).includes(chat));
@@ -281,4 +298,76 @@ test('Custom approval sends only its current peer answers into the final message
   }
   assert.equal((await device({op:'hello'})).idle,true);
   assert.equal(f.list().head,9);
+});
+
+async function pairFixture(t){
+  const s=await setup(t),{f,device,owner,cmd,key}=s;
+  const secret='rcv1_'+randomBytes(32).toString('base64url');
+  const code=sha(secret).slice(0,16);
+  const pulse=()=>f.rooms.registerBridgeHeartbeat(f.actor,{workerId:'bridge-'+cmd.host,hostname:cmd.host});
+  const hello=(d={})=>device({op:'hello',...d},secret);
+  async function signPair(){
+    const info=await owner('pair-info',{code});
+    assert.equal(info.host,cmd.host);
+    const body={host:info.host,profile:info.profile,worker:info.worker,code};
+    const options=await owner('pair-options',body);
+    return {...body,challenge_id:options.challenge_id,response:key.assertion(options.optionsJSON.challenge,1)};
+  }
+  return {...s,secret,code,pulse,hello,signPair};
+}
+test('Browser enrollment requires owner-scoped bridge, matching profile, fresh passkey and a separate send approval',async t=>{
+  const {f,cmd,code,secret,pulse,device,owner,hello,signPair,key}=await pairFixture(t);
+  assert.equal((await hello()).device,'PAIR_REQUIRED');
+  assert.equal((await owner('pair-info',{code})).status,403);
+  pulse();
+  assert.equal((await owner('pair-info',{code},f.own)).status,403);
+  assert.equal((await owner('pair-info',{code},null,'https://other.invalid')).status,403);
+  assert.equal((await owner('pair-info',{code:'bad'})).status,403);
+  const req=await signPair();
+  assert.equal((await owner('pair',{...req,profile:randomUUID()})).status,403);
+  assert.equal((await owner('pair',{...req,host:'wrong'})).status,403);
+  assert.equal((await device({op:'claim'},secret)).status,403);
+  const p=await owner('pair',req);
+  assert.match(p.device,/^chrome:/);
+  assert.equal((await owner('pair',req)).status,403);
+  assert.equal((await hello({host:'wrong'})).status,403);
+  assert.equal((await hello({profile:randomUUID()})).status,403);
+  assert.equal((await hello()).idle,true);
+  let data=await owner('list');
+  assert.equal(data.enrolled.length,1);
+  assert(!JSON.stringify(data).includes(code));
+  assert(!JSON.stringify(data).includes(secret));
+  const to={...cmd,device:p.device};
+  const o=await owner('options',to);
+  assert.equal((await owner('approve',{...to,challenge_id:o.challenge_id,response:key.assertion(o.optionsJSON.challenge,2)})).id,cmd.id);
+  const job=await hello();
+  assert.equal(job.id,cmd.id);
+  const unrelated=await fetch(f.base+'/v2/rooms/api/bridge/heartbeat',{method:'POST',headers:{authorization:'Bearer '+secret,'content-type':'application/json'},body:'{}'});
+  assert.equal(unrelated.status,401);
+  await f.stop();await f.start();
+  assert.equal((await hello()).id,cmd.id);
+  assert.equal((await owner('unpair',{device:p.device})).unpaired,true);
+  assert.equal((await device({...job,op:'claim'},secret)).status,403);
+  assert.equal((await hello()).device,'PAIR_REQUIRED');
+  data=await owner('list');
+  assert.equal(data.enrolled.length,0);
+  assert.equal(data.jobs[0].state,'revoked');
+});
+test('Enrollment rejects stale requests, invalidated passkeys and offline workers',async t=>{
+  const {f,code,pulse,owner,hello,signPair,auth,key}=await pairFixture(t);
+  pulse();await hello();
+  const req=await signPair();
+  f.advance(95);pulse();
+  assert.equal((await owner('pair',req)).status,403);
+  assert.equal((await owner('pair-info',{code})).status,403);
+  await hello();
+  const next=await signPair();
+  assert.match((await owner('pair',next)).device,/^chrome:/);
+  f.advance(65);
+  assert.equal((await hello()).status,403);
+  pulse();
+  assert.equal((await hello()).idle,true);
+  auth.revokeCredential({tenant:'first',owner:'ann',id:key.id});
+  assert.equal((await owner('list')).enrolled.length,0);
+  assert.equal((await hello()).device,'PAIR_REQUIRED');
 });
