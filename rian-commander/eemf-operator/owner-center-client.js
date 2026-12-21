@@ -371,6 +371,7 @@ function render(state){
       (r.allowed_paths?.length?'<p>허용 경로</p>'+r.allowed_paths.map(fp=>'<label><input type="checkbox" name="allowedPaths" value="'+esc(fp)+'" checked> <code>'+esc(fp)+'</code></label>').join(''):'')+
       (r.allowed_origins?.length?'<p>허용 웹사이트</p>'+r.allowed_origins.map(o=>'<label><input type="checkbox" name="allowedOrigins" value="'+esc(o)+'" checked> <code>'+esc(o)+'</code></label>').join(''):'')+
       (r.allow_submit?'<label><input type="checkbox" name="allowSubmit" value="1"> 실제 등록/저장(submit)까지 범위 승인 포함 (미체크 시 조회·미리보기·초안 입력만 허용)</label>':'<p class="muted">실제 등록/저장(submit)은 미포함(건별 별도 승인)</p>')+
+      (r.allow_upload?'<label><input type="checkbox" name="allowUpload" value="1"> 첨부파일 전송/업로드(upload)까지 범위 승인 포함 (미체크 시 파일 업로드 차단)</label>':'<p class="muted">첨부파일 전송/업로드는 미포함(별도 승인 필요)</p>')+
       '<label>유효시간(분, 1~'+esc(r.ttl_minutes)+') <input type="number" name="ttlMinutes" min="1" max="'+esc(r.ttl_minutes)+'" value="'+esc(r.ttl_minutes)+'" required></label>'+
       '<label>최대 실행 횟수(1~'+esc(r.max_runs)+') <input type="number" name="maxRuns" min="1" max="'+esc(r.max_runs)+'" value="'+esc(r.max_runs)+'" required></label>'+
       '<button type="submit">패스키로 이 범위 승인</button></form></article>').join(''):'')+
@@ -392,7 +393,7 @@ function render(state){
         (g.runs_left===undefined?'':' · 남은 실행: '+esc(g.runs_left))+'</p><p>허용 기능: '+esc((g.allowed_kinds||g.features||[]).join(', ')||g.kind)+
         (g.allowed_paths?.length?' · 경로: '+esc(g.allowed_paths.join(', ')):'')+
         (g.allowed_origins?.length?' · 사이트: '+esc(g.allowed_origins.join(', ')):'')+
-        (g.kind==='remote.scoped_exec'?(g.allow_submit?' · 등록(submit) 포함':' · 등록(submit) 별도 승인'):'')+'</p>'+
+        (g.kind==='remote.scoped_exec'?(g.allow_submit?' · 등록(submit) 포함':' · 등록(submit) 별도 승인')+(g.allow_upload?' · 첨부 업로드 포함':' · 첨부 업로드 차단'):'')+'</p>'+
         '<button data-action="revoke" data-id="'+esc(g.grant_id)+'">즉시 철회</button>'+
         (g.kind==='read.policy'&&p?scopeForm(g.grant_id,g.features,allMail,p.duration,p.max_days,p.max_messages,
           '변경 요청 만들기 (적용 전 패스키 재승인)','change-policy'):'')+'</article>';}).join(''):'<p>활성 권한이 없습니다.</p>')+
@@ -545,6 +546,7 @@ async function approveScopedGrant(form){
     allowedPaths:data.getAll('allowedPaths'),
     allowedOrigins:data.getAll('allowedOrigins'),
     allowSubmit:data.get('allowSubmit')==='1',
+    allowUpload:data.get('allowUpload')==='1',
     ttlMinutes:Number(data.get('ttlMinutes')),
     maxRuns:Number(data.get('maxRuns')),
     label:form.dataset.label||'V2 범위 승인'

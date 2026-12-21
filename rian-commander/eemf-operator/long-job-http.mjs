@@ -104,8 +104,8 @@ function remoteExecTools(kindNames){
   }
   if(list.length){
     list.push(
-      {name:'rian_v2_request_scoped_grant',description:'Create a pending V2 Permission Center request for a reusable bounded execution scope (target PC, job kinds, allowed folder paths, allowed HTTPS site origins, TTL minutes, max runs). Nothing executes until the owner approves at /v2/permissions.',
-        inputSchema:{type:'object',properties:{device:{type:'string'},allowed_kinds:{type:'array',items:{type:'string',enum:['exec.command','file.write','app.launch','web.site']},minItems:1,maxItems:4},allowed_paths:{type:'array',items:{type:'string'},maxItems:16},allowed_origins:{type:'array',items:{type:'string'},maxItems:16},allow_submit:{type:'boolean'},ttl_minutes:{type:'integer',minimum:1,maximum:1440},max_runs:{type:'integer',minimum:1,maximum:50},label:{type:'string',maxLength:120}},required:['device','allowed_kinds','ttl_minutes','max_runs'],additionalProperties:false}},
+      {name:'rian_v2_request_scoped_grant',description:'Create a pending V2 Permission Center request for a reusable bounded execution scope (target PC, job kinds, allowed folder paths, allowed HTTPS site origins, allow_submit, allow_upload, TTL minutes, max runs). Nothing executes until the owner approves at /v2/permissions.',
+        inputSchema:{type:'object',properties:{device:{type:'string'},allowed_kinds:{type:'array',items:{type:'string',enum:['exec.command','file.write','app.launch','web.site']},minItems:1,maxItems:4},allowed_paths:{type:'array',items:{type:'string'},maxItems:16},allowed_origins:{type:'array',items:{type:'string'},maxItems:16},allow_submit:{type:'boolean'},allow_upload:{type:'boolean'},ttl_minutes:{type:'integer',minimum:1,maximum:1440},max_runs:{type:'integer',minimum:1,maximum:50},label:{type:'string',maxLength:120}},required:['device','allowed_kinds','ttl_minutes','max_runs'],additionalProperties:false}},
       {name:'rian_v2_scoped_grant_status',description:'Check whether a pending V2 scoped execution grant request was approved by the owner.',
         inputSchema:{type:'object',properties:{request_id:{type:'string'},wait_seconds:{type:'integer',minimum:0,maximum:20}},required:['request_id'],additionalProperties:false}}
     );
@@ -207,11 +207,11 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
       return withApproval(queue.request({actor,deviceId:args.device,kind:'web.site',params:{origin:args.origin,action:args.action,...(args.path!==undefined?{path:args.path}:{}),...(args.query!==undefined?{query:args.query}:{}),...(args.payload!==undefined?{payload:args.payload}:{}),...(args.preview_plan_hash!==undefined?{previewPlanHash:args.preview_plan_hash}:{}),...(args.attachment_paths!==undefined?{attachmentPaths:args.attachment_paths}:{}),purpose:args.purpose},requestKey:args.request_key,clientRef}));
     }
     if(name==='rian_v2_request_scoped_grant' && remoteExecTools(queue.kinds.names()).length){
-      exact(args,['device','allowed_kinds','allowed_paths','allowed_origins','allow_submit','ttl_minutes','max_runs','label'],['device','allowed_kinds','ttl_minutes','max_runs']);
+      exact(args,['device','allowed_kinds','allowed_paths','allowed_origins','allow_submit','allow_upload','ttl_minutes','max_runs','label'],['device','allowed_kinds','ttl_minutes','max_runs']);
       if(typeof args.device!=='string')throw Error('INVALID_ARGUMENTS');
       const req=queue.prepareScopedGrant({actor,deviceId:args.device,clientRef,scope:{
         allowedKinds:args.allowed_kinds,allowedPaths:args.allowed_paths??[],allowedOrigins:args.allowed_origins??[],
-        allowSubmit:args.allow_submit===true,ttlMinutes:args.ttl_minutes,maxRuns:args.max_runs,label:args.label
+        allowSubmit:args.allow_submit===true,allowUpload:args.allow_upload===true,ttlMinutes:args.ttl_minutes,maxRuns:args.max_runs,label:args.label
       }});
       return {...req,approval_url:managementUrl,management_url:managementUrl};
     }
@@ -229,7 +229,7 @@ export function createLongJobHandler({directory,queue,approvers,publicOrigin,for
         await sleep(Math.min(1000,until-Date.now()));p=load();if(p.state!==before)break;
       }
       return {request_id:p.request_id,device:p.device,state:p.state,label:p.label,allowed_kinds:p.allowed_kinds,
-        allowed_paths:p.allowed_paths,allowed_origins:p.allowed_origins,allow_submit:p.allow_submit,
+        allowed_paths:p.allowed_paths,allowed_origins:p.allowed_origins,allow_submit:p.allow_submit,allow_upload:p.allow_upload,
         ttl_minutes:p.ttl_minutes,max_runs:p.max_runs,management_url:managementUrl};
     }
     if(name==='rian_v2_storage_inventory' && queue.kinds.names().includes('storage.inventory')){

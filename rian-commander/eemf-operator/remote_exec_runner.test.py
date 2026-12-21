@@ -114,9 +114,28 @@ class RemoteExecRunnerTests(unittest.TestCase):
 
         t = threading.Thread(target=fake_chrome_extension, daemon=True)
         t.start()
+        # Read-only action with attachments blocked locally
+        with self.assertRaises(rer.RemoteExecError) as ctx:
+            rer.validate_remote_exec_local(
+                "web.site",
+                {"origin": "https://as.mpole.co.kr", "action": "list", "path": "/api/failures", "attachmentPaths": [str(att)], "purpose": "blocked"},
+                self.cfg,
+            )
+        self.assertEqual(str(ctx.exception), "WEB_READONLY_ATTACHMENTS_FORBIDDEN")
+
+        # Draft action attempting server API upload blocked locally
+        with self.assertRaises(rer.RemoteExecError) as ctx:
+            rer.validate_remote_exec_local(
+                "web.site",
+                {"origin": "https://as.mpole.co.kr", "action": "fill_draft", "path": "/", "payload": {"uploadViaApi": True}, "purpose": "blocked"},
+                self.cfg,
+            )
+        self.assertEqual(str(ctx.exception), "WEB_UPLOAD_NOT_ALLOWED_IN_ACTION")
+
+        # Submit action with approved attachment succeeds through native host IPC
         out = rer.run_web_site(
             job_id,
-            {"origin": "https://as.mpole.co.kr", "action": "list", "path": "/api/failures", "attachmentPaths": [str(att)], "purpose": "list reports"},
+            {"origin": "https://as.mpole.co.kr", "action": "submit", "path": "/api/report-import/apply", "previewPlanHash": "plan_abc12345", "payload": {"document": {"reports": []}}, "attachmentPaths": [str(att)], "purpose": "submit approved"},
             self.cfg,
             progress=lambda **kw: None,
             should_cancel=lambda: False,

@@ -81,8 +81,8 @@ export class StagingSqlite {
         'CREATE INDEX IF NOT EXISTS idx_direct_members_project ON direct_members(project_id)',
         'CREATE INDEX IF NOT EXISTS idx_direct_transfer_agent ON direct_transfer_intents(tenant,src,state,created)',
         // Additive V2 scoped execution grants (remote command, file write, app launch, business web site).
-        'CREATE TABLE IF NOT EXISTS scoped_exec_grant_requests (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, owner TEXT NOT NULL, device TEXT NOT NULL, client_ref TEXT, label TEXT NOT NULL, allowed_kinds TEXT NOT NULL, allowed_paths TEXT NOT NULL, allowed_origins TEXT NOT NULL, allow_submit INTEGER NOT NULL DEFAULT 0, ttl_minutes INTEGER NOT NULL, max_runs INTEGER NOT NULL, created INTEGER NOT NULL, approval_expires INTEGER NOT NULL, state TEXT NOT NULL)',
-        'CREATE TABLE IF NOT EXISTS scoped_exec_grants (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, owner TEXT NOT NULL, device TEXT NOT NULL, client_ref TEXT, label TEXT NOT NULL, allowed_kinds TEXT NOT NULL, allowed_paths TEXT NOT NULL, allowed_origins TEXT NOT NULL, allow_submit INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL, expires INTEGER NOT NULL, max_runs INTEGER NOT NULL, runs_left INTEGER NOT NULL, state TEXT NOT NULL)',
+        'CREATE TABLE IF NOT EXISTS scoped_exec_grant_requests (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, owner TEXT NOT NULL, device TEXT NOT NULL, client_ref TEXT, label TEXT NOT NULL, allowed_kinds TEXT NOT NULL, allowed_paths TEXT NOT NULL, allowed_origins TEXT NOT NULL, allow_submit INTEGER NOT NULL DEFAULT 0, allow_upload INTEGER NOT NULL DEFAULT 0, ttl_minutes INTEGER NOT NULL, max_runs INTEGER NOT NULL, created INTEGER NOT NULL, approval_expires INTEGER NOT NULL, state TEXT NOT NULL)',
+        'CREATE TABLE IF NOT EXISTS scoped_exec_grants (id TEXT PRIMARY KEY, tenant TEXT NOT NULL, owner TEXT NOT NULL, device TEXT NOT NULL, client_ref TEXT, label TEXT NOT NULL, allowed_kinds TEXT NOT NULL, allowed_paths TEXT NOT NULL, allowed_origins TEXT NOT NULL, allow_submit INTEGER NOT NULL DEFAULT 0, allow_upload INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL, expires INTEGER NOT NULL, max_runs INTEGER NOT NULL, runs_left INTEGER NOT NULL, state TEXT NOT NULL)',
         'CREATE INDEX IF NOT EXISTS idx_scoped_exec_grants_scope ON scoped_exec_grants(tenant,owner,device,state,expires)',
         'CREATE TABLE IF NOT EXISTS scoped_exec_job_links (job_id TEXT PRIMARY KEY REFERENCES long_jobs(id) ON DELETE CASCADE, grant_id TEXT NOT NULL REFERENCES scoped_exec_grants(id))'
       ];
@@ -95,6 +95,10 @@ export class StagingSqlite {
       }
       const policyRequestColumns=this.#db.prepare('PRAGMA table_info(read_policy_requests)').all().map(c=>c.name);
       if(!policyRequestColumns.includes('replace_policy_id'))this.#db.exec('ALTER TABLE read_policy_requests ADD COLUMN replace_policy_id TEXT;');
+      const scopedReqCols=this.#db.prepare('PRAGMA table_info(scoped_exec_grant_requests)').all().map(c=>c.name);
+      if(!scopedReqCols.includes('allow_upload'))this.#db.exec('ALTER TABLE scoped_exec_grant_requests ADD COLUMN allow_upload INTEGER NOT NULL DEFAULT 0;');
+      const scopedGrantCols=this.#db.prepare('PRAGMA table_info(scoped_exec_grants)').all().map(c=>c.name);
+      if(!scopedGrantCols.includes('allow_upload'))this.#db.exec('ALTER TABLE scoped_exec_grants ADD COLUMN allow_upload INTEGER NOT NULL DEFAULT 0;');
       // PR #13 has not been deployed, but keep local/staging databases made by
       // earlier review-session builds readable without discarding their jobs.
       const reviewColumns=this.#db.prepare('PRAGMA table_info(mail_review_sessions)').all().map(c=>c.name);

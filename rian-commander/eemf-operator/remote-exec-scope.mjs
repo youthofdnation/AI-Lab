@@ -277,9 +277,16 @@ export function validateWebSiteParams(p, {allowLoopbackOrigins = false} = {}) {
   if (action === 'submit') {
     check(Boolean(previewPlanHash || payload), 'WEB_SUBMIT_REQUIRES_PREVIEW_OR_PAYLOAD');
   }
+  const isReadOnlyAction = WEB_SITE_READ_ACTIONS.includes(action);
+  if (payload && payload.uploadViaApi === true) {
+    check(action === 'submit', 'WEB_UPLOAD_NOT_ALLOWED_IN_ACTION');
+  }
   let attachmentPaths;
   if (p.attachmentPaths !== undefined && p.attachmentPaths !== null) {
     check(Array.isArray(p.attachmentPaths) && p.attachmentPaths.length <= REMOTE_EXEC_LIMITS.maxAttachments, 'INVALID_ATTACHMENTS');
+    if (p.attachmentPaths.length > 0) {
+      check(!isReadOnlyAction, 'WEB_READONLY_ATTACHMENTS_FORBIDDEN');
+    }
     attachmentPaths = p.attachmentPaths.map(ap => canonicalizeFsPath(ap, 'INVALID_ATTACHMENT_PATH'));
   }
   const purpose = cleanString(p.purpose, {min: 2, max: REMOTE_EXEC_LIMITS.maxPurposeLen, code: 'INVALID_PURPOSE'});
@@ -297,7 +304,7 @@ export function validateWebSiteParams(p, {allowLoopbackOrigins = false} = {}) {
 
 export function validateScopedGrantScope(scope, {allowLoopbackOrigins = false} = {}) {
   check(scope && typeof scope === 'object' && !Array.isArray(scope), 'INVALID_SCOPED_GRANT');
-  const allowedKeys = ['allowedKinds', 'allowedPaths', 'allowedOrigins', 'allowSubmit', 'ttlMinutes', 'maxRuns', 'label'];
+  const allowedKeys = ['allowedKinds', 'allowedPaths', 'allowedOrigins', 'allowSubmit', 'allowUpload', 'ttlMinutes', 'maxRuns', 'label'];
   check(!Object.keys(scope).some(k => !allowedKeys.includes(k)), 'INVALID_SCOPED_GRANT');
   check(Array.isArray(scope.allowedKinds) && scope.allowedKinds.length >= 1 && scope.allowedKinds.length <= REMOTE_EXEC_KINDS.length, 'INVALID_SCOPED_KINDS');
   const allowedKinds = [...new Set(scope.allowedKinds)];
@@ -311,11 +318,12 @@ export function validateScopedGrantScope(scope, {allowLoopbackOrigins = false} =
   check(Array.isArray(rawOrigins) && rawOrigins.length <= REMOTE_EXEC_LIMITS.maxAllowedOrigins, 'INVALID_SCOPED_ORIGINS');
   const allowedOrigins = [...new Set(rawOrigins.map(o => canonicalizeOrigin(o, {allowLoopback: allowLoopbackOrigins})))];
 
-  const needsPath = allowedKinds.some(k => k === 'exec.command' || k === 'file.write' || k === 'app.launch');
+  const needsPath = allowedKinds.some(k => k === 'exec.command' || k === 'file.write' || k === 'app.launch') || scope.allowUpload === true;
   if (needsPath) check(allowedPaths.length >= 1, 'SCOPED_PATHS_REQUIRED');
   if (allowedKinds.includes('web.site')) check(allowedOrigins.length >= 1, 'SCOPED_ORIGINS_REQUIRED');
 
   const allowSubmit = scope.allowSubmit === true;
+  const allowUpload = scope.allowUpload === true;
   const ttlMinutes = scope.ttlMinutes;
   const maxRuns = scope.maxRuns;
   check(Number.isInteger(ttlMinutes) && ttlMinutes >= 1 && ttlMinutes <= REMOTE_EXEC_LIMITS.maxGrantMinutes, 'INVALID_SCOPED_TTL');
@@ -327,6 +335,7 @@ export function validateScopedGrantScope(scope, {allowLoopbackOrigins = false} =
     allowedPaths: allowedPaths.sort(),
     allowedOrigins: allowedOrigins.sort(),
     allowSubmit,
+    allowUpload,
     ttlMinutes,
     maxRuns,
     label,
@@ -355,8 +364,10 @@ export function scopedGrantAllows(grant, {deviceId, kind, params}) {
     if (!origins.includes(params.origin)) return false;
     if (params.action === 'submit' && !grant.allow_submit) return false;
     if (Array.isArray(params.attachmentPaths) && params.attachmentPaths.length) {
+      if (!grant.allow_upload) return false;
       if (!params.attachmentPaths.every(ap => pathWithinAllowed(ap, paths))) return false;
     }
+    if (params.payload?.uploadViaApi === true && !grant.allow_upload) return false;
     return true;
   }
   return false;

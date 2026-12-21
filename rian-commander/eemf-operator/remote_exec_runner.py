@@ -56,6 +56,7 @@ FORBIDDEN_WEB_PATH_RE = [
 
 FORBIDDEN_STATUS = {"completed", "closed", "deleted", "signed"}
 ALLOWED_WEB_ACTIONS = {"open", "list", "read", "inspect_form", "fill_draft", "preview", "submit", "verify"}
+READONLY_WEB_ACTIONS = {"open", "list", "read", "inspect_form", "preview", "verify"}
 
 
 class RemoteExecError(Exception):
@@ -179,7 +180,12 @@ def validate_remote_exec_local(kind: str, params: dict, cfg: dict) -> None:
                 raise RemoteExecError("WEB_FORBIDDEN_PATH")
         if params.get("payload") is not None:
             _check_no_forbidden_payload(params["payload"])
-        for ap in (params.get("attachmentPaths") or []):
+            if isinstance(params["payload"], dict) and params["payload"].get("uploadViaApi") is True and action != "submit":
+                raise RemoteExecError("WEB_UPLOAD_NOT_ALLOWED_IN_ACTION")
+        att_paths = params.get("attachmentPaths") or []
+        if att_paths and action in READONLY_WEB_ACTIONS:
+            raise RemoteExecError("WEB_READONLY_ATTACHMENTS_FORBIDDEN")
+        for ap in att_paths:
             fp = _resolve_checked_path(ap, allowed_paths, must_exist=True)
             if not fp.is_file() or fp.stat().st_size > MAX_ATTACH_BYTES:
                 raise RemoteExecError("INVALID_ATTACHMENT")
@@ -384,6 +390,7 @@ def run_web_site(job_id: str, params: dict, cfg: dict, *, progress, should_cance
         "payload": params.get("payload"),
         "preview_plan_hash": params.get("previewPlanHash"),
         "attachments": attachments,
+        "allow_upload": bool(attachments and params["action"] == "submit"),
         "purpose": params.get("purpose", ""),
         "created_at": int(time.time()),
     }
@@ -409,6 +416,7 @@ def run_web_site(job_id: str, params: dict, cfg: dict, *, progress, should_cance
                     "action": params["action"],
                     "path": params.get("path") or "/",
                     "browser_verified": bool(data.get("browser_verified", False)),
+                    "verification_status": data.get("verification_status"),
                     "result": data.get("result"),
                     "error": data.get("error"),
                 }

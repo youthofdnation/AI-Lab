@@ -483,9 +483,20 @@ test('4. Synthetic as.mpole.co.kr end-to-end site-adapter workflow (read, templa
       const results = [];
       for (const r of (document.reports || [])) {
         const id = 'INS-2026-12-' + r.siteId.toUpperCase();
-        const rec = {id, siteId: r.siteId, category: 'regular_inspection', title: r.title, status: 'draft', summary: r.summary || ''};
+        const rec = {
+          id,
+          siteId: r.siteId,
+          unit: r.unit || '구미 1A공장',
+          yearMonth: r.yearMonth || '2026-12',
+          category: 'regular_inspection',
+          title: r.title,
+          status: 'draft',
+          summary: r.summary || '',
+          checklist: r.checklist || [],
+          attachments: r.attachments || [],
+        };
         db.failures.push(rec);
-        results.push({id, status: 'created'});
+        results.push({ref: r.ref, id, status: 'created'});
       }
       return send({results});
     }
@@ -548,21 +559,35 @@ test('4. Synthetic as.mpole.co.kr end-to-end site-adapter workflow (read, templa
   assert.ok(prevRes.result.planHash);
   assert.equal(db.failures.length, 1, 'Preview must NOT persist data');
 
-  // 4) Submit with planHash + attachment -> saves AND auto re-reads to verify!
+  // 4) Submit with planHash + explicitly approved attachment -> saves AND auto re-reads to verify!
   const subRes = await executeBizSiteAction({
     origin: mockOrigin,
     action: 'submit',
     path: '/api/report-import/apply',
     preview_plan_hash: prevRes.result.planHash,
     payload: {document: doc},
+    allow_upload: true,
     attachments: [{filename: 'gumi1a-check.txt', size: 12, sha256: sha('synthetic123'), base64: Buffer.from('synthetic123').toString('base64')}],
   });
   assert.equal(subRes.ok, true);
+  assert.equal(subRes.verification_status, 'VERIFIED');
   assert.equal(subRes.browser_verified, true);
   assert.equal(subRes.result.attachments.length, 1);
   assert.equal(subRes.result.verified_records[0].verified, true);
   assert.equal(subRes.result.verified_records[0].record.title, '구미 1A공장 2026년 12월 정기점검 (합성)');
   assert.equal(db.failures.length, 2);
+
+  // 4b) Duplicate registration attempt with same planHash or same (siteId, yearMonth, title) MUST be blocked!
+  const dupRes = await executeBizSiteAction({
+    origin: mockOrigin,
+    action: 'submit',
+    path: '/api/report-import/apply',
+    preview_plan_hash: prevRes.result.planHash,
+    payload: {document: doc},
+  });
+  assert.equal(dupRes.ok, false);
+  assert.equal(dupRes.verification_status, 'FAILED');
+  assert.equal(dupRes.error, 'DUPLICATE_SUBMISSION_BLOCKED');
 
   // 5) Hard-block forbidden actions even inside browser adapter
   const blockedMail = await executeBizSiteAction({origin: mockOrigin, action: 'submit', path: '/api/mail/send', payload: {}});
@@ -572,4 +597,227 @@ test('4. Synthetic as.mpole.co.kr end-to-end site-adapter workflow (read, templa
   const blockedClose = await executeBizSiteAction({origin: mockOrigin, action: 'submit', path: '/api/failures/1', payload: {status: 'closed'}});
   assert.equal(blockedClose.ok, false);
   assert.equal(blockedClose.error, 'WEB_FORBIDDEN_STATUS_TRANSITION');
+});
+
+test('5. Save verification rejects zero saved, year-month/site/checklist/attachment mismatch, partial save, and unverified DOM submit', async t => {
+  const SECRET = 'synthetic-mismatch-token-12345';
+  let scenario = 'zero';
+  let serverMutationCount = 0;
+
+  const mock = createServer(async (req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length ? Buffer.concat(chunks).toString('utf8') : '';
+    const send = (obj, status = 200) => { res.writeHead(status, {'content-type': 'application/json'}); res.end(JSON.stringify(obj)); };
+    if (req.method !== 'GET' && !u.pathname.endsWith('/preview')) serverMutationCount++;
+    if (u.pathname === '/api/failures' && req.method === 'GET') return send({failures: []});
+    if (u.pathname === '/api/files' && req.method === 'POST') return send({id: 'f-999'});
+    if (u.pathname === '/api/report-import/apply' && req.method === 'POST') {
+      if (scenario === 'zero') return send({results: []});
+      if (scenario === 'partial') return send({results: [{ref: 'r1', id: 'ID-1'}]});
+      if (scenario === 'wrong_month') return send({results: [{ref: 'r1', id: 'ID-MONTH'}]});
+      if (scenario === 'wrong_site') return send({results: [{ref: 'r1', id: 'ID-SITE'}]});
+      if (scenario === 'wrong_checklist') return send({results: [{ref: 'r1', id: 'ID-CL'}]});
+      if (scenario === 'unlinked_attach') return send({results: [{ref: 'r1', id: 'ID-NOATT'}]});
+    }
+    if (u.pathname === '/api/failures/ID-1') {
+      return send({id: 'ID-1', siteId: 'site-gumi-1', yearMonth: '2026-12', title: '구미 1공장 2026년 12월 정기점검'});
+    }
+    if (u.pathname === '/api/failures/ID-MONTH') {
+      return send({id: 'ID-MONTH', siteId: 'site-gumi-1', yearMonth: '2026-11', title: '구미 1공장 2026년 11월 정기점검'});
+    }
+    if (u.pathname === '/api/failures/ID-SITE') {
+      return send({id: 'ID-SITE', siteId: 'site-other', yearMonth: '2026-12', title: '구미 1공장 2026년 12월 정기점검'});
+    }
+    if (u.pathname === '/api/failures/ID-CL') {
+      return send({id: 'ID-CL', siteId: 'site-gumi-1', yearMonth: '2026-12', title: '구미 1공장 2026년 12월 정기점검', checklist: [{item: 'VMS', ok: false}]});
+    }
+    if (u.pathname === '/api/failures/ID-NOATT') {
+      return send({id: 'ID-NOATT', siteId: 'site-gumi-1', yearMonth: '2026-12', title: '구미 1공장 2026년 12월 정기점검', attachments: []});
+    }
+    return send({error: 'NOT_FOUND'}, 404);
+  });
+  mock.listen(0, '127.0.0.1');
+  await once(mock, 'listening');
+  const mockOrigin = 'http://127.0.0.1:' + mock.address().port;
+  t.after(() => new Promise(r => mock.close(r)));
+
+  const storeMap = new Map();
+  const orig = {location: globalThis.location, window: globalThis.window, document: globalThis.document, fetch: globalThis.fetch};
+  globalThis.location = new URL(mockOrigin + '/');
+  globalThis.document = {
+    title: 'Mock AS',
+    querySelector: sel => (sel === 'button[type="submit"]' ? {textContent: '저장', click() {}} : null),
+    querySelectorAll: () => [],
+  };
+  globalThis.window = {
+    localStorage: {getItem: k => (k === 'sms_token' ? SECRET : null)},
+    sessionStorage: {getItem: k => storeMap.get(k) || null, setItem: (k, v) => storeMap.set(k, v)},
+  };
+  globalThis.fetch = (input, init) => orig.fetch(typeof input === 'string' && input.startsWith('/') ? mockOrigin + input : input, init);
+  t.after(() => Object.assign(globalThis, orig));
+
+  const baseDoc = {mode: 'create', reports: [{ref: 'r1', siteId: 'site-gumi-1', yearMonth: '2026-12', title: '구미 1공장 2026년 12월 정기점검', checklist: [{item: 'VMS', ok: true}]}]};
+
+  // A. Read-only & fill_draft MUST cause ZERO server mutations / uploads
+  serverMutationCount = 0;
+  const roAttach = await executeBizSiteAction({
+    origin: mockOrigin, action: 'list', path: '/api/failures',
+    attachments: [{filename: 'a.txt', size: 1, sha256: sha('a'), base64: 'YQ=='}],
+  });
+  assert.equal(roAttach.ok, false);
+  assert.equal(roAttach.error, 'WEB_READONLY_ATTACHMENTS_FORBIDDEN');
+
+  const draftUpload = await executeBizSiteAction({
+    origin: mockOrigin, action: 'fill_draft', path: '/',
+    payload: {uploadViaApi: true, fields: {}},
+  });
+  assert.equal(draftUpload.ok, false);
+  assert.equal(draftUpload.error, 'WEB_UPLOAD_NOT_ALLOWED_IN_ACTION');
+
+  const draftUnapprovedAttach = await executeBizSiteAction({
+    origin: mockOrigin, action: 'fill_draft', path: '/',
+    payload: {fields: {}},
+    allow_upload: false,
+    attachments: [{filename: 'a.txt', size: 1, sha256: sha('a'), base64: 'YQ=='}],
+  });
+  assert.equal(draftUnapprovedAttach.ok, false);
+  assert.equal(draftUnapprovedAttach.error, 'ATTACHMENT_UPLOAD_NOT_APPROVED');
+  assert.equal(serverMutationCount, 0, 'Read-only and draft rejection must make ZERO server mutations');
+
+  // B. 0 saved reports -> FAILED
+  scenario = 'zero';
+  const rZero = await executeBizSiteAction({origin: mockOrigin, action: 'submit', path: '/api/report-import/apply', preview_plan_hash: 'plan_zero_1', payload: {document: baseDoc}});
+  assert.equal(rZero.ok, false);
+  assert.equal(rZero.browser_verified, false);
+  assert.equal(rZero.verification_status, 'FAILED');
+  assert.equal(rZero.error, 'ZERO_REPORTS_SAVED');
+
+  // C. Partial registration (2 requested, 1 saved) -> PARTIAL (ok=false)
+  scenario = 'partial';
+  const twoDoc = {mode: 'create', reports: [
+    {ref: 'r1', siteId: 'site-gumi-1', yearMonth: '2026-12', title: '구미 1공장 2026년 12월 정기점검'},
+    {ref: 'r2', siteId: 'site-gumi-2', yearMonth: '2026-12', title: '구미 2공장 2026년 12월 정기점검'},
+  ]};
+  const rPartial = await executeBizSiteAction({origin: mockOrigin, action: 'submit', path: '/api/report-import/apply', preview_plan_hash: 'plan_partial_1', payload: {document: twoDoc}});
+  assert.equal(rPartial.ok, false);
+  assert.equal(rPartial.browser_verified, false);
+  assert.equal(rPartial.verification_status, 'PARTIAL');
+
+  // D. Target year-month mismatch -> FAILED
+  scenario = 'wrong_month';
+  const rMonth = await executeBizSiteAction({origin: mockOrigin, action: 'submit', path: '/api/report-import/apply', preview_plan_hash: 'plan_month_1', payload: {document: baseDoc}});
+  assert.equal(rMonth.ok, false);
+  assert.equal(rMonth.verification_status, 'FAILED');
+  assert.ok(rMonth.result.verified_records[0].mismatches.some(m => m.startsWith('YEAR_MONTH_MISMATCH')));
+
+  // E. Site mismatch -> FAILED
+  scenario = 'wrong_site';
+  const rSite = await executeBizSiteAction({origin: mockOrigin, action: 'submit', path: '/api/report-import/apply', preview_plan_hash: 'plan_site_1', payload: {document: baseDoc}});
+  assert.equal(rSite.ok, false);
+  assert.ok(rSite.result.verified_records[0].mismatches.some(m => m.startsWith('SITE_ID_MISMATCH')));
+
+  // F. Checklist item value mismatch -> FAILED
+  scenario = 'wrong_checklist';
+  const rCl = await executeBizSiteAction({origin: mockOrigin, action: 'submit', path: '/api/report-import/apply', preview_plan_hash: 'plan_cl_1', payload: {document: baseDoc}});
+  assert.equal(rCl.ok, false);
+  assert.ok(rCl.result.verified_records[0].mismatches.some(m => m.startsWith('CHECKLIST_VALUE_MISMATCH')));
+
+  // G. Uploaded attachment not linked in saved record -> FAILED
+  scenario = 'unlinked_attach';
+  const rAtt = await executeBizSiteAction({
+    origin: mockOrigin, action: 'submit', path: '/api/report-import/apply', preview_plan_hash: 'plan_att_1',
+    payload: {document: {mode: 'create', reports: [{ref: 'r1', siteId: 'site-gumi-1', yearMonth: '2026-12', title: '구미 1공장 2026년 12월 정기점검'}]}},
+    allow_upload: true,
+    attachments: [{filename: 'proof.pdf', size: 3, sha256: sha('pdf'), base64: Buffer.from('pdf').toString('base64')}],
+  });
+  assert.equal(rAtt.ok, false);
+  assert.ok(rAtt.result.verified_records[0].mismatches.some(m => m.startsWith('ATTACHMENT_NOT_LINKED')));
+
+  // H. Generic DOM submit button without re-read verification -> UNVERIFIABLE (ok=false)
+  const rDom = await executeBizSiteAction({origin: mockOrigin, action: 'submit', path: '/', payload: {submitSelector: 'button[type="submit"]'}});
+  assert.equal(rDom.ok, false);
+  assert.equal(rDom.browser_verified, false);
+  assert.equal(rDom.verification_status, 'UNVERIFIABLE');
+  assert.equal(rDom.error, 'DOM_SUBMIT_RESULT_UNVERIFIED');
+});
+
+test('6. Read-only scoped grant blocks attachment upload and prevents server mutation paths', async t => {
+  const f = await startV2Fixture(t);
+  const clientRef = sha('chatgpt-ro-upload-test').slice(0, 32);
+
+  // Scoped grant with allow_submit=false, allow_upload=false
+  const req = await f.mcp('/v2/mcp', f.own, 'tools/call', {
+    name: 'rian_v2_request_scoped_grant',
+    arguments: {
+      device: 'DESKTOP-EEMFO3L',
+      allowed_kinds: ['web.site'],
+      allowed_paths: ['C:\\DEV\\AI\\synthetic-as-reports'],
+      allowed_origins: ['https://as.mpole.co.kr'],
+      allow_submit: false,
+      allow_upload: false,
+      ttl_minutes: 30,
+      max_runs: 5,
+      label: '읽기 전용 AS 조회 승인',
+    },
+  }, {'x-rian-client-ref': clientRef});
+  assert.equal(req.state, 'PENDING');
+  assert.equal(req.allow_upload, false);
+
+  // Widening allowUpload to true at approval time MUST fail
+  const widenedUpload = await f.passkeyApprove({
+    scoped_grant_request_id: req.request_id,
+    scope: {
+      allowedKinds: ['web.site'],
+      allowedPaths: ['C:\\DEV\\AI\\synthetic-as-reports'],
+      allowedOrigins: ['https://as.mpole.co.kr'],
+      allowSubmit: false,
+      allowUpload: true,
+      ttlMinutes: 30,
+      maxRuns: 5,
+      label: 'widened-upload',
+    },
+  });
+  assert.equal(widenedUpload.status, 400);
+  assert.equal(widenedUpload.error, 'SCOPED_GRANT_WIDENED');
+
+  // Approve valid read-only grant
+  const grant = await f.passkeyApprove({scoped_grant_request_id: req.request_id});
+  assert.equal(grant.status, 200);
+  assert.equal(grant.allow_upload, false);
+
+  // Read-only action with attachment_paths -> immediately rejected!
+  const roWithAtt = await f.mcp('/v2/mcp', f.own, 'tools/call', {
+    name: 'rian_v2_request_web_site',
+    arguments: {
+      device: 'DESKTOP-EEMFO3L', origin: 'https://as.mpole.co.kr', action: 'list', path: '/api/failures',
+      attachment_paths: ['C:\\DEV\\AI\\synthetic-as-reports\\doc.txt'], purpose: 'blocked ro attach',
+    },
+  }, {'x-rian-client-ref': clientRef});
+  assert.equal(roWithAtt.isError, true);
+  assert.equal(roWithAtt.error, 'WEB_READONLY_ATTACHMENTS_FORBIDDEN');
+
+  // fill_draft with uploadViaApi: true -> immediately rejected!
+  const draftWithApiUpload = await f.mcp('/v2/mcp', f.own, 'tools/call', {
+    name: 'rian_v2_request_web_site',
+    arguments: {
+      device: 'DESKTOP-EEMFO3L', origin: 'https://as.mpole.co.kr', action: 'fill_draft', path: '/',
+      payload: {uploadViaApi: true, fields: {}}, purpose: 'blocked draft server upload',
+    },
+  }, {'x-rian-client-ref': clientRef});
+  assert.equal(draftWithApiUpload.isError, true);
+  assert.equal(draftWithApiUpload.error, 'WEB_UPLOAD_NOT_ALLOWED_IN_ACTION');
+
+  // fill_draft with attachment_paths under allow_upload=false grant -> MUST stay AWAITING_APPROVAL (NOT auto-queued!)
+  const draftAttNeedsApproval = await f.mcp('/v2/mcp', f.own, 'tools/call', {
+    name: 'rian_v2_request_web_site',
+    arguments: {
+      device: 'DESKTOP-EEMFO3L', origin: 'https://as.mpole.co.kr', action: 'fill_draft', path: '/',
+      payload: {fields: {title: 'draft'}},
+      attachment_paths: ['C:\\DEV\\AI\\synthetic-as-reports\\doc.txt'], purpose: '첨부 별도 승인 확인',
+    },
+  }, {'x-rian-client-ref': clientRef});
+  assert.equal(draftAttNeedsApproval.state, 'AWAITING_APPROVAL');
+  assert.equal(draftAttNeedsApproval.via_scoped_exec_grant, false);
 });

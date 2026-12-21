@@ -290,5 +290,11 @@ class SupervisorTests(Base):
         self.assertFalse(agent.pid_running(2 ** 31 - 7))
 
 
+_rer_spec = importlib.util.spec_from_file_location("remote_exec_runner_tests", HERE / "remote_exec_runner.test.py")
+_rer_mod = importlib.util.module_from_spec(_rer_spec)
+_rer_spec.loader.exec_module(_rer_mod)
+RemoteExecRunnerTests = _rer_mod.RemoteExecRunnerTests
+
+
 if __name__ == "__main__":
     unittest.main()

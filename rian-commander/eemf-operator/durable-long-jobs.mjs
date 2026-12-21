@@ -231,11 +231,11 @@ export class LongJobQueue {
       this.#reapLocked(now);
       const id=randomUUID();
       const approvalExpires=now+this.#limits.approvalTtlSeconds;
-      db.prepare("INSERT INTO scoped_exec_grant_requests(id,tenant,owner,device,client_ref,label,allowed_kinds,allowed_paths,allowed_origins,allow_submit,ttl_minutes,max_runs,created,approval_expires,state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'PENDING')")
-        .run(id,actor.tenantId,actor.id,deviceId,clientRef,safe.label,JSON.stringify(safe.allowedKinds),JSON.stringify(safe.allowedPaths),JSON.stringify(safe.allowedOrigins),safe.allowSubmit?1:0,safe.ttlMinutes,safe.maxRuns,now,approvalExpires);
+      db.prepare("INSERT INTO scoped_exec_grant_requests(id,tenant,owner,device,client_ref,label,allowed_kinds,allowed_paths,allowed_origins,allow_submit,allow_upload,ttl_minutes,max_runs,created,approval_expires,state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'PENDING')")
+        .run(id,actor.tenantId,actor.id,deviceId,clientRef,safe.label,JSON.stringify(safe.allowedKinds),JSON.stringify(safe.allowedPaths),JSON.stringify(safe.allowedOrigins),safe.allowSubmit?1:0,safe.allowUpload?1:0,safe.ttlMinutes,safe.maxRuns,now,approvalExpires);
       this.#store.audit(actor.tenantId,actor.id,id,'SCOPED_EXEC_GRANT_REQUESTED',now);
       return {request_id:id,device:deviceId,state:'PENDING',label:safe.label,allowed_kinds:safe.allowedKinds,
-        allowed_paths:safe.allowedPaths,allowed_origins:safe.allowedOrigins,allow_submit:safe.allowSubmit,
+        allowed_paths:safe.allowedPaths,allowed_origins:safe.allowedOrigins,allow_submit:safe.allowSubmit,allow_upload:safe.allowUpload,
         ttl_minutes:safe.ttlMinutes,max_runs:safe.maxRuns,approval_expires_at:approvalExpires};
     });
   }
@@ -243,7 +243,7 @@ export class LongJobQueue {
     const renewable=r.state==='EXPIRED'&&now-r.created<=86400;
     return {request_id:r.id,tenant:r.tenant,owner:r.owner,device:r.device,client_ref:r.client_ref,label:r.label,
       allowed_kinds:JSON.parse(r.allowed_kinds),allowed_paths:JSON.parse(r.allowed_paths),allowed_origins:JSON.parse(r.allowed_origins),
-      allow_submit:r.allow_submit===1,ttl_minutes:r.ttl_minutes,max_runs:r.max_runs,
+      allow_submit:r.allow_submit===1,allow_upload:r.allow_upload===1,ttl_minutes:r.ttl_minutes,max_runs:r.max_runs,
       created_at:r.created,approval_expires_at:r.approval_expires,state:r.state,renewable,renewable_until_at:r.created+86400};
   }
   listScopedGrantRequests(actor,limit=50){
@@ -275,6 +275,7 @@ export class LongJobQueue {
         allowedPaths:JSON.parse(r.allowed_paths),
         allowedOrigins:JSON.parse(r.allowed_origins),
         allowSubmit:r.allow_submit===1,
+        allowUpload:r.allow_upload===1,
         ttlMinutes:r.ttl_minutes,
         maxRuns:r.max_runs,
         label:r.label,
@@ -285,17 +286,18 @@ export class LongJobQueue {
         chosen.allowedPaths.some(p=>!reqScope.allowedPaths.includes(p))||
         chosen.allowedOrigins.some(o=>!reqScope.allowedOrigins.includes(o))||
         (chosen.allowSubmit&&!reqScope.allowSubmit)||
+        (chosen.allowUpload&&!reqScope.allowUpload)||
         chosen.ttlMinutes>reqScope.ttlMinutes||chosen.maxRuns>reqScope.maxRuns){
         throw Error('SCOPED_GRANT_WIDENED');
       }
       const grantId=randomUUID(),expires=now+chosen.ttlMinutes*60;
       db.prepare("UPDATE scoped_exec_grant_requests SET state='APPROVED' WHERE id=?").run(r.id);
-      db.prepare("INSERT INTO scoped_exec_grants(id,tenant,owner,device,client_ref,label,allowed_kinds,allowed_paths,allowed_origins,allow_submit,created,expires,max_runs,runs_left,state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ACTIVE')")
-        .run(grantId,r.tenant,r.owner,r.device,r.client_ref,chosen.label,JSON.stringify(chosen.allowedKinds),JSON.stringify(chosen.allowedPaths),JSON.stringify(chosen.allowedOrigins),chosen.allowSubmit?1:0,now,expires,chosen.maxRuns,chosen.maxRuns);
+      db.prepare("INSERT INTO scoped_exec_grants(id,tenant,owner,device,client_ref,label,allowed_kinds,allowed_paths,allowed_origins,allow_submit,allow_upload,created,expires,max_runs,runs_left,state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'ACTIVE')")
+        .run(grantId,r.tenant,r.owner,r.device,r.client_ref,chosen.label,JSON.stringify(chosen.allowedKinds),JSON.stringify(chosen.allowedPaths),JSON.stringify(chosen.allowedOrigins),chosen.allowSubmit?1:0,chosen.allowUpload?1:0,now,expires,chosen.maxRuns,chosen.maxRuns);
       this.#store.audit(r.tenant,r.owner,grantId,'SCOPED_EXEC_GRANT_APPROVED',now);
       return {grant_id:grantId,request_id:r.id,device:r.device,state:'ACTIVE',label:chosen.label,
         allowed_kinds:chosen.allowedKinds,allowed_paths:chosen.allowedPaths,allowed_origins:chosen.allowedOrigins,
-        allow_submit:chosen.allowSubmit,expires_at:expires,runs_left:chosen.maxRuns};
+        allow_submit:chosen.allowSubmit,allow_upload:chosen.allowUpload,expires_at:expires,runs_left:chosen.maxRuns};
     });
   }
   request({actor,deviceId,kind,params,requestKey,clientRef=null}){
@@ -488,7 +490,7 @@ export class LongJobQueue {
     const scoped=this.#db().prepare("SELECT * FROM scoped_exec_grants WHERE tenant=? AND owner=? AND state='ACTIVE' ORDER BY expires").all(actor.tenantId,actor.id)
       .map(g=>({grant_id:g.id,device:g.device,kind:'remote.scoped_exec',label:g.label,
         allowed_kinds:JSON.parse(g.allowed_kinds),allowed_paths:JSON.parse(g.allowed_paths),allowed_origins:JSON.parse(g.allowed_origins),
-        allow_submit:g.allow_submit===1,created_at:g.created,expires_at:g.expires,max_runs:g.max_runs,runs_left:g.runs_left,state:g.state}));
+        allow_submit:g.allow_submit===1,allow_upload:g.allow_upload===1,created_at:g.created,expires_at:g.expires,max_runs:g.max_runs,runs_left:g.runs_left,state:g.state}));
     return [...exact,...review,...scoped,...this.#policies.list(actor)];
   }
   revokeGrant({actor,grantId}){

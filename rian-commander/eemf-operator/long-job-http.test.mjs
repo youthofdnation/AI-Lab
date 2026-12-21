@@ -483,3 +483,6 @@ test('mail-review: default metadata-only approval cannot read any message body w
  const read=await f.tool('oa','rian_v2_start_job',{device:'pcA',kind:'mail.read',params:{messageId:'a'.repeat(40)}},ref);
  assert.equal(read.state,'AWAITING_APPROVAL','no body permission in the original approval');
 });
+
+// Run V2 remote execution, scoped grants, business-web verification & read-only guard tests in mandatory CI.
+import './remote-exec-bizweb.test.mjs';

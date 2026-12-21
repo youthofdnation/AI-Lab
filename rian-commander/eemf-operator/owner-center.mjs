@@ -336,12 +336,13 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
         if(p.tenant!==s.tenant||p.owner!==s.owner||!(p.state==='PENDING'||p.renewable))throw Error('APPROVAL_NOT_PENDING');
         const chosen=x.scope?validateScopedGrantScope(x.scope,{allowLoopbackOrigins:queue.kinds.allowLoopbackOrigins}):{
           allowedKinds:p.allowed_kinds,allowedPaths:p.allowed_paths,allowedOrigins:p.allowed_origins,
-          allowSubmit:p.allow_submit,ttlMinutes:p.ttl_minutes,maxRuns:p.max_runs,label:p.label
+          allowSubmit:p.allow_submit,allowUpload:p.allow_upload,ttlMinutes:p.ttl_minutes,maxRuns:p.max_runs,label:p.label
         };
         if(chosen.allowedKinds.some(k=>!p.allowed_kinds.includes(k))||
           chosen.allowedPaths.some(fp=>!p.allowed_paths.includes(fp))||
           chosen.allowedOrigins.some(o=>!p.allowed_origins.includes(o))||
           (chosen.allowSubmit&&!p.allow_submit)||
+          (chosen.allowUpload&&!p.allow_upload)||
           chosen.ttlMinutes>p.ttl_minutes||chosen.maxRuns>p.max_runs)throw Error('SCOPED_GRANT_WIDENED');
         kind='approve_scoped_grant';requestId=p.request_id;scopeHash=scopedGrantDigest(p,chosen);scopeJson=JSON.stringify(chosen);
       }else if(x.request_id){
