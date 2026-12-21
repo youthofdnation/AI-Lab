@@ -126,7 +126,13 @@ export function chromeControl({store,rooms,directory,authStore,authenticationOpt
     if(x.op==='hello'&&auth.via==='chrome-profile'){
       if(!connected.has(deviceId)){
         connected.add(deviceId);
-        if(process.env.RIAN_STAGE_ONLY==='1')console.info('RIAN_SYNC_V1 paired_online',testTag(x));
+        if(process.env.RIAN_STAGE_ONLY==='1'){
+          console.info('RIAN_SYNC_V1 paired_online',testTag(x));
+          try{
+            const a=sync.acceptance(ids);
+            if(a)console.info('RIAN_SYNC_V1 acceptance',testTag(x),'tests',a.tests,'passed',a.passed,'verified',a.verified,'records',a.records);
+          }catch{console.warn('RIAN_SYNC_V1 receipt_check_failed');}
+        }
       }
       sync.promote(auth,ids);
     }
@@ -141,6 +147,7 @@ export function chromeControl({store,rooms,directory,authStore,authenticationOpt
       check(r.changes===1,'CHROME_STALE');
       if(j.session.startsWith('sync:')&&process.env.RIAN_STAGE_ONLY==='1'){
         const type=db.prepare('SELECT source FROM chrome_sync_items WHERE id=?').get(j.id)?.source;
+        if(type==='test'&&state==='complete')connected.delete(deviceId);
         if(type==='test')console.info('RIAN_SYNC_V1 test',testTag(j),digest(j.session).slice(0,10),digest(j.id).slice(0,8),
           state,step,receipts.filter(r=>r.verified).length,reason||'');
       }

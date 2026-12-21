@@ -691,6 +691,10 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
       const label=data.choices.find(r=>r.room===g.room)?.name||g.project;
       line.textContent=[label,g.host,status[g.state],g.reason,'완료 '+g.completed+'회','실행 '+g.running+'회',
         '대기 '+g.queued+'건',when(g.expires)+' 만료',g.panels.length?'입력 패널 '+g.panels.join(', '):''].filter(Boolean).join(' · ')+' ';
+      if(g.acceptance?.tests){
+        const a=g.acceptance;
+        line.textContent+='합성 시험 '+a.passed+'/2 · 재확인 '+a.verified+'/8 · 기록 '+a.records+'/16 ';
+      }
       line.style.overflowWrap='anywhere';
       if(g.state==='active'){
         const link=document.createElement('a');

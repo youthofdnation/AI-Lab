@@ -566,3 +566,21 @@ test('Continuous cancellation between send and result never promotes the next ro
   assert.equal((await s.hello()).idle,true);
   assert.equal(s.f.list().head,0);
 });
+test('Continuous acceptance reconciles both persisted synthetic rounds without counting regular questions or repeated receipts',async t=>{
+  const s=await prepareSync(t);
+  await s.begin({...s.cmd,test:true});
+  await s.submit('separate input');
+  await finish(s);
+  assert.deepEqual((await s.owner('list')).syncs[0].acceptance,{tests:2,passed:1,verified:4,records:8});
+  await finish(s);await finish(s);
+  await s.f.stop();await s.f.start();s.pulse();
+  assert.equal((await s.hello()).idle,true);
+  const info=(await s.owner('list')).syncs[0];
+  assert.equal(info.completed,3);
+  assert.deepEqual(info.acceptance,{tests:2,passed:2,verified:8,records:16});
+  assert.ok(!('credential' in info)&&!('profile' in info));
+  const db=s.f.store.db;
+  const [a,b]=db.prepare('SELECT id,receipts FROM chrome_cycles_v1 ORDER BY rowid').all();
+  db.prepare('UPDATE chrome_cycles_v1 SET receipts=? WHERE id=?').run(a.receipts,b.id);
+  assert.deepEqual((await s.owner('list')).syncs[0].acceptance,{tests:2,passed:1,verified:4,records:8});
+});

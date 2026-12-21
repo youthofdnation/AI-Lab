@@ -168,15 +168,52 @@ export function chromeSync({store,rooms,now,links,scope,order,limit}){
     requireOk(['device','profile','host','room','project','credential'].every(k=>g[k]===j[k]));
     valid(auth.actor,g);
   }
+  // Reconcile synthetic acceptance on reconnect even when the original
+  // progress events were missed. No message content is read or exported.
+  function testAudit(g){
+    const items=db.prepare(`SELECT j.id,j.state,j.step,j.receipts FROM chrome_sync_items i
+      JOIN chrome_cycles_v1 j ON j.id=i.id AND j.session='sync:'||i.grant_id
+      WHERE i.grant_id=? AND i.source='test' AND i.request IN ('test-1','test-2')
+        AND j.tenant=? AND j.owner=? AND j.room=? AND j.project=? AND j.device=?
+        AND j.profile=? AND j.host=? AND j.credential=? ORDER BY i.rowid`)
+      .all(g.id,g.tenant,g.owner,g.room,g.project,g.device,g.profile,g.host,g.credential);
+    const stats={tests:items.length,passed:0,verified:0,records:0};
+    if(!items.length)return stats;
+    const record=db.prepare(`SELECT m.id FROM agent_room_messages m JOIN agent_web_origin w ON w.message_id=m.id
+      WHERE m.room_id=? AND m.seq=? AND m.from_id=? AND w.channel='capture' AND w.source_provider=?`);
+    const seen=new Set();
+    for(const j of items){
+      const pairs=JSON.parse(j.receipts);
+      let valid=0;
+      for(let i=0;i<order.length;i++){
+        const p=pairs[i],provider=order[i];
+        if(!p?.verified||p.origin||p.provider!==provider||p.answer<=p.question)continue;
+        const q=record.get(g.room,p.question,'web:'+provider,provider);
+        const a=record.get(g.room,p.answer,'web:'+provider,provider);
+        if(!q||!a||a.id!==p.answer_id||seen.has(q.id)||seen.has(a.id))continue;
+        seen.add(q.id);seen.add(a.id);valid++;
+      }
+      stats.verified+=valid;
+      if(j.state==='complete'&&j.step===4&&pairs.length===4&&valid===4)stats.passed++;
+    }
+    stats.records=seen.size;
+    return stats;
+  }
+  function acceptance(ids){
+    const g=db.prepare(`SELECT * FROM chrome_sync_grants WHERE tenant=? AND owner=? AND device=?
+      AND profile=? AND host=? AND state='active' AND expires>?`).get(...ids,now());
+    return g?testAudit(g):null;
+  }
   function list(actor,room=null){
-    const grants=db.prepare(`SELECT id,room,project,host,device,expires,state,reason,streams FROM chrome_sync_grants
+    const grants=db.prepare(`SELECT * FROM chrome_sync_grants
       WHERE tenant=? AND owner=? AND (? IS NULL OR room=?) ORDER BY (state='active') DESC,rowid DESC LIMIT 12`)
       .all(actor.tenantId,actor.id,room,room);
-    return grants.map(({streams,...g})=>{
+    return grants.map(row=>{
+      const {streams,tenant,owner,credential,profile,...g}=row;
       const stats=db.prepare(`SELECT count(*) FILTER(WHERE state='queued') queued,
         count(*) FILTER(WHERE state IN ${live}) running,count(*) FILTER(WHERE state='complete') completed
         FROM chrome_cycles_v1 WHERE session=?`).get('sync:'+g.id);
-      return {...g,...stats,panels:JSON.parse(streams).filter(s=>s.expires>now()&&
+      return {...g,...stats,acceptance:testAudit(row),panels:JSON.parse(streams).filter(s=>s.expires>now()&&
         db.prepare('SELECT 1 FROM agent_web_live WHERE id=? AND paired=1').get(s.id)).map(s=>s.provider)};
     });
   }
@@ -206,5 +243,5 @@ export function chromeSync({store,rooms,now,links,scope,order,limit}){
       db.prepare("UPDATE chrome_sync_grants SET state='stopped',reason='PANEL_INPUT' WHERE id=?").run(g.id);
     }
   };
-  return {expire,panelSources,binding,free,issue,submit,stop,promote,checkJob,list};
+  return {expire,panelSources,binding,free,issue,submit,stop,promote,checkJob,list,acceptance};
 }
