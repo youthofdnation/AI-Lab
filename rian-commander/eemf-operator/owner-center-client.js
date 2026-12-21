@@ -691,6 +691,8 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
       const label=data.choices.find(r=>r.room===g.room)?.name||g.project;
       line.textContent=[label,g.host,status[g.state],g.reason,'완료 '+g.completed+'회','실행 '+g.running+'회',
         '대기 '+g.queued+'건',when(g.expires)+' 만료',g.panels.length?'입력 패널 '+g.panels.join(', '):''].filter(Boolean).join(' · ')+' ';
+      if(g.state==='active'&&!data.profiles.some(p=>p.device===g.device))
+        line.textContent+='Chrome 응답 대기 중 · ';
       if(g.acceptance?.tests){
         const a=g.acceptance;
         line.textContent+='합성 시험 '+a.passed+'/2 · 재확인 '+a.verified+'/8 · 기록 '+a.records+'/16 ';
@@ -764,7 +766,12 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
         }
         jobs.append(p);
       }
-    }catch(e){startSync.disabled=run.disabled=true;data=null;msg.textContent='연결 상태를 확인할 수 없습니다. '+e.message;}
+    }catch(e){
+      startSync.disabled=run.disabled=true;data=null;
+      syncList.textContent='현재 연속 동기화 상태를 확인할 수 없습니다. 연결이 복구되면 다시 표시합니다.';
+      jobs.replaceChildren();
+      msg.textContent='연결 상태를 확인할 수 없습니다. '+e.message;
+    }
     finally{reading=false;}
   }
   async function authorize(continuous){

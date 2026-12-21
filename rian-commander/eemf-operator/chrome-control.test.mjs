@@ -584,3 +584,19 @@ test('Continuous acceptance reconciles both persisted synthetic rounds without c
   db.prepare('UPDATE chrome_cycles_v1 SET receipts=? WHERE id=?').run(a.receipts,b.id);
   assert.deepEqual((await s.owner('list')).syncs[0].acceptance,{tests:2,passed:1,verified:4,records:8});
 });
+
+test('Staging Chrome heartbeat distinguishes an idle pairing from verified synthetic runs without disclosing the device',async t=>{
+  const old=process.env.RIAN_STAGE_ONLY;
+  t.after(()=>{if(old===undefined)delete process.env.RIAN_STAGE_ONLY;else process.env.RIAN_STAGE_ONLY=old;});
+  process.env.RIAN_STAGE_ONLY='1';
+  const signals=[];
+  t.mock.method(console,'info',(...args)=>{if(args[0]?.startsWith('RIAN_SYNC_V1'))signals.push(args.join(' '));});
+  const s=await prepareSync(t);
+  assert.equal(signals.filter(line=>line.includes('no_active_grant')).length,1);
+  await s.begin({...s.cmd,test:true});
+  await finish(s);await finish(s);
+  await s.f.stop();await s.f.start();s.pulse();
+  assert.equal((await s.hello()).idle,true);
+  assert.match(signals.at(-1),/^RIAN_SYNC_V1 acceptance [a-f0-9]{12} tests 2 passed 2 verified 8 records 16 panels 0$/);
+  assert.ok(!signals.some(line=>[s.cmd.host,s.cmd.profile,s.cmd.room,s.cmd.device,s.cmd.id].some(id=>id&&line.includes(id))));
+});

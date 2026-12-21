@@ -104,7 +104,11 @@ export function chromeControl({store,rooms,directory,authStore,authenticationOpt
       key=await verifyAssertion(x.response,proof.challenge,tenant,owner);
     }catch{throw Error('CHROME_PROOF_REJECTED');}
     check(stillLoggedIn()&&compute()===scopeHash&&authStore.credential(key.id));
-    if(continuous)return sync.issue(actor,x,key.id,scopeHash);
+    if(continuous){
+      const grant=sync.issue(actor,x,key.id,scopeHash);
+      connected.delete(x.device);
+      return grant;
+    }
     sync.free(x);
     const secret=store.encrypt(Buffer.from(JSON.stringify(x.prompt)),'chrome:'+x.id);
     const deadline=Math.min(now()+LIMIT,session.expires_at);
@@ -130,7 +134,8 @@ export function chromeControl({store,rooms,directory,authStore,authenticationOpt
           console.info('RIAN_SYNC_V1 paired_online',testTag(x));
           try{
             const a=sync.acceptance(ids);
-            if(a)console.info('RIAN_SYNC_V1 acceptance',testTag(x),'tests',a.tests,'passed',a.passed,'verified',a.verified,'records',a.records);
+            if(a)console.info('RIAN_SYNC_V1 acceptance',testTag(x),'tests',a.tests,'passed',a.passed,'verified',a.verified,'records',a.records,'panels',a.panels);
+            else console.info('RIAN_SYNC_V1 no_active_grant',testTag(x));
           }catch{console.warn('RIAN_SYNC_V1 receipt_check_failed');}
         }
       }

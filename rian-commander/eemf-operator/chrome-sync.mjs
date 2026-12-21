@@ -202,7 +202,10 @@ export function chromeSync({store,rooms,now,links,scope,order,limit}){
   function acceptance(ids){
     const g=db.prepare(`SELECT * FROM chrome_sync_grants WHERE tenant=? AND owner=? AND device=?
       AND profile=? AND host=? AND state='active' AND expires>?`).get(...ids,now());
-    return g?testAudit(g):null;
+    if(!g)return null;
+    const panels=JSON.parse(g.streams).filter(s=>s.expires>now()&&
+      db.prepare('SELECT 1 FROM agent_web_live WHERE id=? AND paired=1').get(s.id)).length;
+    return {...testAudit(g),panels};
   }
   function list(actor,room=null){
     const grants=db.prepare(`SELECT * FROM chrome_sync_grants
