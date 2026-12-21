@@ -43,6 +43,13 @@ const authStyle=`
   .auth label{display:flex;align-items:center;flex-wrap:wrap;gap:10px 16px}
   .auth p{font-size:15px;margin:8px 0 0;word-break:keep-all;overflow-wrap:anywhere}
   .auth details{margin-top:10px;font-size:14px}
+  #pc-setup{margin-top:14px;padding-top:12px;border-top:1px solid #345071}
+  #pc-setup a{display:inline-block;padding:10px 0;font-weight:650;text-underline-offset:4px}
+  #pc-setup .pc-primary{width:100%;box-sizing:border-box;text-align:center;border-radius:9px;
+    margin-top:12px;background:#2060ce;color:white;text-decoration:none;padding:12px}
+  #pc-setup p{font-size:14px}
+  #pc-setup a:focus-visible{outline:3px solid #9eeccb}
+  .owner-login #lab-recovery[open]{border-top:1px solid #345071;padding-top:8px}
   summary{cursor:pointer;padding:8px 0}
   a{color:#91cdff}
   button{min-height:44px;font-weight:600;background:#205fd1}
@@ -311,12 +318,18 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
         '<option value="hybrid">연결된 휴대전화</option><option value="auto">브라우저에서 선택</option></select></label>'+
         '<details><summary>휴대전화에서 직접 열기</summary><p>휴대전화에서 로그인하면 그 기기에만 적용됩니다.</p>'+
           '<code id="memory-address"></code><br><button id="memory-share" type="button" hidden>주소만 공유</button></details>'+
-        '</div><p id="memory-auth-info" aria-live="polite"></p></div>';
+        '</div><p id="memory-auth-info" aria-live="polite"></p>'+
+        '<div id="pc-setup" hidden><strong>이 PC에서 처음 사용하시나요?</strong>'+
+        '<p id="pc-help"></p>'+
+        (googleOwner?'<a id="pc-owner" class="pc-primary" href="/v2/permissions/google/start">Google 계정으로 소유자 확인</a>':'')+
+        '<p id="pc-existing">이미 이 PC에 저장했다면 인증 방법에서 ‘브라우저에서 선택’을 이용할 수 있습니다.</p>'+
+        '</div></div>';
       return html(s?'<main><h1>RIAN Commander 권한 관리센터</h1><p class="muted">승인 대기 요청을 자동 확인합니다. 새 링크가 필요하지 않습니다.</p>'+devicePicker+'<div id="notice" role="status" aria-live="polite"></div><div id="center"></div></main>':
         '<main class="owner-login"><h1>EEM 권한센터 로그인</h1><p>RIAN Commander · 권한 관리센터</p><section>'+devicePicker+
         '<button id="passkey-login" type="button">패스키로 로그인</button><p id="notice" role="status" aria-live="polite"></p>'+
         '<details id="lab-recovery"><summary>최초 인증 또는 계정 복구</summary>'+
         (googleOwner?'<p><a href="/v2/permissions/google/start">휴대폰 Google 계정으로 소유자 확인</a></p>':'')+
+        '<p>여기에는 V2 복구 암호만 입력하세요. Windows PIN은 Windows 보안 창에만 입력하세요.</p>'+
         '<form method="POST" action="/v2/permissions/login"><label for="password">소유자 복구 암호</label><input id="password" name="password" type="password" minlength="16" autocomplete="current-password" required><button type="submit">암호로 최초 인증 또는 복구</button></form>'+
         '<p>소유자 확인 후 이 기기에 패스키를 등록할 수 있습니다. 로그인만으로 작업이 승인되지는 않습니다.</p></details></section></main>');
     }

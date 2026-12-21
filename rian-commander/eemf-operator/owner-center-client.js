@@ -47,6 +47,84 @@ function selectedMethod(){
   return ['key','local','hybrid','auto'].includes(value)?routes[value]:routes.key;
 }
 function selectedRoute(){return selectedMethod().mode;}
+// Store only the public credential ID returned on this origin after a successful ceremony.
+// This lookup is a UI preference. The server still verifies every login and action.
+const windowsPC=!phoneMode&&typeof navigator!=='undefined'&&
+  /Windows/i.test((navigator.userAgentData?.platform||'')+' '+(navigator.userAgent||''));
+const pcLink=!phoneMode&&location.hash==='#pc';
+const localKey='rian-owner-platform-id-v1';
+let temporaryId='',sessionKeys=null,canRegister=false,platformReady=null;
+const validId=value=>typeof value==='string'&&/^[A-Za-z0-9_-]{1,2048}$/.test(value);
+function savedId(){
+  let id=temporaryId;
+  if(!id)try{id=localStorage.getItem(localKey);}catch{}
+  if(!id)try{id=sessionStorage.getItem(localKey);}catch{}
+  return validId(id)&&(!sessionKeys||sessionKeys.has(id))?id:'';
+}
+function rememberPlatform(response){
+  if(phoneMode||response?.authenticatorAttachment!=='platform'||!validId(response.id))return;
+  temporaryId=response.id;
+  try{localStorage.setItem(localKey,temporaryId);}catch{}
+  try{sessionStorage.setItem(localKey,temporaryId);}catch{}
+}
+function forgetPlatform(id){
+  if(temporaryId===id)temporaryId='';
+  try{if(localStorage.getItem(localKey)===id)localStorage.removeItem(localKey);}catch{}
+  try{if(sessionStorage.getItem(localKey)===id)sessionStorage.removeItem(localKey);}catch{}
+}
+const platformName=windowsPC?'Windows Hello':'이 PC';
+const setupBox=document.getElementById('pc-setup');
+const setupOwner=document.getElementById('pc-owner');
+const setupHelp=document.getElementById('pc-help');
+const setupExisting=document.getElementById('pc-existing');
+let describePC=()=>{};
+function updatePC(method,loginButton){
+  const local=method===routes.local;
+  const needsSetup=local&&!savedId();
+  const blocked=local&&platformReady===false;
+  if(loginButton)loginButton.hidden=needsSetup||blocked;
+  if(setupBox)setupBox.hidden=!needsSetup||blocked;
+  if(setupOwner)setupOwner.hidden=!!center&&canRegister;
+  if(setupHelp)setupHelp.textContent=center&&canRegister?
+    '아래 소유자 보안에서 ‘이 PC에 패스키 등록’을 누르세요. 저장 위치는 이 장치를 선택하세요.':
+    (setupOwner?'이 브라우저에 등록 기록이 없습니다. 이 PC에서 소유자를 확인한 뒤 ‘이 PC에 패스키 등록’을 누르세요.':
+      'V2 복구 암호로 소유자를 확인한 뒤 이 PC에 패스키를 등록하세요.');
+  if(setupExisting)setupExisting.hidden=!!center&&canRegister;
+  if(routeInfo&&local)routeInfo.textContent=blocked?
+    (windowsPC?'이 브라우저에서 Windows Hello를 사용할 수 없습니다. Windows 설정 → 계정 → 로그인 옵션에서 PIN을 확인하세요.':'이 브라우저에서 기기 인증을 사용할 수 없습니다.'):
+    (windowsPC?'Windows 보안 창에서 PIN, 지문 또는 얼굴로 확인하세요. PIN은 웹페이지에 입력하지 마세요.':'이 PC의 내장 인증 수단을 사용합니다.');
+  document.querySelectorAll?.('[data-action="register"]').forEach(button=>{
+    button.textContent=local?'이 PC에 패스키 등록':'Windows Hello·Touch ID·모바일 패스키 등록';
+    button.disabled=blocked||busy;
+  });
+}
+async function checkPlatform(){
+  const api=window.PublicKeyCredential;
+  if(typeof api?.isUserVerifyingPlatformAuthenticatorAvailable!=='function')return null;
+  try{return await api.isUserVerifyingPlatformAuthenticatorAvailable();}catch{return null;}
+}
+let busy=false;
+async function withMethod(action,register=false){
+  if(busy||!available())return;
+  const method=selectedMethod();
+  busy=true;
+  if(picker)picker.disabled=true;
+  if(loginButton)loginButton.disabled=true;
+  try{
+    if(method===routes.local){
+      platformReady=await checkPlatform();
+      if(platformReady===false)throw Error('PC_UNAVAILABLE');
+      if(!register&&!savedId())throw Error('PC_SETUP');
+    }
+    await action(method);
+  }catch(error){notify(failureMessage(error,method),true);}
+  finally{
+    busy=false;
+    if(picker)picker.disabled=false;
+    if(loginButton)loginButton.disabled=false;
+    describePC();
+  }
+}
 function initOwnerDevice(loginButton,notify,shareUrl){
   function describeRoute(){
     const method=selectedMethod();
@@ -54,7 +132,8 @@ function initOwnerDevice(loginButton,notify,shareUrl){
     if(loginButton&&picker)loginButton.textContent=method===routes.hybrid?'연결된 휴대전화로 PC 로그인':
       method===routes.phone?'지문·기기 인증으로 로그인':method===routes.key?'보안키로 로그인':
       method===routes.local?'이 PC에서 인증':'패스키로 로그인';
-    document.querySelectorAll?.('[data-method-label]').forEach(n=>{n.textContent=method.label;});
+    document.querySelectorAll?.('[data-method-label]').forEach(n=>{n.textContent=method===routes.local?platformName:method.label;});
+    updatePC(method,loginButton);
   }
   if(picker){
     const desktop=document.getElementById('memory-desktop');
@@ -65,12 +144,25 @@ function initOwnerDevice(loginButton,notify,shareUrl){
       let preference='';
       try{preference=localStorage.getItem(preferenceKey)||'';}catch{}
       if(!preference)try{preference=sessionStorage.getItem('rian-memory-picker')||'';}catch{}
-      picker.value=['key','local','hybrid','auto'].includes(preference)?preference:shareUrl&&location.hash==='#phone'?'hybrid':'key';
+      try{preference=sessionStorage.getItem('rian-center-current-method')||preference;}catch{}
+      picker.value=pcLink?'local':location.hash==='#phone'?'hybrid':
+        ['key','local','hybrid','auto'].includes(preference)?preference:windowsPC?'local':'key';
+      if(pcLink)try{sessionStorage.setItem('rian-center-current-method','local');}catch{}
+      if(pcLink)try{localStorage.setItem(preferenceKey,'local');}catch{}
+      if(windowsPC){
+        const localOption=picker.querySelector?.('option[value="local"]');
+        if(localOption)localOption.textContent='이 PC · Windows Hello (PIN·지문·얼굴)';
+      }
       picker.addEventListener('change',()=>{
         if(!['key','local','hybrid','auto'].includes(picker.value))picker.value='key';
         try{localStorage.setItem(preferenceKey,picker.value);}catch{}
+        try{sessionStorage.setItem('rian-center-current-method',picker.value);}catch{}
         try{sessionStorage.setItem('rian-memory-picker',picker.value);}catch{}
+        notify('');
         describeRoute();
+      });
+      window.addEventListener?.('hashchange',()=>{
+        if(location.hash==='#pc'&&!busy){picker.value='local';picker.dispatchEvent(new Event('change'));}
       });
       if(shareButton&&shareUrl&&typeof navigator!=='undefined'&&typeof navigator.share==='function'){
         shareButton.hidden=false;
@@ -80,20 +172,30 @@ function initOwnerDevice(loginButton,notify,shareUrl){
         });
       }
     }
+    describePC=describeRoute;
     describeRoute();
+    if(selectedMethod()===routes.local)checkPlatform().then(result=>{
+      if(!busy){platformReady=result;describeRoute();}
+    });
   }
 }
-// Hints are a browser preference only. Do not mint, filter or substitute credential IDs.
+// A desktop platform request must never fall back to an empty, discoverable list.
 function deviceOptions(options,{register=false,phoneOnly=false,method=selectedMethod()}={}){
   if(phoneOnly)method=routes.phone;
   const request={...options};
   if(method.hint)request.hints=[method.hint];
   if(register){
     request.authenticatorSelection={...request.authenticatorSelection,residentKey:'required',userVerification:'required'};
+    if(method===routes.local&&request.authenticatorSelection.authenticatorAttachment==='cross-platform')throw Error('PC_SCOPE');
     if(method.attachment&&!request.authenticatorSelection.authenticatorAttachment)request.authenticatorSelection.authenticatorAttachment=method.attachment;
   }else{
     request.userVerification='required';
-    if(method.hint&&request.allowCredentials){
+    if(method===routes.local){
+      const id=savedId(),allowed=request.allowCredentials;
+      if(!id)throw Error('PC_SETUP');
+      if(allowed?.length&&!allowed.some(k=>k.type==='public-key'&&k.id===id))throw Error('PC_SCOPE');
+      request.allowCredentials=[{id,type:'public-key',transports:['internal']}];
+    }else if(method.hint&&request.allowCredentials){
       // Transport metadata can be stale on another device or for a synced passkey.
       request.allowCredentials=request.allowCredentials.map(({id,type})=>({id,type}));
     }
@@ -115,24 +217,43 @@ function retryAdvice(){
 
 const loginButton=document.getElementById('passkey-login');
 initOwnerDevice(loginButton,notify,location.origin+base);
-function failureMessage(error){
+function failureMessage(error,method=selectedMethod()){
+  if(error.message==='PC_UNAVAILABLE')return '내장 인증을 사용할 수 없습니다. 기기 설정을 확인하세요.';
+  if(error.message==='PC_SETUP')return '소유자 확인 후 이 PC에 패스키를 먼저 등록하세요.';
+  if(error.message==='PC_SCOPE')return '이 소유자에게 등록된 PC 패스키를 찾지 못했습니다. 소유자 보안에서 등록 상태를 확인하세요.';
+  if(error.message==='PC_OTHER')return '이 PC의 내장 인증을 확인하지 못해 요청을 중단했습니다.';
+  if(interrupted(error)&&method===routes.local)return '이 PC에서 인증하지 못했습니다. 등록할 때 이 장치를 선택했는지 확인하세요. 휴대전화 화면이 뜨면 취소하세요.';
   if(interrupted(error))return '인증을 취소했거나 시간이 지났습니다. '+retryAdvice();
+  if(method===routes.local&&error.name==='InvalidStateError')return '이미 등록된 패스키가 있습니다. 인증 방법에서 ‘브라우저에서 선택’을 누르고 이 PC에 저장된 패스키로 로그인하세요.';
   if(error.name==='InvalidStateError')return '이미 등록한 패스키가 있는지 확인하고 해당 인증 방법을 선택하세요.';
   if(error.message==='PASSKEY_NOT_REGISTERED')return '이 권한센터에 등록된 패스키를 선택하세요. 새 기기에서는 최초 인증 또는 계정 복구를 사용하세요.';
   if(error.name==='SecurityError')return '권한센터 주소를 Chrome 또는 Safari에서 직접 열어 주세요.';
   return '처리하지 못했습니다. 권한센터에서 상태를 확인한 다음 다시 시도하세요.';
 }
+async function assertion(options,method,approving){
+  if(method===routes.local&&approving&&!options.allowCredentials?.length)throw Error('PC_SCOPE');
+  const optionsJSON=deviceOptions(options,{method});
+  const response=await webauthn.startAuthentication({optionsJSON});
+  if(method===routes.local&&(response.authenticatorAttachment!=='platform'||
+      response.id!==optionsJSON.allowCredentials[0].id))throw Error('PC_OTHER');
+  return response;
+}
 async function passkeyLogin(){
-  if(!available())return;
-  if(loginButton.disabled)return;
-  loginButton.disabled=true;
-  notify(waitingFor(selectedMethod()));
-  try{
+  return withMethod(async method=>{
+    notify(waitingFor(method));
     const options=await post('login/options',{});
-    const response=await webauthn.startAuthentication({optionsJSON:deviceOptions(options.optionsJSON)});
-    await post('login/verify',{challenge_id:options.challenge_id,response});
+    const response=await assertion(options.optionsJSON,method,false);
+    try{await post('login/verify',{challenge_id:options.challenge_id,response});}
+    catch(error){
+      if(method===routes.local&&error.message==='PASSKEY_NOT_REGISTERED')forgetPlatform(response.id);
+      throw error;
+    }
+    if(method===routes.local||method===routes.auto)rememberPlatform(response);
+    if(method===routes.auto&&windowsPC&&response.authenticatorAttachment==='platform'){
+      try{sessionStorage.setItem('rian-center-current-method','local');}catch{}
+    }
     location.replace(base);
-  }catch(error){notify(failureMessage(error),true);}finally{loginButton.disabled=false;}
+  });
 }
 document.getElementById('passkey-login')?.addEventListener('click',passkeyLogin);
 
@@ -155,6 +276,8 @@ function scopeForm(id,features,allowed,duration,maxDays,maxMessages,buttonLabel,
 }
 const allMail=['mail.status','mail.sync','mail.search','mail.recent','mail.review_pending','mail.read'];
 function render(state){
+  sessionKeys=new Set(state.passkeys.map(k=>k.id));
+  canRegister=state.auth_method==='password'||state.auth_method==='google';
   const pending=state.requests.filter(p=>p.state==='PENDING'||p.renewable);
   const completed=state.requests.filter(p=>p.state==='APPROVED');
   const expired=state.requests.filter(p=>p.state==='EXPIRED'&&!p.renewable);
@@ -190,6 +313,7 @@ function render(state){
     '<div class="grid"><article><h3>최근 작업</h3><ul>'+state.jobs.map(j=>'<li>'+esc(j.device)+' · '+esc(j.kind)+' · '+esc(j.state)+
       ' · '+esc(when(j.created_at))+'</li>').join('')+'</ul></article><article><h3>승인·철회 감사 기록</h3><ul>'+state.audit.map(a=>
       '<li>'+esc(a.action)+' · '+esc(when(a.ts))+' · '+esc(a.object_id.slice(0,8))+'</li>').join('')+'</ul></article></div></section>';
+  describePC();
 }
 let last='';
 async function refresh(force=false){
@@ -206,32 +330,39 @@ async function refresh(force=false){
   }catch(error){notify(error.message,true);}
 }
 async function enroll(){
-  if(!available())return;
-  notify('패스키 등록을 시작합니다. Windows Hello 또는 기기의 인증을 확인하세요.');
-  const options=await post('register/options',{});
-  const response=await webauthn.startRegistration({optionsJSON:deviceOptions(options.optionsJSON,{register:true})});
-  await post('register/verify',{challenge_id:options.challenge_id,response});
-  notify('패스키 등록 완료. 다음 로그인과 승인에서 암호를 다시 입력하지 않아도 됩니다.');
-  await refresh(true);
+  return withMethod(async method=>{
+    notify(method===routes.local?'이 장치에 저장하세요. Windows에서는 Windows Hello를 선택하세요.':'기기에서 등록을 완료하세요.');
+    const options=await post('register/options',{});
+    const optionsJSON=deviceOptions(options.optionsJSON,{register:true,method});
+    const response=await webauthn.startRegistration({optionsJSON});
+    if(method===routes.local&&(response.authenticatorAttachment!=='platform'||!validId(response.id)))throw Error('PC_OTHER');
+    const result=await post('register/verify',{challenge_id:options.challenge_id,response});
+    if(result.registered!==true)throw Error('PASSKEY_REGISTRATION_FAILED');
+    if(method===routes.local||method===routes.auto)rememberPlatform(response);
+    notify(method===routes.local?'이 PC에 패스키 등록 완료. 아래에서 승인할 작업을 선택하세요.':'패스키 등록 완료. 다음 로그인과 승인에서 사용할 수 있습니다.');
+    await refresh(true);
+  },true);
 }
 async function approvePolicy(form){
-  if(!available())return;
-  const request_id=form.dataset.id,scope=scopeFrom(form);
-  notify('선택한 장치·계정·기능·기간에 대한 패스키 인증을 시작합니다.');
-  const options=await post('approve/options',{request_id,scope});
-  const response=await webauthn.startAuthentication({optionsJSON:deviceOptions(options.optionsJSON)});
-  const result=await post('approve/verify',{challenge_id:options.challenge_id,response,kind:'approve_policy'});
-  notify('정책 등록 완료 · '+result.state+' · grant_id '+result.grant_id+' · 만료 '+when(result.expires_at));
-  await refresh(true);
+  return withMethod(async method=>{
+    const request_id=form.dataset.id,scope=scopeFrom(form);
+    notify('선택한 장치·계정·기능·기간에 대한 패스키 인증을 시작합니다.');
+    const options=await post('approve/options',{request_id,scope});
+    const response=await assertion(options.optionsJSON,method,true);
+    const result=await post('approve/verify',{challenge_id:options.challenge_id,response,kind:'approve_policy'});
+    notify('정책 등록 완료 · '+result.state+' · grant_id '+result.grant_id+' · 만료 '+when(result.expires_at));
+    await refresh(true);
+  });
 }
 async function approveJob(id,repeat=false){
-  if(!available())return;
-  notify(repeat?'동일 장치의 저장장치 조회를 24시간 동안 추가 12회 승인합니다.':'이 작업 하나에 대한 패스키 인증을 시작합니다.');
-  const options=await post('approve/options',{job_id:id,...(repeat?{scope:{repeat_inventory:true}}:{})});
-  const response=await webauthn.startAuthentication({optionsJSON:deviceOptions(options.optionsJSON)});
-  const result=await post('approve/verify',{challenge_id:options.challenge_id,response,kind:'approve_job'});
-  notify('작업 승인 완료 · '+result.state+' · 작업 ID '+result.jobId);
-  await refresh(true);
+  return withMethod(async method=>{
+    notify(repeat?'동일 장치의 저장장치 조회를 24시간 동안 추가 12회 승인합니다.':'이 작업 하나에 대한 패스키 인증을 시작합니다.');
+    const options=await post('approve/options',{job_id:id,...(repeat?{scope:{repeat_inventory:true}}:{})});
+    const response=await assertion(options.optionsJSON,method,true);
+    const result=await post('approve/verify',{challenge_id:options.challenge_id,response,kind:'approve_job'});
+    notify('작업 승인 완료 · '+result.state+' · 작업 ID '+result.jobId);
+    await refresh(true);
+  });
 }
 center?.addEventListener('submit',async event=>{
   const form=event.target.closest('form[data-action]');if(!form)return;
@@ -261,12 +392,12 @@ center?.addEventListener('click',async event=>{
       }
     }else if(button.dataset.action==='revoke-passkey'){
       if(confirm('이 패스키를 즉시 철회하시겠습니까?')){
-        await post('passkey/revoke',{id:button.dataset.id});notify('패스키 철회 완료');await refresh(true);
+        await post('passkey/revoke',{id:button.dataset.id});forgetPlatform(button.dataset.id);notify('패스키 철회 완료');await refresh(true);
       }
     }else if(button.dataset.action==='logout'){
       await post('logout',{});location.replace(base);
     }
   }catch(error){notify(failureMessage(error),true);}
-  finally{if(button.isConnected)button.disabled=false;}
+  finally{if(button.isConnected)button.disabled=false;describePC();}
 });
 if(center){refresh(true);setInterval(()=>refresh(),5000);}
