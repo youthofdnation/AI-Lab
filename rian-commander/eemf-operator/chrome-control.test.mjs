@@ -1,0 +1,284 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {createHash,randomBytes,randomUUID} from 'node:crypto';
+import {callRoomTool} from './agent-rooms-mcp.mjs';
+import {OwnerCenterStore} from './owner-center-store.mjs';
+import {fixture,chat,url as gem} from './web-chat-fixture.mjs';
+import {syntheticPasskey} from './test-passkey.mjs';
+import {fingerprint} from './web-chat-extension/handoff.js';
+import {cycle,chromeIO} from './web-chat-extension/cycle.js';
+import {createRequire} from 'node:module';
+const claude='https://claude.ai/chat/aaaaaaaa-bbbb-4444-aaaa-cccccccccccc';
+const sha=x=>createHash('sha256').update(x).digest('hex');
+const token=()=>randomBytes(40).toString('base64url');
+async function setup(t){
+  const f=await fixture(t),dev=token(),other=token();
+  await f.stop();
+  f.config.devices.push({id:'B',tenantId:'first'});
+  f.config.principals.push(...[dev,other].map((x,i)=>({id:'bridge-'+i,kind:'agent',tenantId:'first',
+    deviceId:i?'B':'test',tokenSha256:sha(x)})));
+  await f.start();
+  const auth=new OwnerCenterStore({store:f.store,rpID:new URL(f.origin).hostname});
+  const session=auth.createSession({tenant:'first',owner:'ann',method:'password'});
+  const cookie='__Host-rian_owner='+session.token;
+  const post=async(path,body,cred=null,origin=f.origin)=>{
+    const r=await fetch(f.base+'/v2/'+path,{method:'POST',headers:{'content-type':'application/json',
+      ...(cred?{authorization:'Bearer '+cred}:{cookie,origin})},body:JSON.stringify(body)});
+    return {status:r.status,...await r.json()};
+  };
+  const owner=(verb,x={},...rest)=>post('rooms/api/chrome/'+verb,x,...rest);
+  const profile=randomUUID(),host='FIXTURE-PC';
+  const device=(x,cred=dev)=>post('rooms/api/bridge/chrome',{profile,host,...x},cred);
+  f.act('bind',{url:chat,provider:'chatgpt-web',start_after:0});
+  f.act('bind',{url:claude,provider:'claude-web',start_after:0});
+  f.act('bind',{url:gem,provider:'gemini-web',start_after:0});
+  const key=syntheticPasskey(f.origin);
+  const r=await post('permissions/api/register/options',{});
+  assert.equal((await post('permissions/api/register/verify',{challenge_id:r.challenge_id,response:key.registration(r.optionsJSON.challenge)})).registered,true);
+  assert.equal((await device({op:'hello'})).idle,true);
+  const listing=await owner('list');
+  const targetHash=await fingerprint(listing.choices[0].targets);
+  const cmd={id:randomUUID(),device:'test',profile,host,room:f.room,project:'project-a',targetHash,prompt:''};
+  let counter=0;
+  async function sign(p=cmd){
+    const o=await owner('options',p);
+    assert.ok(o.optionsJSON,o.error);
+    return {...p,challenge_id:o.challenge_id,response:key.assertion(o.optionsJSON.challenge,++counter)};
+  }
+  async function approve(p=cmd){
+    const r=await owner('approve',await sign(p));
+    assert.equal(r.id,p.id,r.error);
+  }
+  return {f,auth,key,session,device,owner,cmd,sign,approve,dev,other};
+}
+test('V2 device and fresh passkey bind every field; an old session, another project, device and replay fail',async t=>{
+  const {f,device,owner,cmd,sign,other}=await setup(t);
+  assert.equal((await owner('list',{},f.own)).status,403);
+  assert.equal((await owner('list',{},null,'https://elsewhere.invalid')).status,403);
+  assert.equal((await device({op:'hello'},f.own)).status,403);
+  assert.equal((await owner('options',{...cmd,project:'project-b'})).status,403);
+  assert.equal((await owner('approve',cmd)).status,403);
+  const tamper=await sign();
+  assert.equal((await owner('approve',{...tamper,prompt:'different'})).status,403);
+  assert.equal((await owner('approve',tamper)).status,403);
+  const ok=await sign();
+  assert.equal((await owner('approve',ok)).id,cmd.id);
+  assert.equal((await owner('approve',ok)).status,403);
+  assert.equal((await device({op:'hello'},other)).idle,true);
+  assert.equal((await device({op:'hello',profile:randomUUID()})).idle,true);
+  assert.equal((await device({op:'hello'})).id,cmd.id);
+});
+test('Only one claim across simultaneous calls and durable restart, revocation prevents further work',async t=>{
+  const {f,device,owner,approve,cmd}=await setup(t);
+  await approve();
+  const job=await device({op:'hello'});
+  assert.equal((await device({...job,op:'claim',url:claude})).status,403);
+  const two=await Promise.all([0,1].map(()=>device({...job,op:'claim'})));
+  assert.deepEqual(two.map(r=>r.status).sort(),[200,403]);
+  await f.stop();await f.start();
+  assert.equal((await device({op:'hello'})).state,'uncertain');
+  assert.equal((await device({...job,op:'claim'})).status,403);
+  assert.ok((await owner('stop',cmd)).stopped);
+  assert.equal((await device({op:'hello'})).idle,true);
+});
+for(const why of ['deadline','credential','logout','pause','unlink']){
+  test('V2 invalidation before send: '+why,async t=>{
+    const {f,auth,key,session,approve,device}=await setup(t);
+    await approve();
+    const job=await device({op:'hello'});
+    if(why==='deadline')f.advance(601);
+    if(why==='credential')auth.revokeCredential({tenant:'first',owner:'ann',id:key.id});
+    if(why==='logout')auth.logout(session);
+    if(why==='pause')f.act('sync_toggle',{link_id:f.list().links.find(x=>x.provider==='gemini-web').link_id,paused:true});
+    if(why==='unlink')f.act('unlink',{after:0,link_id:f.list().links.find(x=>x.provider==='gemini-web').link_id});
+    assert.equal((await device({...job,op:'claim'})).status,403);
+  });
+}
+test('V2 accepts exact room receipts, rejects changed reload and coalesces a panel capture',async t=>{
+  const {f,approve,device}=await setup(t);
+  await approve();
+  const job=await device({op:'hello'});
+  await device({...job,op:'claim'});
+  const row=f.store.db.prepare("SELECT * FROM agent_web_links WHERE provider='chatgpt-web'").get();
+  const qhash=sha('question'),ahash=sha('answer');
+  f.links.live.record(f.actor,row,'capture','webturn-'+qhash,'[ChatGPT · 리안 패널 · 사용자 질문]\n'+job.text,'web:chatgpt-web');
+  const report={...job,question:job.text,answer:job.marker+'-OK',qhash,ahash};
+  assert.equal((await device({...report,op:'capture',answer:'wrong'})).status,403);
+  assert.equal((await device({...report,op:'capture'})).state,'verify');
+  assert.equal((await device({...report,op:'capture'})).status,403);
+  assert.equal(f.list().head,2);
+  assert.equal((await device({...report,op:'verified',answer:'changed'})).status,403);
+  assert.equal((await device({...report,op:'verified'})).state,'ready');
+  assert.equal((await device({op:'hello'})).url,claude);
+});
+
+
+// The browser renderer, draft functions, HTTP APIs, WebAuthn verification and DB are real.
+// Network is intercepted. Provider pages and the extension transport are local doubles.
+const chromiumPath=process.env.CHROMIUM_PATH;
+test('Three sites, two peer replies into ChatGPT, 8 distinct receipts and 4 persistent reloads',{skip:!chromiumPath},async t=>{
+  const {chromium}=createRequire(import.meta.url)('playwright');
+  const {f,owner,device,approve}=await setup(t);
+  await approve();
+  const browser=await chromium.launch({executablePath:chromiumPath,headless:true,args:['--disable-background-networking']});
+  t.after(()=>browser.close());
+  const ctx=await browser.newContext({serviceWorkers:'block'});
+  const page=await ctx.newPage();
+  const sources=[chat,claude,gem];
+  const clicks=[],reloads=[];
+  const form=[
+    '<textarea id="prompt-textarea"></textarea><button type="button" data-testid="send-button">Send</button>',
+    '<div class="ProseMirror" role="textbox" contenteditable="true"></div><button type="button" aria-label="Send message">Send</button>',
+    '<rich-textarea><div class="ql-editor" contenteditable="true" role="textbox"></div></rich-textarea><button type="button" class="send-button">Send</button>'
+  ];
+  await page.route('**/*',route=>{
+    const i=sources.indexOf(route.request().url());
+    if(i<0)return route.abort();
+    return route.fulfill({contentType:'text/html',body:'<main></main><aside>OUTSIDE</aside><form>'+form[i]+'</form>'});
+  });
+  const init=async i=>page.evaluate(i=>{
+    const el=document.querySelector('textarea,[contenteditable=true]');
+    function append(role,text){
+      const tag=i===2?(role==='user'?'user-query':'model-response'):'div';
+      const n=document.createElement(tag);
+      if(i===0)n.dataset.messageAuthorRole=role;
+      if(i===1)n.dataset.testid=role==='user'?'user-message':'assistant-message';
+      n.textContent=text;document.querySelector('main').append(n);
+    }
+    const history=JSON.parse(localStorage.getItem('history')||'null')||[['user','EXCLUDED'],['assistant','OLD']];
+    history.forEach(x=>append(...x));
+    document.querySelector('button').onclick=()=>{
+      const q=el.value||el.innerText;
+      const a=q.split(' ')[0]+'-OK';
+      if(el.matches('textarea'))el.value='';else el.textContent='';
+      history.push(['user',q],['assistant',a]);append('user',q);append('assistant',a);
+      localStorage.setItem('history',JSON.stringify(history));
+    };
+  },i);
+  const io={
+    async open(url){await page.goto(url);await init(sources.indexOf(url));return {href:url};},
+    async inject(tab,fn,args){
+      const result=await page.evaluate('('+String(fn)+')(...'+JSON.stringify(args)+')');
+      if(fn.name==='sendGate'&&args[3]&&result)clicks.push(args[2]);
+      return result;
+    },
+    async reload(tab){await page.reload();await init(sources.indexOf(tab.href));reloads.push(tab.href);}
+  };
+  const api=async x=>{
+    const y=await device(x);
+    assert.equal(y.status,200,y.error);
+    return y;
+  };
+  assert.equal(await cycle({io,api,sleep:()=>Promise.resolve()}),'complete');
+  assert.deepEqual(reloads,[chat,claude,gem,chat]);
+  assert.equal(clicks.length,4);
+  assert.ok(clicks[3].includes(clicks[1].split(' ')[0]+'-OK')&&clicks[3].includes(clicks[2].split(' ')[0]+'-OK'));
+  assert.equal(f.list().head,8);
+  const [job]=(await owner('list')).jobs;
+  assert.equal(job.state,'complete');
+  const query=project=>callRoomTool({rooms:f.rooms,actor:f.actor,scopedProjectId:project,name:'rian_v2_room_status',args:{room_id:f.room}});
+  const report=(await query('project-a')).chrome_cycle;
+  assert.equal(report.execution_path,'web_live');
+  assert.equal(report.verified_steps,4);
+  assert.doesNotMatch(JSON.stringify(report),/https|profile|answer_id/);
+  await assert.rejects(query('project-b'),/ROOM_NOT_FOUND/);
+  assert.deepEqual(job.receipts.map(r=>[r.question,r.answer,r.verified]),[[1,2,true],[3,4,true],[5,6,true],[7,8,true]]);
+  assert.equal(await cycle({io,api}),'idle');
+  assert.equal(clicks.length,4);
+  assert.ok(f.rooms.getRoom(f.actor,f.room).messages.every(x=>!/EXCLUDED|OUTSIDE|OLD/.test(x.body)));
+});
+test('Chrome rejects duplicate tabs, stale documents, and unapproved page changes',async()=>{
+  const tab={active:true,incognito:false,url:chat,id:1,status:'complete'};
+  const io=chromeIO({query:async()=>[tab,tab],get:async()=>tab},{});
+  await assert.rejects(io.open(chat),/TAB/);
+  await assert.rejects(io.inject({id:1,href:claude},()=>{},[]),/TAB/);
+  const other=chromeIO({get:async()=>tab},{executeScript:async()=>[{documentId:'other'}]});
+  await assert.rejects(other.inject({id:1,href:chat,document:'abc'},()=>{},[]),/TAB/);
+});
+
+test('V2 permission center on a phone viewport displays exact targets and approves and revokes a single run',{skip:!chromiumPath,timeout:18000},async t=>{
+  const {chromium}=createRequire(import.meta.url)('playwright');
+  const {f,key,session,device}=await setup(t);
+  const browser=await chromium.launch({executablePath:chromiumPath,headless:true,args:['--disable-background-networking']});
+  t.after(()=>browser.close());
+  const page=await browser.newPage({serviceWorkers:'block',viewport:{width:390,height:850}});
+  const errors=[];
+  page.on('pageerror',e=>errors.push(e.message));
+  page.setDefaultTimeout(4000);
+  await page.exposeFunction('testSign',challenge=>key.assertion(challenge,1));
+  await page.route('**/*',async route=>{
+    const req=route.request(),url=new URL(req.url());
+    if(url.origin!==f.origin)return route.abort();
+    if(url.pathname==='/v2/permissions/vendor.js')return route.fulfill({contentType:'text/javascript',
+      body:'window.SimpleWebAuthnBrowser={browserSupportsWebAuthn:()=>true,startAuthentication:({optionsJSON})=>window.testSign(optionsJSON.challenge)};'});
+    const res=await fetch(f.base+url.pathname+url.search,{method:req.method(),redirect:'manual',
+      headers:{cookie:'__Host-rian_owner='+session.token,origin:f.origin,'content-type':'application/json'},body:req.postData()||undefined});
+    return route.fulfill({status:res.status,contentType:res.headers.get('content-type'),
+      headers:{'content-security-policy':res.headers.get('content-security-policy')||''},body:await res.text()});
+  });
+  await page.goto(f.origin+'/v2/permissions');
+  try{
+    await page.selectOption('#chrome-device',{index:1});
+    await page.selectOption('#chrome-room',f.room);
+    assert.ok((await page.innerText('#chrome-targets')).includes(chat));
+    assert.ok((await page.innerText('#chrome-targets')).includes(claude));
+    assert.ok((await page.innerText('#chrome-targets')).includes(gem));
+    await page.click('#chrome-approve');
+    await page.waitForSelector('#chrome-jobs button');
+    assert.equal((await device({op:'hello'})).state,'ready');
+    await page.click('#chrome-jobs button');
+    await page.waitForFunction(()=>!document.querySelector('#chrome-jobs button'));
+    assert.ok((await device({op:'hello'})).idle);
+    assert.deepEqual(errors,[]);
+    assert.ok(await page.locator('#chrome-control').evaluate(el=>el.scrollWidth<=el.clientWidth));
+  }catch(e){throw Error(e.message+' '+errors.join(',')+' '+(await page.innerText('body')).slice(0,580));}
+});
+
+test('No click on attachment, changed draft, dialog, duplicated button, wrong URL; reload never discards a draft',{skip:!chromiumPath},async t=>{
+  const {sendGate,safeToReload}=await import('./web-chat-extension/cycle.js');
+  const {chromium}=createRequire(import.meta.url)('playwright');
+  const browser=await chromium.launch({executablePath:chromiumPath,headless:true,args:['--disable-background-networking']});
+  t.after(()=>browser.close());
+  const page=await browser.newPage();
+  await page.route('**/*',r=>r.fulfill({contentType:'text/html',body:'<form><textarea id="prompt-textarea">exact</textarea><button type="button" data-testid="send-button">Send</button></form>'}));
+  await page.goto(chat);
+  await page.focus('textarea');
+  await page.evaluate(()=>{window.clicks=0; document.querySelector('button').onclick=()=>window.clicks++;});
+  const gate=(url=chat,text='exact',send=true)=>page.evaluate('('+String(sendGate)+')(...'+JSON.stringify([url,'chatgpt-web',text,send])+')');
+  assert.equal(await gate(chat,'exact',false),true);
+  assert.equal(await gate(claude),false);
+  assert.equal(await gate(chat,'wrong'),false);
+  for(const tag of ['<div class="attachment-preview">attached</div>','<div role="dialog">check</div>','<button data-testid="send-button">Send</button>']){
+    await page.evaluate(tag=>document.querySelector('form').insertAdjacentHTML('beforeend',tag),tag);
+    assert.equal(await gate(),false);
+    await page.evaluate(()=>document.querySelector('form').lastChild.remove());
+  }
+  assert.equal(await page.evaluate(safeToReload,chat),false);
+  assert.equal(await page.evaluate(()=>window.clicks),0);
+});
+
+test('Custom approval sends only its current peer answers into the final message and never the existing room history',async t=>{
+  const {f,cmd,device,approve}=await setup(t);
+  f.post('EXCLUDED-HISTORY');
+  const prompt='색상 두 가지를 비교해 줘.';
+  await approve({...cmd,prompt});
+  const raw=f.store.db.prepare('SELECT cipher FROM chrome_cycles_v1').get();
+  assert.equal(Buffer.from(raw.cipher).includes(Buffer.from(prompt)),false);
+  for(let i=0;i<4;i++){
+    const j=await device({op:'hello'});
+    assert.equal(j.step,i);
+    assert.ok(j.text.includes(prompt));
+    assert.doesNotMatch(j.text,/EXCLUDED-HISTORY|SAMPLE-0/);
+    if(i===3){
+      assert.match(j.text,/SAMPLE-1/);
+      assert.match(j.text,/SAMPLE-2/);
+    }else assert.doesNotMatch(j.text,/SAMPLE/);
+    const r={id:j.id,step:i,url:j.url};
+    assert.equal((await device({...r,op:'claim',text:j.text})).state,'sending');
+    const data={...r,question:j.text,answer:'SAMPLE-'+i};
+    assert.equal((await device({...data,op:'capture',qhash:sha('q'+i),ahash:sha('a'+i)})).state,'verify');
+    assert.equal((await device({...data,op:'verified'})).step,i+1);
+  }
+  assert.equal((await device({op:'hello'})).idle,true);
+  assert.equal(f.list().head,9);
+});

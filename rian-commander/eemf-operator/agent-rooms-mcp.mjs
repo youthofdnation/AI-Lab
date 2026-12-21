@@ -418,6 +418,10 @@ export async function callRoomTool({
   if (name === 'rian_v2_room_status') {
     const projectId = resolveProjectId(scopedProjectId, args.project_id);
     const bridges = rooms.listBridgeWorkers(actor);
+    const summarize=room=>({
+      ...summarizeRoomForMcp(room,{bridges,publicOrigin}),
+      chrome_cycle:rooms.chromeReceipts?.(actor,room.room_id,room.project_id)??null
+    });
     if (args.room_id) {
       let room = readRoom(args.room_id, {includeArtifactContent: args.include_artifact_content === true});
       assertRoomScope(room, scopedProjectId);
@@ -425,7 +429,7 @@ export async function callRoomTool({
         await waitForTaskUpdate(rooms, actor, room.room_id, args.task_id || null, args.wait_seconds);
         room = readRoom(args.room_id, {includeArtifactContent: args.include_artifact_content === true});
       }
-      return summarizeRoomForMcp(room, {bridges, publicOrigin});
+      return summarize(room);
     }
     const list = rooms.listRooms(actor, {projectId});
     if (args.task_id && list.length > 1) throw Error('ROOM_SELECTION_REQUIRED');
@@ -434,10 +438,7 @@ export async function callRoomTool({
       if (args.wait_seconds) {
         await waitForTaskUpdate(rooms, actor, list[0].room_id, args.task_id || null, args.wait_seconds);
       }
-      latest = summarizeRoomForMcp(
-        readRoom(list[0].room_id, {includeArtifactContent: args.include_artifact_content === true}),
-        {bridges, publicOrigin},
-      );
+      latest = summarize(readRoom(list[0].room_id, {includeArtifactContent: args.include_artifact_content === true}));
     }
     return {
       project_id: projectId,

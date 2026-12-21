@@ -1,14 +1,16 @@
 {
   "manifest_version": 3,
   "name": "RIAN 웹 대화 통합 및 교차검토",
-  "version": "0.3.1",
-  "description": "선택한 대화의 새 글을 수집하고 검토 요청을 입력창에 넣습니다. 수집은 직접 시작하고 사이트 전송은 사용자가 확인합니다.",
+  "version": "0.4.0",
+  "description": "V2 권한센터에서 PC, 작업방 및 대화를 승인하면 3사 검토와 최종 통합을 실행하고 다시 열어 확인합니다.",
   "minimum_chrome_version": "116",
   "permissions": [
     "activeTab",
     "scripting",
     "storage",
-    "sidePanel"
+    "sidePanel",
+    "nativeMessaging",
+    "alarms"
   ],
   "action": {
     "default_title": "RIAN 웹 대화 통합",
@@ -16,5 +18,14 @@
   },
   "host_permissions": [
     "https://rian-memory-lab-staging.up.railway.app/*"
-  ]
+  ],
+  "optional_host_permissions": [
+    "https://chatgpt.com/*",
+    "https://claude.ai/*",
+    "https://gemini.google.com/*"
+  ],
+  "background": {
+    "service_worker": "controller.js",
+    "type": "module"
+  }
 }

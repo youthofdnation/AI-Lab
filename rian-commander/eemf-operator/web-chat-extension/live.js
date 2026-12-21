@@ -30,6 +30,19 @@ let echoedDraft = '';
 let latestManual = '';
 let serverPaused = false;
 let lastTitle = '';
+let retryDraft = null;
+let mismatchCount = 0;
+let inserting = false;
+function clearRetry(){
+  retryDraft=null;
+  $('retry-actions').hidden=true;
+}
+$('discard-retry').onclick=()=>{clearRetry();$('result').textContent='입력을 취소했습니다.';};
+$('retry-draft').onclick=()=>{
+  if(retryDraft && retryDraft.epoch===generation && retryDraft.stream===session?.stream)
+    insertIntoActiveChat(null,retryDraft);
+  else clearRetry();
+};
 
 function note(msg, error = false) {
   $('status').textContent = msg;
@@ -38,11 +51,17 @@ function note(msg, error = false) {
 
 function clearUi() {
   ++generation;
+  clearRetry();
+  mismatchCount=0;
   clearTimeout(timer);
   session = null;
   pending = null;
   checkpoint = null;
   autoSync = serverPaused = paused = false;
+  $('consent').hidden=true;
+  $('autosync').checked=$('autosync').disabled=false;
+  $('begin').disabled=false;
+  $('destination').textContent='';
   latestManual = candidate = echoedDraft = '';
   retry = 0;
   $('pair').hidden = $('write').hidden = $('stop').hidden = $('pause').hidden = $('controls').hidden = true;
@@ -63,7 +82,7 @@ async function persistState() {
       autoSync,
       paused,
       pending,
-      revision: 31, checkpoint, latestManual, echoedDraft,
+      revision: 34, checkpoint, latestManual, echoedDraft,
       lastTitle,
     },
   });
@@ -84,12 +103,15 @@ async function pin(epoch) {
   return null;
 }
 
-async function insertIntoActiveChat(item) {
+async function insertIntoActiveChat(item, retryItem=null) {
+  if(inserting)return;
   const epoch = generation;
   const tabUrl = await pin(epoch);
-  if (!tabUrl || !session || paused || serverPaused) return;
+  if (!tabUrl || epoch!==generation || !session || paused || serverPaused || inserting) return;
+  if(retryItem && (retryItem!==retryDraft || retryItem.stream!==session.stream || retryItem.epoch!==epoch))return;
+  clearRetry();
   const mode = $('relay-mode')?.value || 'independent_3';
-  const draftText = item.origin==='directive' ? item.body : buildWebRelayDraft({
+  const draftText = retryItem ? retryItem.text : item.origin==='directive' ? item.body : buildWebRelayDraft({
     mode,
     sourceText: item.body,
     sourceLabel: item.origin === 'room' ? '협업방 AI' : '다른 웹 AI',
@@ -98,11 +120,12 @@ async function insertIntoActiveChat(item) {
     $('result').textContent='검토문이 66,000자를 넘어 입력하지 않았습니다. 선택한 글 수를 줄여 주세요.';
     return;
   }
+  inserting=true;
   try {
     const [res] = await chrome.scripting.executeScript({
       target: {tabId},
       func: putDraft,
-      args: [tabUrl, session.provider, draftText],
+      args: [tabUrl, session.provider, draftText, !!retryItem],
     });
     if(epoch!==generation)return;
     const code = res?.result;
@@ -111,19 +134,31 @@ async function insertIntoActiveChat(item) {
       if(epoch!==generation)return;
       echoedDraft=hash;
       await persistState();
+      if(epoch!==generation)return;
       $('result').textContent = '입력창에 원클릭 삽입 완료 (내용 확인 후 전송 버튼 클릭)';
+    } else if (session.provider==='chatgpt-web' && ['unknown','empty','select'].includes(code)) {
+      retryDraft={text:draftText,epoch,stream:session.stream};
+      $('result').textContent='ChatGPT의 빈 메시지 입력창을 한 번 클릭한 다음 아래 버튼을 누르세요. ('+code.toUpperCase()+')';
+      $('retry-actions').hidden=false;
+    } else if (code === 'verify') {
+      $('result').textContent='입력 결과를 확인할 수 없습니다. 중복 삽입을 피하려면 초안을 먼저 확인하세요. (VERIFY)';
+    } else if (code === 'wrong') {
+      $('result').textContent='원래 연결한 대화로 돌아가세요. (URL)';
     } else if (code === 'busy') {
       $('result').textContent = '입력창에 이미 작성 중인 글이 있어 덮어쓰지 않았습니다.';
     } else if (code === 'large') {
       $('result').textContent = '입력창 길이 제한 초과: 원문을 나누어 전달하세요.';
     } else {
-      $('result').textContent = '입력창 자동 삽입 실패: 원문 복사를 이용해 주세요.';
+      $('result').textContent = '빈 채팅 입력창이 하나인지 확인하세요. ('+(code==='empty'?'EMPTY':'UNKNOWN')+')';
     }
   } catch {
-    $('result').textContent = '입력창 접근 불가: 탭이 활성화되어 있는지 확인하세요.';
+    if(epoch===generation)$('result').textContent='채팅 탭을 새로고침하고 패널을 다시 열어 주세요. (ACCESS)';
+  } finally {
+    inserting=false;
   }
 }
 
+$('relay-mode').onchange=()=>{if(retryDraft){clearRetry();$('result').textContent='전달 방식을 바꿨습니다. 보낼 글을 다시 선택하세요.';}};
 $('combine').onclick=()=>{
   const items=[...selection.values()].sort((a,b)=>a.seq-b.seq);
   if(!items.length)return;
@@ -146,6 +181,7 @@ function fill(item) {
       box.type='checkbox';
       box.setAttribute('aria-label','#'+item.seq+' 함께 넣기');
       box.onchange=()=>{
+        if(retryDraft){clearRetry();$('result').textContent='선택이 바뀌었습니다. 넣기를 다시 누르세요.';}
         if(box.checked)selection.set(item.id,item);
         else selection.delete(item.id);
         updateSelection();
@@ -174,6 +210,9 @@ async function closeSession(msg) {
 // Only advance from a verified prefix. A changed page, branch or virtualized
 // conversation needs a fresh baseline. Never infer consent to import old turns.
 async function stopCapture(reason) {
+  clearRetry();
+  mismatchCount=0;
+  $('consent').hidden=true;
   autoSync=false;
   checkpoint=null;
   candidate='';
@@ -183,11 +222,30 @@ async function stopCapture(reason) {
   await persistState();
 }
 async function snapshot(epoch,tabUrl){
-  const [res]=await chrome.scripting.executeScript({
-    target:{tabId},func:extractConversationMessages,args:[canonical(tabUrl),session.provider]
-  });
-  if(generation!==epoch || !res?.result?.ok || !res.result.turns?.length)return null;
+  let res;
+  try{
+    [res]=await chrome.scripting.executeScript({
+      target:{tabId},func:extractConversationMessages,args:[canonical(tabUrl),session.provider]
+    });
+  }catch{
+    return {ok:false,reason:'tab_access'};
+  }
+  if(generation!==epoch)return null;
+  if(!res?.result)return {ok:false,reason:'empty_result'};
   return res.result;
+}
+function blocked(snap){
+  if(snap?.reason==='claude_scope')return 'Claude 질문과 답변을 구분할 수 없어 공유하지 않았습니다. (CLAUDE_SCOPE)';
+  if(snap?.reason==='url_mismatch')return '연결한 대화와 주소가 다릅니다. 원래 대화에서 열어 주세요. (URL)';
+  if(snap?.reason==='tab_access')return '탭 접근을 확인할 수 없습니다. 이 탭에서 R → 실시간 패널 열기를 눌러 주세요. (TAB)';
+  if(!snap?.ok)return '대화 읽기 결과가 없습니다. 이 탭을 새로고침하고 R에서 다시 열어 주세요. (READ)';
+  if(snap.isGenerating)return '답변 생성 신호가 남아 있습니다. 답변이 끝나면 다시 시도해 주세요. (STREAM)';
+  if(snap.reason?.startsWith('work_') && !snap.turns?.length){
+    const n='질문 후보 '+snap.questions+' · 답변 후보 '+snap.answers;
+    return '대화 범위를 확인하지 못해 공유하지 않았습니다. '+n+' ('+snap.reason.toUpperCase()+')';
+  }
+  if(!snap.turns?.length)return '질문과 답변 본문을 찾지 못했습니다. 대화가 보이면 이 코드를 알려 주세요. (TEXT '+(snap.authors??0)+'/'+(snap.wrappers??0)+')';
+  return '';
 }
 async function marker(turns,count){
   return {count, hash:await fingerprint([target,turns.slice(0,count)])};
@@ -196,9 +254,16 @@ async function harvestCompletedTurns(epoch,tabUrl,manual=false) {
   if(!session || paused || serverPaused || pending || (!autoSync && !manual))return false;
   const snap=await snapshot(epoch,tabUrl);
   if(epoch!==generation)return false;
-  if(!snap || snap.isGenerating){
+  const reason=blocked(snap);
+  if(reason){
     candidate='';
-    if(manual)$('result').textContent='완료된 대화를 확인한 뒤 다시 시도하세요.';
+    if(manual)$('result').textContent=reason;
+    else if(!snap?.isGenerating){
+      // Give an unmounted conversation a short time to render. Never publish
+      // from an empty/changed prefix or reset the baseline automatically.
+      if(session.provider==='claude-web' && snap?.ok && !snap.turns?.length && ++mismatchCount<3)return false;
+      await stopCapture(reason);
+    }
     return false;
   }
   const turns=snap.turns;
@@ -207,9 +272,12 @@ async function harvestCompletedTurns(epoch,tabUrl,manual=false) {
     const valid=at>0 && at<=turns.length && (await marker(turns,at)).hash===checkpoint?.hash;
     if(generation!==epoch || !autoSync)return false;
     if(!valid){
+      candidate='';
+      if(session.provider==='claude-web' && ++mismatchCount<3)return false;
       await stopCapture('앞선 기록이 달라져 수집을 멈췄습니다. 대화를 확인한 뒤 다시 켜세요.');
       return false;
     }
+    mismatchCount=0;
     if(at===turns.length){candidate='';return false;}
   }
   const turn=turns[at];
@@ -222,7 +290,11 @@ async function harvestCompletedTurns(epoch,tabUrl,manual=false) {
   if(epoch!==generation || pending || paused || serverPaused)return false;
   if(!manual){
     if(!autoSync)return false;
-    if(candidate!==next.hash){candidate=next.hash;return false;}
+    // In Work mode wait for the entire question/answer pair to stabilize.
+    const stable=snap.layout==='work' && turn.role==='user'
+      ? (await marker(turns,at+2)).hash+'-q' : next.hash;
+    if(epoch!==generation || !autoSync || pending || paused || serverPaused)return false;
+    if(candidate!==stable){candidate=stable;return false;}
     candidate='';
     if(turn.role==='user' && hash===echoedDraft){
       echoedDraft='';
@@ -252,6 +324,7 @@ async function poll(epoch) {
     const state = await exchange(s, 'sync_state');
     if (generation !== epoch) return;
     serverPaused=state.sync_paused || ['PAUSED','STOPPED'].includes(state.room_state);
+    if(serverPaused)clearRetry();
     if((serverPaused || !state.auto_sync) && autoSync){
       await stopCapture('서버에서 수집을 중지했습니다. 재개 후 새 글만 수집하려면 다시 켜세요.');
     }
@@ -276,7 +349,7 @@ async function poll(epoch) {
       }
       pending=null;
       if(!item.role)$('body').value='';
-      $('result').textContent=(saved.duplicate?'중복 방지됨 · ':'')+'#'+saved.seq+' 협업방 저장 완료';
+      if(!retryDraft)$('result').textContent=(saved.duplicate?'중복 방지됨 · ':'')+'#'+saved.seq+' 협업방 저장 완료';
       await persistState();
     }
     if(epoch!==generation)return;
@@ -319,11 +392,14 @@ function show(saved) {
   session = saved.session || saved;
   // Rehydrate the view from the session boundary without persisting a plaintext feed.
   cursor = session.started;
-  checkpoint=saved.revision===31?saved.checkpoint:null;
+  // 0.4.0 changes the Claude content boundary. Do not reuse an old
+  // Claude fingerprint or silently publish an old automatic capture.
+  const compatible=saved.revision===34 || (saved.revision===33 && session.provider!=='claude-web');
+  checkpoint=compatible?saved.checkpoint:null;
   autoSync=!!checkpoint && saved.autoSync===true;
   paused = saved.paused === true;
-  pending=saved.revision===31?saved.pending||null:null;
-  if(saved.revision!==31 && saved.pending)$('result').textContent='이전 버전의 대기 글은 보내지 않았습니다. 원문을 확인하세요.';
+  pending=(compatible || (saved.revision===33 && saved.pending?.auto===false)) ? saved.pending||null : null;
+  if(!compatible && (saved.pending?.auto || saved.autoSync))$('result').textContent='이전 버전의 글은 보내지 않았습니다. 대화를 확인한 뒤 새 글 수집을 켜세요.';
   latestManual=saved.latestManual||'';
   echoedDraft=saved.echoedDraft||'';
   lastTitle = saved.lastTitle || '';
@@ -361,7 +437,7 @@ $('pair').onsubmit = async e => {
   try {
     const s = await pair(code, 'panel', target);
     if (generation !== epoch) return;
-    const saved = {session: s, revision:31, cursor:s.started, autoSync:false, paused:false, pending:null, lastTitle: ''};
+    const saved = {session: s, revision:34, cursor:s.started, autoSync:false, paused:false, pending:null, lastTitle: ''};
     await storage.set({[sessionKey]: saved});
     if (generation === epoch) show(saved);
   } catch {
@@ -372,6 +448,33 @@ $('pair').onsubmit = async e => {
 };
 
 $('autosync').onchange=async()=>{
+  clearRetry();
+  if(!session)return;
+  if($('autosync').checked){
+    $('destination').textContent=session.project_id+' · '+session.room;
+    $('result').textContent='';
+    $('consent').hidden=false;
+    $('begin').focus();
+    return;
+  }
+  $('consent').hidden=true;
+  if(!autoSync){
+    $('result').textContent='수집을 취소했습니다.';
+    return;
+  }
+  clearTimeout(timer);
+  const epoch=++generation;
+  try{await stopCapture('수집을 껐습니다.');}
+  finally{if(epoch===generation && session)poll(epoch);}
+};
+$('cancel').onclick=()=>{
+  $('consent').hidden=true;
+  $('autosync').checked=false;
+  $('result').textContent='수집을 취소했습니다.';
+};
+$('begin').onclick=async()=>{
+  if(!session || $('consent').hidden || !$('autosync').checked || autoSync)return;
+  $('consent').hidden=true;
   const epoch=++generation;
   clearTimeout(timer);
   const box=$('autosync');
@@ -381,20 +484,23 @@ $('autosync').onchange=async()=>{
     const tabUrl=await pin(epoch);
     if(!tabUrl || !session)return;
     if(paused || serverPaused || pending)return await stopCapture('일시정지 또는 대기 중인 공유를 먼저 확인하세요.');
+    $('result').textContent='대화 본문을 확인하고 있습니다.';
     const snap=await snapshot(epoch,tabUrl);
     if(epoch!==generation)return;
-    if(!snap || snap.isGenerating)return await stopCapture('대화가 완전히 표시되고 답변이 끝난 뒤 다시 켜세요.');
+    const reason=blocked(snap);
+    if(reason)return await stopCapture(reason);
     const base=await marker(snap.turns,snap.turns.length);
-    if(epoch!==generation)return;
-    if(!confirm(session.project_id+' · '+session.room+'\n현재까지의 대화는 제외합니다. 이후 새 질문과 답변, 대화 제목, 첨부 이름을 이 작업방과 연결된 패널에 공유할까요?'))return await stopCapture('수집을 취소했습니다.');
+    if(epoch!==generation || !await pin(epoch))return;
     checkpoint=base;
     autoSync=true;
-    $('result').textContent='기존 글은 제외했습니다. 지금부터 새 글만 수집합니다.';
+    const detail=snap.layout==='work'?'질문 '+(base.count/2)+'건 · 답변 '+(base.count/2)+'건 확인. ':'';
+    $('result').textContent=detail+'기존 글 '+base.count+'건은 제외했습니다. 지금부터 새 글만 수집합니다.';
     await persistState();
   }catch{
     if(epoch===generation)await stopCapture('수집을 시작할 수 없습니다. 대화를 확인하세요.');
   }finally{
     box.disabled=false;
+    if(epoch===generation)box.checked=autoSync;
     if(epoch===generation && session)poll(epoch);
   }
 };
@@ -402,6 +508,7 @@ $('autosync').onchange=async()=>{
 $('pause').onclick=async()=>{
   const epoch=++generation;
   clearTimeout(timer);
+  clearRetry();
   paused=!paused;
   $('pause').textContent=paused?'재개':'일시정지';
   if(paused && autoSync)await stopCapture('수집을 멈췄습니다. 재개 후 직접 켜세요.');
@@ -410,6 +517,7 @@ $('pause').onclick=async()=>{
 };
 
 $('collect-now').onclick=async()=>{
+  clearRetry();
   const epoch=++generation;
   clearTimeout(timer);
   try{
@@ -424,6 +532,7 @@ $('write').onsubmit = async e => {
   e.preventDefault();
   const body = $('body').value.trim();
   if (!session || !body || pending || paused || serverPaused) return;
+  clearRetry();
   pending = {event_id: crypto.randomUUID(), body, auto: false};
   await persistState();
   $('send').disabled = $('body').readOnly = true;

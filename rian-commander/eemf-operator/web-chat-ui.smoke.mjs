@@ -397,6 +397,7 @@ test('Web Hub queues an insertable directive in the selected panel. Opt-in exclu
   assert.match(await panel.evaluate(()=>window.draft),/HUB-MARKER/);
   assert.equal((await panel.evaluate(()=>window.draft)).match(/RIAN /g).length,1);
   await panel.check('#autosync');
+  await panel.click('#begin');
   await panel.waitForFunction(()=>document.querySelector('#result').textContent.includes('기존 글'));
   await panel.evaluate(()=>window.turns.push({role:'user',text:window.draft},
     {role:'assistant',text:'반복'},{role:'assistant',text:'반복'}));
@@ -440,5 +441,303 @@ test('Three website fixtures extract more than 20 turns without dropping a long 
     assert.equal(result.turns.length,28);
     assert.equal(result.turns.at(-1).text,last);
   }
+  assert.deepEqual(errors,[]);
+});
+
+test('ChatGPT section and accessible headings retain only named messages, ignore other UI and deduplicate nested author nodes',async t=>{
+  const {p,errors}=await setup(t);
+  await p.goto(chat);
+  const read=()=>p.evaluate('('+extension.extractConversationMessages.toString()+')(...'+JSON.stringify([chat,'chatgpt-web'])+')');
+  await p.setContent(`<main>
+    <nav><div data-message-author-role="user">HIDE</div></nav>
+    <aside><article data-turn="assistant"><p class="markdown">HIDE</p></article></aside>
+    <form><section data-turn="user"><p class="whitespace-pre-wrap">DRAFT</p></section></form>
+    <section data-turn="user" data-testid="conversation-turn-1"><div class="whitespace-pre-wrap">테스트</div></section>
+    <section data-turn="assistant" data-testid="conversation-turn-2"><div class="markdown">검증용 예시</div><button>복사</button></section>
+    <article data-testid="conversation-turn-3"><h5 class="sr-only">나의 말:</h5><div class="user-message-bubble-color"><p class="whitespace-pre-wrap">질문 2</p></div></article>
+    <article data-testid="conversation-turn-4"><h6 class="sr-only">ChatGPT said:</h6><div class="markdown">답변 2</div></article>
+    <article data-turn="assistant"><div data-message-author-role="assistant"><div class="markdown">한 번만</div></div></article>
+    <article data-turn="assistant"><div data-message-author-role="tool"><div class="markdown">HIDE</div></div></article>
+    <section data-turn="user"><button>NOT A MESSAGE</button></section>
+    <section data-testid="conversation-turn-7"><div class="markdown">NO ROLE</div></section>
+    <div aria-hidden="true"><button data-testid="stop-button">hidden</button></div>
+  </main>`);
+  const initial=await read();
+  assert.equal(initial.isGenerating,false);
+  assert.deepEqual(initial.turns.map(t=>[t.role,t.text]),[['user','테스트'],['assistant','검증용 예시'],['user','질문 2'],['assistant','답변 2'],['assistant','한 번만']]);
+  await p.evaluate(()=>document.querySelector('[aria-hidden]').removeAttribute('aria-hidden'));
+  assert.equal((await read()).isGenerating,true);
+  await p.setContent('<main><div class="markdown">text only</div></main>');
+  assert.equal((await read()).count,0);
+  assert.deepEqual(errors,[]);
+});
+
+test('Panel separates STREAM, TEXT, TAB, URL and READ, requires consent, captures new ChatGPT exchange once and refuses stale context', {timeout:25000},async t=>{
+  const {f,p,ctx,errors}=await setup(t);
+  const provider='chatgpt-web';
+  const link=f.act('bind',{provider,url:chat,start_after:0}).links[0];
+  const {code}=f.act('live_start',{provider,link_id:link.link_id,mode:'panel',scope:'shared',confirm:true});
+  await p.goto(chat);
+  await p.setContent('<main><section data-turn="user"><div class="whitespace-pre-wrap">OLD USER</div></section><section data-turn="assistant"><div class="markdown">OLD ANSWER</div></section></main>');
+  const panel=await ctx.newPage();
+  await panel.setViewportSize({width:345,height:660});
+  await panel.exposeFunction('extractFromFixture',async args=>p.evaluate('('+extension.extractConversationMessages.toString()+')(...'+JSON.stringify(args)+')'));
+  await panel.addInitScript(url=>{
+    const tab={url,id:17,active:true};
+    window.chrome ||= {};
+    window.chrome.tabs={get:async()=>tab,onActivated:{addListener(){}},onUpdated:{addListener(){}}};
+    window.chrome.storage={local:{get:async()=>({}),set:async()=>{},remove:async()=>{}}};
+    const timeout=window.setTimeout.bind(window);
+    window.setTimeout=(fn,n,...a)=>timeout(fn,n===1800?95:n,...a);
+    window.chrome.scripting={executeScript:async({args})=>{
+      if(window.failure==='TAB')throw Error('tab access');
+      if(window.failure==='TEXT')return [{result:{ok:true,turns:[]}}];
+      if(window.failure==='READ')return [{}];
+      if(window.failure==='STREAM')return [{result:{ok:true,isGenerating:true,turns:[{role:'assistant',text:'PARTIAL'}]}}];
+      if(window.failure==='URL')args[0]=url+'other';
+      return [{result:await window.extractFromFixture(args)}];
+    }};
+  },chat);
+  await panel.goto(popupHost+'/live.html?tab=17&target='+await extension.fingerprint([chat]));
+  await panel.fill('#code',code);
+  await panel.click('#pair button');
+  await panel.waitForSelector('#body');
+  await panel.check('#autosync');
+  await panel.waitForSelector('#consent');
+  await panel.click('#cancel');
+  assert.equal(await panel.isChecked('#autosync'),false);
+  for(const reason of ['TAB','TEXT','STREAM','READ','URL']){
+    await panel.evaluate(r=>window.failure=r,reason);
+    await panel.check('#autosync');
+    await panel.click('#begin');
+    await panel.waitForFunction(r=>document.querySelector('#result').textContent.includes('('+r),reason);
+    assert.equal(await panel.isChecked('#autosync'),false);
+    assert.equal(f.list().head,0);
+  }
+  await panel.evaluate(()=>window.failure='');
+  await panel.check('#autosync');
+  await panel.click('#begin');
+  await panel.waitForFunction(()=>document.querySelector('#status').textContent.includes('자동 수집 ON'));
+  assert.match(await panel.innerText('#result'),/기존 글 2건/);
+  await p.evaluate(()=>document.querySelector('main').insertAdjacentHTML('beforeend','<section data-turn="user"><div class="whitespace-pre-wrap">NEW QUESTION</div></section><section data-turn="assistant"><div class="markdown">PARTIAL</div></section><button data-testid="stop-button">stop</button>'));
+  await panel.waitForTimeout(410);
+  assert.equal(f.list().head,0);
+  await p.evaluate(()=>{document.querySelector('button').remove();document.querySelector('section:last-child .markdown').textContent='NEW ANSWER';});
+  await panel.waitForFunction(()=>document.querySelectorAll('#feed article.own').length===2);
+  await panel.waitForTimeout(320);
+  assert.equal(f.list().head,2);
+  assert.match(await panel.innerText('#feed'),/NEW QUESTION/);
+  assert.match(await panel.innerText('#feed'),/NEW ANSWER/);
+  assert.doesNotMatch(await panel.innerText('#feed'),/OLD|PARTIAL/);
+  await p.evaluate(()=>document.querySelector('.markdown').textContent='changed history');
+  await panel.waitForFunction(()=>!document.querySelector('#autosync').checked);
+  assert.equal(f.list().head,2);
+  assert.deepEqual(errors,[]);
+});
+
+test('Work screen: bubble and prose without role attributes, nested Markdown, duplicate content and excluded panels',async t=>{
+  const {p,errors}=await setup(t);
+  await p.goto(chat);
+  const read=()=>p.evaluate('('+extension.extractConversationMessages.toString()+')(...'+JSON.stringify([chat,'chatgpt-web'])+')');
+  const q='<div class="text-size-chat leading-relaxed"><div><div><div class="sKoZIQBg text-size-chat whitespace-pre-wrap">검증을 요청합니다</div></div></div></div>';
+  const a='<p class="kKhblo6Y markdown-prose-text">검증용 예시</p>';
+  const pair='<article>'+q+'<div>'+a+'<button>copy</button></div></article>';
+  await p.setContent('<nav>'+pair+'</nav><main><div hidden>'+pair+'</div>'+pair+
+    '<article>'+q+'<section data-markdown-text-style="assistant-message">'+a+'<p class="markdown-prose-text">둘째 문단</p><button>NO</button><span hidden>NO</span>'+
+    '<table><tr><th>항목</th></tr><tr><td>22</td></tr></table><pre><code>OK</code></pre></section></article>'+
+    '<form>'+pair+'</form><div contenteditable="true">'+pair+'</div></main><aside>'+pair+'</aside>');
+  const r=await read();
+  assert.equal(r.layout,'work');
+  assert.equal(r.count,4);
+  assert.deepEqual(r.turns.map(t=>t.role),['user','assistant','user','assistant']);
+  assert.deepEqual(r.turns.slice(0,3).map(t=>t.text),['검증을 요청합니다','검증용 예시','검증을 요청합니다']);
+  assert.match(r.turns[3].text,/검증용 예시[\s\S]*둘째 문단[\s\S]*\| 22 \|[\s\S]*OK/);
+  assert.doesNotMatch(JSON.stringify(r.turns),/copy|NO/);
+  await p.setContent('<main>'+q+'<div>'+a+a+'</div></main>');
+  assert.equal((await read()).turns[1].text,'검증용 예시\n\n검증용 예시');
+  await p.setContent('<main>'+q+'</main><aside>'+a+'</aside>');
+  assert.equal((await read()).count,0);
+  await p.setContent('<main>'+q+'</main><main>'+a+'</main>');
+  assert.equal((await read()).count,0);
+  await p.setContent('<main>'+pair+q+'</main>');
+  assert.equal((await read()).isGenerating,true);
+  await p.setContent('<main>'+q+q+a+'</main>');
+  assert.equal((await read()).reason,'work_gap');
+  assert.deepEqual(errors,[]);
+});
+
+test('Work capture preserves manual opt-in from v0.3.2, ignores history, saves exactly one new pair after streaming, rejects SPA mismatch', {timeout:20000},async t=>{
+  const {f,p,ctx,errors}=await setup(t);
+  const provider='chatgpt-web';
+  const link=f.act('bind',{provider,url:chat,start_after:0}).links[0];
+  const {code}=f.act('live_start',{provider,link_id:link.link_id,mode:'panel',scope:'shared',confirm:true});
+  const {pair}=await import('./web-chat-extension/live-api.mjs');
+  const target=await extension.fingerprint([chat]);
+  const session=await pair(code,'panel',target,f.base);
+  const panel=await ctx.newPage();
+  await p.goto(chat);
+  await p.setContent('<main><div class="text-size-chat whitespace-pre-wrap">OLD</div><section><p class="kKhblo6Y markdown-prose-text">검증용 예시</p></section></main>');
+  await panel.exposeFunction('extractInPage',async args=>p.evaluate('('+extension.extractConversationMessages.toString()+')(...'+JSON.stringify(args)+')'));
+  await panel.addInitScript(({session,url})=>{
+    const tab={url,id:17,active:true};
+    window.chrome ||= {};
+    window.chrome.tabs={get:async()=>tab,onActivated:{addListener(){}},onUpdated:{addListener(){}}};
+    window.chrome.storage={local:{get:async k=>({[k]:JSON.parse(localStorage.getItem(k))||{session,revision:32,autoSync:false}}),
+      set:async o=>Object.entries(o).forEach(([k,v])=>localStorage.setItem(k,JSON.stringify(v))),remove:async k=>localStorage.removeItem(k)}};
+    const timeout=window.setTimeout.bind(window);
+    window.setTimeout=(fn,n,...a)=>timeout(fn,n===1800?95:n,...a);
+    window.chrome.scripting={executeScript:async({args})=>[{result:await window.extractInPage(args)}]};
+  },{session,url:chat});
+  await panel.goto(popupHost+'/live.html?tab=17&target='+target);
+  await panel.waitForSelector('#body');
+  assert.equal(await panel.isChecked('#autosync'),false);
+  assert.equal(f.list().head,0);
+  await panel.check('#autosync');
+  await panel.click('#begin');
+  await panel.waitForFunction(()=>document.querySelector('#status').textContent.includes('자동 수집 ON'));
+  assert.match(await panel.innerText('#result'),/질문 1건 · 답변 1건/);
+  await p.evaluate(()=>document.querySelector('main').insertAdjacentHTML('beforeend','<div class="other text-size-chat whitespace-pre-wrap">NEW Q</div><div data-is-streaming="true"><p class="markdown-prose-text">PARTIAL</p></div>'));
+  await panel.waitForTimeout(550);
+  assert.equal(f.list().head,0);
+  await p.evaluate(()=>{const node=document.querySelector('[data-is-streaming]');node.querySelector('p').textContent='NEW A';node.removeAttribute('data-is-streaming');});
+  await panel.waitForFunction(()=>document.querySelectorAll('#feed article.own').length===2);
+  assert.match(await panel.innerText('#feed'),/NEW Q/);
+  assert.match(await panel.innerText('#feed'),/NEW A/);
+  assert.doesNotMatch(await panel.innerText('#feed'),/OLD|검증용 예시|PARTIAL/);
+  await panel.reload();
+  await panel.waitForSelector('#feed article.own');
+  await panel.waitForTimeout(410);
+  assert.equal(f.list().head,2);
+  await p.evaluate(()=>history.pushState({},'',location.pathname+'-other'));
+  await panel.waitForFunction(()=>!document.querySelector('#autosync').checked);
+  assert.equal(f.list().head,2);
+  assert.deepEqual(errors,[]);
+});
+
+const sampleClaude='https://claude.ai/chat/123456789abc';
+const qClaude=q=>'<div data-testid="user-message"><span class="sr-only">사용자 질문:</span><p>'+q+'</p></div>';
+const aClaude=(a,time)=>'<div data-is-streaming="false"><h3 class="sr-only">Claude 응답: '+a+'</h3><section><div><div class="font-claude-response"><p>'+a+'</p></div></div></section><span role="toolbar">지금'+time+'지금'+time+'</span></div>';
+const runInFixture=(page,fn,args)=>page.evaluate('('+fn.toString()+')(...'+JSON.stringify(args)+')');
+
+test('Claude body only, clock changes, accessible summary, nested nodes and distinct equal turns',async t=>{
+  const {p,errors}=await setup(t);
+  await p.goto(sampleClaude);
+  const read=()=>runInFixture(p,extension.extractConversationMessages,[sampleClaude,'claude-web']);
+  const first=qClaude('테스트')+aClaude('합성 결과 A','오후 04:21');
+  const old='<div data-is-streaming="false"><h3 class="sr-only">Claude 응답: 약속</h3><p>약속</p><time>오늘 오후 4:30</time></div>';
+  await p.setContent('<aside>'+first+'</aside><main>'+first+old+first+
+    '<div class="font-claude-response"><h3>일정</h3><p>지금 오후 04:21</p><p>지금 오후 04:21</p><pre><code>12:34</code></pre>'+
+    '<table><tr><td>1</td></tr></table><span aria-hidden="true">HIDDEN</span><button>복사</button></div></main>');
+  const result=await read();
+  assert.deepEqual(result.turns.slice(0,5).map(turn=>turn.text),['테스트','합성 결과 A','약속','테스트','합성 결과 A']);
+  assert.equal(result.count,6);
+  assert.match(result.turns.at(-1).text,/### 일정[\s\S]*지금 오후 04:21[\s\S]*지금 오후 04:21[\s\S]*12:34[\s\S]*\| 1 \|/);
+  assert.doesNotMatch(JSON.stringify(result.turns),/HIDDEN|복사|사용자 질문|Claude 응답/);
+  await p.evaluate(()=>document.querySelectorAll('time,[role=toolbar]').forEach(n=>n.textContent='오후 04:22'));
+  assert.deepEqual((await read()).turns,result.turns);
+  await p.evaluate(()=>document.querySelector('main [data-is-streaming]').dataset.isStreaming='true');
+  assert.equal((await read()).isGenerating,true);
+  await p.setContent('<main><div data-is-streaming="false">'+first+'</div></main>');
+  assert.equal((await read()).reason,'claude_scope');
+  assert.deepEqual(errors,[]);
+});
+
+test('ChatGPT Work draft, typed text, re-render, manual field selection and no implicit submit',async t=>{
+  const {p,errors}=await setup(t);
+  await p.goto(chat);
+  const text='[RIAN 테스트]\n\n---\n\n한글 메시지';
+  const put=(selected=false)=>runInFixture(p,extension.putDraft,[chat,'chatgpt-web',text,selected]);
+  for(const field of [
+      '<textarea placeholder="ChatGPT로 Work 시작"></textarea>',
+      '<div class="ProseMirror" contenteditable="true"><p><br></p></div>',
+      '<div contenteditable="plaintext-only" role="textbox"></div>',
+      '<div contenteditable="true" data-lexical-editor="true"></div>'
+  ]){
+    await p.setContent('<nav><textarea id="prompt-textarea"></textarea></nav><main><form data-type="unified-composer">'+field+
+      '<button id="test">send</button></form></main><aside><textarea id="prompt-textarea"></textarea></aside>');
+    await p.evaluate(()=>{window.sent=0;document.querySelector('form').onsubmit=e=>{e.preventDefault();window.sent++;};});
+    assert.equal(await put(),'draft',field);
+    assert.equal(await put(),'busy');
+    assert.equal(await p.evaluate(()=>window.sent),0);
+    assert.equal(await p.inputValue('aside textarea'),'');
+  }
+  await p.setContent('<main><textarea name="search"></textarea><textarea id="untagged"></textarea></main>');
+  assert.equal(await put(),'unknown');
+  await p.focus('[name=search]');
+  assert.equal(await put(true),'select');
+  await p.focus('#untagged');
+  assert.equal(await put(true),'draft');
+  assert.equal(await p.inputValue('#untagged'),text);
+  await p.setContent('<main><textarea id="prompt-textarea">기존 글</textarea></main>');
+  assert.equal(await put(),'busy');
+  assert.equal(await p.inputValue('textarea'),'기존 글');
+  await p.setContent('<main><textarea id="prompt-textarea"></textarea></main>');
+  await p.evaluate(()=>document.querySelector('textarea').oninput=e=>setTimeout(()=>{e.target.value='truncated'},10));
+  assert.equal(await put(),'verify');
+  assert.equal(await put(),'busy');
+  assert.equal(await p.inputValue('textarea'),'truncated');
+  assert.deepEqual(errors,[]);
+});
+
+test('Claude → ChatGPT panel: one new pair, stable clock on reload, selected editor, no send and real edit stops capture', {timeout:22000},async t=>{
+  const {f,ctx,errors}=await setup(t);
+  const {pair}=await import('./web-chat-extension/live-api.mjs');
+  const connect=async(url,html)=>{
+    const provider=extension.site(url);
+    const link=f.act('bind',{provider,url,start_after:0}).links.find(l=>l.provider===provider);
+    const {code}=f.act('live_start',{provider,link_id:link.link_id,mode:'panel',scope:'shared',confirm:true});
+    const target=await extension.fingerprint([url]);
+    const session=await pair(code,'panel',target,f.base);
+    const page=await ctx.newPage();
+    await page.goto(url);
+    await page.setContent(html);
+    const panel=await ctx.newPage();
+    await panel.setViewportSize({width:346,height:710});
+    await panel.exposeFunction('runFixture',async(name,args)=>runInFixture(page,extension[name],args));
+    await panel.addInitScript(({session,url})=>{
+      window.chrome ||= {};
+      window.chrome.tabs={get:async()=>({url,id:31,active:true}),onActivated:{addListener(){}},onUpdated:{addListener(){}}};
+      window.chrome.storage={local:{get:async k=>({[k]:JSON.parse(localStorage.getItem(k))||
+        {session,revision:33,autoSync:true,checkpoint:{hash:'incompatible',count:2}}}),
+        set:async obj=>Object.entries(obj).forEach(([k,v])=>localStorage.setItem(k,JSON.stringify(v))),remove:async k=>localStorage.removeItem(k)}};
+      const timeout=window.setTimeout.bind(window);
+      window.setTimeout=(fn,n,...a)=>timeout(fn,n===1800?95:n,...a);
+      window.chrome.scripting={executeScript:async({func,args})=>[{result:await window.runFixture(func.name,args)}]};
+    },{session,url});
+    await panel.goto(popupHost+'/live.html?tab=31&target='+target);
+    await panel.waitForSelector('#body');
+    return {page,panel};
+  };
+  const cc=await connect(sampleClaude,'<main>'+qClaude('과거 메시지')+aClaude('검증용 예시','오전 10:00')+'</main>');
+  const gpt=await connect(chat,'<main><textarea id="pick"></textarea><button>Send</button></main>');
+  await gpt.page.evaluate(()=>{window.sent=0;document.querySelector('button').onclick=()=>window.sent++;});
+  assert.equal(await cc.panel.isChecked('#autosync'),false);
+  await cc.panel.check('#autosync');
+  await cc.panel.click('#begin');
+  await cc.panel.waitForFunction(()=>document.querySelector('#status').textContent.includes('자동 수집 ON'));
+  await cc.page.evaluate(html=>document.querySelector('main').insertAdjacentHTML('beforeend',html),
+    qClaude('예시 입력 34')+aClaude('합성 결과 A','오후 04:21'));
+  await gpt.panel.waitForFunction(()=>document.querySelectorAll('#feed article').length===2);
+  const body=await gpt.panel.innerText('#feed');
+  assert.match(body,/예시 입력 34/);
+  assert.equal(body.split('합성 결과 A').length,2);
+  assert.doesNotMatch(body,/지금오후|Claude 응답|과거 메시지|검증용 예시/);
+  await cc.page.evaluate(()=>document.querySelectorAll('[role=toolbar]').forEach(n=>n.textContent='1분 전'));
+  await cc.panel.reload();
+  await cc.panel.waitForFunction(()=>document.querySelector('#status').textContent.includes('자동 수집 ON'));
+  await cc.panel.waitForTimeout(520);
+  assert.equal(await cc.panel.isChecked('#autosync'),true);
+  assert.equal(f.list().head,2);
+  await gpt.panel.locator('.insert-btn').last().click();
+  await gpt.panel.waitForSelector('#retry-draft');
+  await gpt.page.click('#pick');
+  await gpt.panel.click('#retry-draft');
+  await gpt.panel.waitForFunction(()=>document.querySelector('#result').textContent.includes('삽입 완료'));
+  assert.match(await gpt.page.inputValue('#pick'),/독립 분석 요청[\s\S]*합성 결과 A/);
+  assert.equal(await gpt.page.evaluate(()=>window.sent),0);
+  await cc.page.evaluate(()=>document.querySelector('.font-claude-response p').textContent='원문 변경');
+  await cc.panel.waitForFunction(()=>document.querySelector('#result').textContent.includes('앞선 기록'));
+  assert.equal(await cc.panel.isChecked('#autosync'),false);
+  assert.equal(f.list().head,2);
   assert.deepEqual(errors,[]);
 });

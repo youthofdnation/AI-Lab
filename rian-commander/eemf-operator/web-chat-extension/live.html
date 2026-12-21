@@ -2,7 +2,7 @@
 <html lang="ko">
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>리안 실시간 웹 협업</title><link rel="stylesheet" href="live.css">
-<header><div><b>RIAN</b> / 웹 대화 통합 0.3.1</div><div class="hdr-btns"><button id="pause" hidden>일시정지</button><button id="stop" hidden>연결 해제</button></div></header>
+<header><div><b>RIAN</b> / 웹 대화 통합 0.4.0</div><div class="hdr-btns"><button id="pause" hidden>일시정지</button><button id="stop" hidden>연결 해제</button></div></header>
 <section><strong id="title">대화 연결</strong><small id="scope"></small>
 <div id="controls" class="ctrl-row" hidden>
   <label class="toggle"><input type="checkbox" id="autosync"> 지금부터 새 질문과 답변 수집</label>
@@ -15,12 +15,22 @@
   </select>
   <button type="button" id="combine" hidden>선택한 글 함께 넣기</button>
 </div>
-<p id="status" role="status">연결을 확인하고 있습니다.</p></section>
+<div id="consent" hidden>
+  <strong>이 대화의 새 글을 공유할까요?</strong>
+  <p id="destination"></p>
+  <p>시작한 뒤에 추가되는 질문과 답변, 대화 제목, 첨부 이름을 이 작업방과 연결된 패널에 공유합니다. 이전 글은 제외합니다.</p>
+  <button type="button" id="begin">수집 시작</button>
+  <button type="button" id="cancel">취소</button>
+</div>
+<p id="status" role="status">연결을 확인하고 있습니다.</p>
+<small id="result" role="status"></small>
+<div id="retry-actions" hidden><button type="button" id="retry-draft">선택한 입력창에 넣기</button>
+<button type="button" id="discard-retry">취소</button></div></section>
 <form id="pair" hidden><label>연결 코드<input id="code" required type="password" maxlength="47" autocomplete="off"></label>
 <button>이 대화에 연결</button><p>협업방에서 웹 대화 이어가기 → 실시간 동기화 → 패널 연결 코드 발급을 선택하세요.</p></form>
 <main id="feed" role="log" aria-label="실시간 공유 글"></main>
 <form id="write" hidden><small>수집한 질문, 답변, 대화 제목과 첨부 이름은 이 작업방에 저장됩니다. 패널에서 초안을 넣은 뒤 사이트 전송은 직접 확인하세요.</small>
 <textarea id="body" aria-label="협업방에 공유할 글" maxlength="32000" required placeholder="이 작업방에 공유할 글"></textarea>
-<button id="send">협업방에 공유</button><small id="result" role="status"></small></form>
+<button id="send">협업방에 공유</button></form>
 <script type="module" src="live.js"></script>
 </html>

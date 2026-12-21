@@ -580,3 +580,96 @@ if(center){
   setInterval(()=>refresh(),5000);
   document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});
 }
+
+// A sibling of the frequently refreshed owner card keeps selection stable.
+if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions'){
+  const box=document.createElement('section');
+  box.id='chrome-control';
+  box.innerHTML='<h2>승인 PC의 Chrome</h2><p>연결된 대화에만 보냅니다. PC와 대화를 확인하세요.</p>'+
+    '<label>PC 및 Chrome 프로필 <select id="chrome-device"></select></label>'+
+    '<label>프로젝트 및 작업방 <select id="chrome-room"></select></label><div id="chrome-targets"></div>'+
+    '<label>검토할 글 (비우면 합성 연결 테스트) <textarea rows="3" cols="30" maxlength="2000"></textarea></label>'+
+    '<p>ChatGPT, Claude, Gemini에 각 1회 전송합니다. Claude와 Gemini의 새 답변을 ChatGPT에 함께 보내고 네 번의 질문과 답변을 작업방에 저장합니다. 각 대화를 다시 열어 기록을 확인합니다. 최대 10분간 유효합니다.</p>'+
+    '<button id="chrome-approve" disabled>패스키로 1회 승인하고 실행</button><button id="chrome-read">새로고침</button>'+
+    '<p role="status"></p><div id="chrome-jobs"></div>';
+  center.before(box);
+  const find=q=>box.querySelector(q),dev=find('#chrome-device'),room=find('#chrome-room'),run=find('#chrome-approve');
+  const msg=find('[role=status]'),targets=find('#chrome-targets'),jobs=find('#chrome-jobs');
+  const call=async(action,data={})=>{
+    const res=await fetch('/v2/rooms/api/chrome/'+action,{method:'POST',credentials:'same-origin',redirect:'error',
+      cache:'no-store',headers:{'content-type':'application/json'},body:JSON.stringify(data)});
+    const obj=await res.json();
+    if(!res.ok)throw Error(obj.error||'CHROME_BLOCKED');
+    return obj;
+  };
+  const status={ready:'대기 중',sending:'전송권 사용됨 · 응답 확인 중',verify:'재접속 확인 중',complete:'완료',expired:'만료',stopped:'중단',revoked:'철회'};
+  const fill=(el,items,key,label)=>{
+    const previous=el.value;
+    el.replaceChildren(new Option('선택하세요',''),...items.map(x=>new Option(label(x),key(x))));
+    el.value=previous;
+    if(el.selectedIndex<0)el.selectedIndex=0;
+  };
+  let data,busy=false,reading=false;
+  for(const el of box.querySelectorAll('select,textarea')){el.style.maxWidth='100%';el.style.boxSizing='border-box';}
+  const deviceKey=p=>[p.device,p.profile,p.host].join('/');
+  function selection(){
+    const r=data?.choices.find(x=>x.room===room.value);
+    const d=data?.profiles.find(x=>deviceKey(x)===dev.value);
+    targets.replaceChildren();
+    for(const t of r?.targets||[]){
+      const p=document.createElement('p');p.textContent=t.provider+' · '+t.url;
+      p.style.overflowWrap='anywhere';targets.append(p);
+    }
+    run.disabled=busy||!r||!d;
+    return {d,r};
+  }
+  dev.onchange=room.onchange=selection;
+  async function load(){
+    if(reading||busy)return;
+    reading=true;
+    try{
+      const next=await call('list');
+      if(busy)return;
+      data=next;
+      fill(dev,data.profiles,deviceKey,p=>p.host+' · '+p.device+' · '+p.profile.slice(0,8));
+      fill(room,data.choices,r=>r.room,r=>r.project+' · '+r.name);
+      selection();
+      msg.textContent=!data.profiles.length?'V2 Chrome 연결기가 온라인인 PC가 없습니다.':!data.choices.length?'세 대화를 연결하고 동기화를 허용한 작업방이 없습니다.':'';
+      jobs.replaceChildren();
+      for(const j of data.jobs){
+        const p=document.createElement('p');
+        p.textContent=[j.device,j.project,j.id.slice(0,8),status[j.state],j.step+'/4',j.reason,
+          ...j.receipts.map(r=>r.provider+' #'+r.question+' / #'+r.answer+(r.verified?' 확인':' 저장'))].filter(Boolean).join(' · ');
+        if(['ready','sending','verify'].includes(j.state)){
+          const b=document.createElement('button');b.textContent='남은 전송 중지';
+          b.onclick=async()=>{try{await call('stop',{id:j.id});await load();}catch(e){notify(e.message,true);}};
+          p.append(b);
+        }
+        jobs.append(p);
+      }
+    }catch(e){run.disabled=true;data=null;msg.textContent='연결 상태를 확인할 수 없습니다. '+e.message;}
+    finally{reading=false;}
+  }
+  run.onclick=async()=>{
+    const {d,r}=selection();
+    if(!d||!r||busy||!available())return;
+    busy=true;
+    const input=find('textarea');
+    input.disabled=run.disabled=room.disabled=dev.disabled=true;
+    try{
+      const sum=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(r.targets)));
+      const targetHash=Array.from(new Uint8Array(sum),v=>v.toString(16).padStart(2,'0')).join('');
+      const cmd={...d,project:r.project,room:r.room,id:crypto.randomUUID(),targetHash,prompt:input.value.trim()};
+      await exclusiveCeremony('approve',async()=>{
+        const o=await call('options',cmd);
+        const response=await webauthn.startAuthentication({optionsJSON:deviceOptions(o.optionsJSON,{method:selectedMethod()})});
+        await call('approve',{...cmd,challenge_id:o.challenge_id,response});
+        input.value='';notify('승인 완료. 전송과 재접속 결과는 Chrome 항목에 표시됩니다.');
+      });
+    }catch(e){notify('승인 또는 실행 상태 확인이 필요합니다. '+e.message,true);}
+    finally{busy=false;input.disabled=dev.disabled=room.disabled=false;await load();}
+  };
+  find('#chrome-read').onclick=load;
+  load();
+  setInterval(()=>{if(!document.hidden)load();},5000);
+}

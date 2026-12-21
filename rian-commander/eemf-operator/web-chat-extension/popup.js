@@ -106,6 +106,38 @@ export async function init(){
     if(await fresh('tab-'+tab.id))await destination(tab);
     return;
   }
+  if(where.origin===origin&&where.pathname==='/v2/permissions')return;
   throw Error();
 }
 init().catch(()=>{header('협업방에서 시작하세요',blocked);});
+
+const isCenter=async()=>{
+  try{const u=new URL((await current()).url);return u.origin===origin&&u.pathname==='/v2/permissions';}
+  catch{return false;}
+};
+if($('control-state')&&chrome.runtime?.connectNative&&chrome.permissions&&await isCenter()){
+  header('V2 권한센터','승인된 PC와 이 프로필을 연결합니다. 사이트 전송은 패스키로 승인한 작업에만 허용됩니다.');
+  const control=document.createElement('button'),state=$('control-state');
+  control.hidden=true;state.before(control);
+  const origins=['https://chatgpt.com/*','https://claude.ai/*','https://gemini.google.com/*'];
+  let on=false;
+  const render=async()=>{
+    const x=await chrome.storage.local.get(['chromeEnabled','chromeProfile','chromeLast']);
+    on=!!x.chromeEnabled;
+    state.textContent=(x.chromeProfile?.slice(0,8)||'')+' '+(x.chromeLast||'');
+    control.textContent=on?'이 PC의 V2 제어 중지':'V2 제어 연결 허용';
+    control.hidden=false;
+  };
+  control.onclick=async()=>{
+    control.disabled=true;
+    try{
+      if(!on&&!await chrome.permissions.request({origins}))return;
+      const enabled=!on;
+      await chrome.runtime.sendMessage({enableV2:enabled});
+      if(!enabled)await chrome.permissions.remove({origins});
+      await render();
+    }catch{state.textContent='V2 연결기를 확인하세요.';}
+    finally{control.disabled=false;}
+  };
+  render();
+}

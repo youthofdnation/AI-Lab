@@ -9,6 +9,7 @@ import {callRoomTool} from './agent-rooms-mcp.mjs';
 import {buildProjectHubSnapshot, runCollabMode} from './cross-review-modes.mjs';
 import {readFileSync} from 'node:fs';
 import {OwnerCenterStore} from './owner-center-store.mjs';
+import {chromeControl} from './chrome-control.mjs';
 import {ownerAssertions} from './owner-center.mjs';
 import {probeAllAdapters} from './agent-room-adapters.mjs';
 import {MAX_MESSAGE_CHARS, UI_CATEGORIES} from './agent-rooms.mjs';
@@ -532,6 +533,7 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
   const rpID = new URL(publicOrigin).hostname;
   const authStore = new OwnerCenterStore({store, clock, rpID});
   const {authenticationOptions,verifyAssertion}=ownerAssertions(authStore,publicOrigin);
+  const chrome=chromeControl({store,rooms,authStore,authenticationOptions,verifyAssertion,clock});
   const sameOrigin = req => req.headers.get('origin') === publicOrigin
     || (req.headers.get('origin') === 'null' && req.headers.get('sec-fetch-site') === 'same-origin');
 
@@ -608,6 +610,19 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
       return fail('CROSS_ORIGIN_BLOCKED', 403);
     }
 
+    const chromePath=/^\/v2\/rooms\/api\/chrome\/(list|stop|options|approve)$/.exec(path);
+    if(chromePath || path==='/v2/rooms/api/bridge/chrome'){
+      if(method!=='POST')return fail('METHOD_NOT_ALLOWED',405);
+      try {
+        const data=await readJson(request);
+        if(!chromePath)return json(chrome.worker(auth,data));
+        return json(await chrome.owner(auth,chromePath[1],data,
+          ()=>authStore.session(cookie(request,'__Host-rian_owner'))?.sha===auth.session.sha));
+      }catch(e){
+        const code=/^CHROME_[A-Z_]+$/.test(e.message)?e.message:'CHROME_BLOCKED';
+        return fail(code,403);
+      }
+    }
     const {actor} = auth;
     try {
       if (method === 'POST' && path === '/v2/rooms/api/bridge/heartbeat') {

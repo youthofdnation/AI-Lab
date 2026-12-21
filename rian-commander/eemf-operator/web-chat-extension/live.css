@@ -30,3 +30,16 @@ textarea{height:76px;max-height:32vh}
 
 .item-bar input[type=checkbox]{width:auto;cursor:pointer;accent-color:#126653}
 #combine{color:white;background:#106154}
+body{min-height:100dvh;height:auto}
+main{flex:1 1 0;min-height:5rem}
+@media(min-height:560px){body{height:100dvh}}
+#consent{padding:12px;background:#eff9f7;border:1px solid #acd8ce;border-radius:9px}
+#consent p{margin:6px 0 10px}
+#cancel{background:white;color:#22384d}
+#result:not(:empty){font-size:13px;padding:6px 0}
+.ctrl-row .toggle{min-height:32px;cursor:pointer;font-weight:600}
+.ctrl-row .toggle input{width:17px;height:17px;accent-color:#106154;cursor:pointer}
+
+#retry-actions{display:flex;gap:6px;margin:4px 0}
+#retry-actions button{font-size:12px;padding:6px 10px}
+#discard-retry{background:#edf3f6;color:#22384d}
