@@ -34,9 +34,35 @@ function exact(v,keys,required=[]){
   if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).some(k=>!keys.includes(k))||required.some(k=>!Object.hasOwn(v,k)))
     throw Error('INVALID_BODY');
 }
+const authStyle=`
+  [hidden]{display:none!important}
+  .auth{padding:16px 18px;margin:16px 0;background:#12243c;border:1px solid #345071;border-radius:14px}
+  .auth strong{display:flex;align-items:center;gap:9px;color:#a2ddff;font-size:15px}
+  .auth strong svg{width:21px;height:21px;flex:none}
+  .auth select{max-width:100%;color:#eaf3ff;background:#0b182b;border:1px solid #506788;min-height:44px}
+  .auth label{display:flex;align-items:center;flex-wrap:wrap;gap:10px 16px}
+  .auth p{font-size:15px;margin:8px 0 0;word-break:keep-all;overflow-wrap:anywhere}
+  .auth details{margin-top:10px;font-size:14px}
+  summary{cursor:pointer;padding:8px 0}
+  a{color:#91cdff}
+  button{min-height:44px;font-weight:600;background:#205fd1}
+  button:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #9eeccb;outline-offset:3px}
+  .owner-login{max-width:510px;margin:6vh auto}
+  .owner-login h1{font-size:1.6rem;margin-bottom:10px}
+  .owner-login #passkey-login{width:100%;margin:0;font-size:17px;min-height:50px}
+  .owner-login #notice:empty{display:none}
+  .owner-login #lab-recovery{margin-top:16px;color:#bdcbe1}
+  .owner-login #lab-recovery input{display:block;margin-bottom:12px}
+  main{overflow-wrap:anywhere}input[type=file]{max-width:100%}pre{white-space:pre-wrap}
+  @media(max-width:540px){
+    main,.owner-login{margin:0 auto;padding:20px 14px}h1{font-size:1.5rem}h2{font-size:1.18rem}
+    section,article,.auth{padding:14px}.grid{grid-template-columns:minmax(0,1fr)}
+    .auth select{width:100%}button{max-width:100%}button[data-action=approve-job]{width:100%;margin:10px 0 0}
+  }
+`;
 function html(content,status=200){
   return new Response('<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'+
-    '<title>RIAN Commander 권한 관리</title><style>body{margin:0;background:#0b1423;color:#edf3ff;font:16px system-ui}main{max-width:1000px;margin:3vh auto;padding:24px}section,article{background:#172840;border:1px solid #344b67;border-radius:12px;padding:18px;margin:14px 0}h1,h2,h3{margin-top:0}p,li,small{color:#c4d0e3;line-height:1.5}button,input,select{font:inherit;padding:9px;border-radius:7px}button{background:#367afa;color:white;border:0;cursor:pointer;margin:4px}button:disabled{opacity:.6}input[type=password],input[type=text]{width:min(100%,430px);box-sizing:border-box}label{display:block;margin:8px 0}label.inline{display:inline-block;margin-right:12px}code{overflow-wrap:anywhere}#notice{min-height:1.5em}[role=alert]{color:#ffbd83}[role=status]{color:#8fe6b0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px}.muted{color:#9ab0cb}</style>'+content+
+    '<title>RIAN Commander 권한 관리</title><style>body{margin:0;background:#0b1423;color:#edf3ff;font:16px system-ui}main{max-width:1000px;margin:3vh auto;padding:24px}section,article{background:#172840;border:1px solid #344b67;border-radius:12px;padding:18px;margin:14px 0}h1,h2,h3{margin-top:0}p,li,small{color:#c4d0e3;line-height:1.5}button,input,select{font:inherit;padding:9px;border-radius:7px}button{background:#367afa;color:white;border:0;cursor:pointer;margin:4px}button:disabled{opacity:.6}input[type=password],input[type=text]{width:min(100%,430px);box-sizing:border-box}label{display:block;margin:8px 0}label.inline{display:inline-block;margin-right:12px}code{overflow-wrap:anywhere}#notice{min-height:1.5em}[role=alert]{color:#ffbd83}[role=status]{color:#8fe6b0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px}.muted{color:#9ab0cb}'+authStyle+'</style>'+content+
     '<script src="/v2/permissions/vendor.js" defer></script><script src="/v2/permissions/app.js" defer></script></html>',
     {status,headers:{'content-type':'text/html; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff',
       'referrer-policy':'no-referrer','content-security-policy':"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}});
@@ -279,10 +305,20 @@ export function createOwnerCenter({store,queue,directory,approvers,publicOrigin,
     if(method==='GET'&&path==='/v2/permissions/app.js')return new Response(CLIENT,{headers:{'content-type':'text/javascript; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'}});
     const s=session(request);
     if(method==='GET'&&path==='/v2/permissions'){
-      return html(s?'<main><h1>RIAN Commander 권한 관리센터</h1><p class="muted">승인 대기 요청을 자동 확인합니다. 새 링크가 필요하지 않습니다.</p><div id="notice" role="status"></div><div id="center"></div></main>':
-        '<main><h1>RIAN Commander 권한 관리센터</h1><section><p>최초 소유자 인증 후 패스키를 등록할 수 있습니다. 이후 Windows Hello, Touch ID 또는 호환 모바일 인증으로 로그인하고 승인합니다.</p>'+
+      const devicePicker='<div class="auth"><strong><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 4 5.5V12c0 4 4 8 8 10 4-2 8-6 8-10V5.5Z"/><path d="m8 12 3 3 5-6"/></svg><span data-method-label>본인 인증</span></strong>'+
+        '<div id="memory-desktop" hidden><label>인증 방법 <select id="memory-auth-device">'+
+        '<option value="key">USB 보안키</option><option value="local">Windows Hello · Touch ID</option>'+
+        '<option value="hybrid">연결된 휴대전화</option><option value="auto">브라우저에서 선택</option></select></label>'+
+        '<details><summary>휴대전화에서 직접 열기</summary><p>휴대전화에서 로그인하면 그 기기에만 적용됩니다.</p>'+
+          '<code id="memory-address"></code><br><button id="memory-share" type="button" hidden>주소만 공유</button></details>'+
+        '</div><p id="memory-auth-info" aria-live="polite"></p></div>';
+      return html(s?'<main><h1>RIAN Commander 권한 관리센터</h1><p class="muted">승인 대기 요청을 자동 확인합니다. 새 링크가 필요하지 않습니다.</p>'+devicePicker+'<div id="notice" role="status" aria-live="polite"></div><div id="center"></div></main>':
+        '<main class="owner-login"><h1>EEM 권한센터 로그인</h1><p>RIAN Commander · 권한 관리센터</p><section>'+devicePicker+
+        '<button id="passkey-login" type="button">패스키로 로그인</button><p id="notice" role="status" aria-live="polite"></p>'+
+        '<details id="lab-recovery"><summary>최초 인증 또는 계정 복구</summary>'+
         (googleOwner?'<p><a href="/v2/permissions/google/start">휴대폰 Google 계정으로 소유자 확인</a></p>':'')+
-        '<form method="POST" action="/v2/permissions/login"><label for="password">소유자 복구 암호</label><input id="password" name="password" type="password" minlength="16" autocomplete="current-password" required><button type="submit">암호로 최초 인증 또는 복구</button></form><p>등록된 패스키가 있다면 아래 버튼을 사용하세요.</p><button id="passkey-login" type="button">패스키로 로그인</button><p id="notice" role="status"></p></section></main>');
+        '<form method="POST" action="/v2/permissions/login"><label for="password">소유자 복구 암호</label><input id="password" name="password" type="password" minlength="16" autocomplete="current-password" required><button type="submit">암호로 최초 인증 또는 복구</button></form>'+
+        '<p>소유자 확인 후 이 기기에 패스키를 등록할 수 있습니다. 로그인만으로 작업이 승인되지는 않습니다.</p></details></section></main>');
     }
     if(method==='GET'&&path==='/v2/permissions/api/state'){
       if(!s)return fail('OWNER_LOGIN_REQUIRED',401);

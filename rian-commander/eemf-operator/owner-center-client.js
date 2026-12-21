@@ -17,15 +17,122 @@ function available(){
   if(!webauthn?.browserSupportsWebAuthn?.()){notify('이 브라우저에서 패스키를 사용할 수 없습니다. 휴대폰 Chrome/Safari 또는 Windows Chrome/Edge, Mac Safari에서 이 고정 주소를 열어 주세요.',true);return false;}
   return true;
 }
+// Shared permission center address only. Never share query strings, challenges or redirects.
+// Hints affect only the picker. The server verifies every credential and scope.
+function onHandset(nav){
+  const platform=nav.userAgentData?.platform||'';
+  if(/Windows|Chrome OS/i.test(platform)||/Windows NT|CrOS/i.test(nav.userAgent))return false;
+  if(/Android|iOS/i.test(platform)||/Android|iPhone|iPad|iPod/i.test(nav.userAgent))return true;
+  return nav.userAgentData?.mobile===true||(/Macintosh/i.test(nav.userAgent)&&nav.maxTouchPoints>1);
+}
+const phoneMode=typeof navigator!=='undefined'&&onHandset(navigator);
+const picker=document.getElementById('memory-auth-device');
+const routeInfo=document.getElementById('memory-auth-info');
+const shareButton=document.getElementById('memory-share');
+const preferenceKey='rian-owner-picker-v2';
+const routes={
+  key:{mode:'desktop-key',hint:'security-key',attachment:'cross-platform',label:'보안키',
+    describe:'승인할 때 PC에 연결한 보안키를 터치하세요. 키에 따라 PIN을 요청할 수 있어요.'},
+  local:{mode:'desktop-local',hint:'client-device',attachment:'platform',label:'이 PC',
+    describe:'Windows Hello 또는 Touch ID로 본인을 확인하세요.'},
+  phone:{mode:'phone',hint:'client-device',attachment:'platform',label:'지문·기기 인증',
+    describe:'인증 창이 뜨면 휴대폰의 지문 센서에 손가락을 대세요. 기기 설정에 따라 얼굴이나 화면 잠금으로 확인할 수 있어요.'},
+  hybrid:{mode:'desktop-hybrid',hint:'hybrid',label:'연결된 휴대전화',
+    describe:'현재 PC에서 열렸습니다. 연결된 휴대전화로 확인하거나 휴대폰에서 권한센터를 여세요.'},
+  auto:{mode:'desktop',label:'패스키',describe:'브라우저에서 사용할 패스키를 선택하세요.'}
+};
+function selectedMethod(){
+  if(phoneMode)return routes.phone;
+  const value=picker?.value;
+  return ['key','local','hybrid','auto'].includes(value)?routes[value]:routes.key;
+}
+function selectedRoute(){return selectedMethod().mode;}
+function initOwnerDevice(loginButton,notify,shareUrl){
+  function describeRoute(){
+    const method=selectedMethod();
+    if(routeInfo)routeInfo.textContent=method.describe;
+    if(loginButton&&picker)loginButton.textContent=method===routes.hybrid?'연결된 휴대전화로 PC 로그인':
+      method===routes.phone?'지문·기기 인증으로 로그인':method===routes.key?'보안키로 로그인':
+      method===routes.local?'이 PC에서 인증':'패스키로 로그인';
+    document.querySelectorAll?.('[data-method-label]').forEach(n=>{n.textContent=method.label;});
+  }
+  if(picker){
+    const desktop=document.getElementById('memory-desktop');
+    if(desktop)desktop.hidden=phoneMode;
+    const address=document.getElementById('memory-address');
+    if(address)address.textContent=shareUrl;
+    if(!phoneMode){
+      let preference='';
+      try{preference=localStorage.getItem(preferenceKey)||'';}catch{}
+      if(!preference)try{preference=sessionStorage.getItem('rian-memory-picker')||'';}catch{}
+      picker.value=['key','local','hybrid','auto'].includes(preference)?preference:shareUrl&&location.hash==='#phone'?'hybrid':'key';
+      picker.addEventListener('change',()=>{
+        if(!['key','local','hybrid','auto'].includes(picker.value))picker.value='key';
+        try{localStorage.setItem(preferenceKey,picker.value);}catch{}
+        try{sessionStorage.setItem('rian-memory-picker',picker.value);}catch{}
+        describeRoute();
+      });
+      if(shareButton&&shareUrl&&typeof navigator!=='undefined'&&typeof navigator.share==='function'){
+        shareButton.hidden=false;
+        shareButton.addEventListener('click',async()=>{
+          try{await navigator.share({title:'리안 권한센터',url:shareUrl});}
+          catch(error){if(error.name!=='AbortError')notify('아래 주소를 휴대전화 브라우저에서 열 수 있습니다.',true);}
+        });
+      }
+    }
+    describeRoute();
+  }
+}
+// Hints are a browser preference only. Do not mint, filter or substitute credential IDs.
+function deviceOptions(options,{register=false,phoneOnly=false,method=selectedMethod()}={}){
+  if(phoneOnly)method=routes.phone;
+  const request={...options};
+  if(method.hint)request.hints=[method.hint];
+  if(register){
+    request.authenticatorSelection={...request.authenticatorSelection,residentKey:'required',userVerification:'required'};
+    if(method.attachment&&!request.authenticatorSelection.authenticatorAttachment)request.authenticatorSelection.authenticatorAttachment=method.attachment;
+  }else{
+    request.userVerification='required';
+    if(method.hint&&request.allowCredentials){
+      // Transport metadata can be stale on another device or for a synced passkey.
+      request.allowCredentials=request.allowCredentials.map(({id,type})=>({id,type}));
+    }
+  }
+  return request;
+}
+function waitingFor(method){
+  return method===routes.phone?'휴대폰에서 지문이나 기기 잠금으로 확인하세요.':
+    method===routes.key?'보안키에 불이 들어오면 터치하세요.':method===routes.local?'이 PC에서 본인 인증을 완료하세요.':
+    method===routes.hybrid?'연결된 휴대전화에서 확인하세요.':'브라우저에서 패스키를 선택하세요.';
+}
+function interrupted(error){
+  return ['NotAllowedError','AbortError'].includes(error.name)||error.code==='ERROR_CEREMONY_ABORTED'||error.code==='ERROR_USER_CANCELLED';
+}
+function retryAdvice(){
+  return phoneMode?'휴대폰에 등록한 패스키와 화면 잠금을 확인한 뒤 다시 눌러 주세요.':
+    '보안키가 없으면 인증 방법에서 이 PC 또는 다른 패스키를 선택하세요.';
+}
+
+const loginButton=document.getElementById('passkey-login');
+initOwnerDevice(loginButton,notify,location.origin+base);
+function failureMessage(error){
+  if(interrupted(error))return '인증을 취소했거나 시간이 지났습니다. '+retryAdvice();
+  if(error.name==='InvalidStateError')return '이미 등록한 패스키가 있는지 확인하고 해당 인증 방법을 선택하세요.';
+  if(error.message==='PASSKEY_NOT_REGISTERED')return '이 권한센터에 등록된 패스키를 선택하세요. 새 기기에서는 최초 인증 또는 계정 복구를 사용하세요.';
+  if(error.name==='SecurityError')return '권한센터 주소를 Chrome 또는 Safari에서 직접 열어 주세요.';
+  return '처리하지 못했습니다. 권한센터에서 상태를 확인한 다음 다시 시도하세요.';
+}
 async function passkeyLogin(){
   if(!available())return;
-  notify('패스키 확인을 시작합니다…');
+  if(loginButton.disabled)return;
+  loginButton.disabled=true;
+  notify(waitingFor(selectedMethod()));
   try{
     const options=await post('login/options',{});
-    const response=await webauthn.startAuthentication({optionsJSON:options.optionsJSON});
+    const response=await webauthn.startAuthentication({optionsJSON:deviceOptions(options.optionsJSON)});
     await post('login/verify',{challenge_id:options.challenge_id,response});
     location.replace(base);
-  }catch(error){notify('패스키 로그인 실패: '+error.message,true);}
+  }catch(error){notify(failureMessage(error),true);}finally{loginButton.disabled=false;}
 }
 document.getElementById('passkey-login')?.addEventListener('click',passkeyLogin);
 
@@ -102,7 +209,7 @@ async function enroll(){
   if(!available())return;
   notify('패스키 등록을 시작합니다. Windows Hello 또는 기기의 인증을 확인하세요.');
   const options=await post('register/options',{});
-  const response=await webauthn.startRegistration({optionsJSON:options.optionsJSON});
+  const response=await webauthn.startRegistration({optionsJSON:deviceOptions(options.optionsJSON,{register:true})});
   await post('register/verify',{challenge_id:options.challenge_id,response});
   notify('패스키 등록 완료. 다음 로그인과 승인에서 암호를 다시 입력하지 않아도 됩니다.');
   await refresh(true);
@@ -112,7 +219,7 @@ async function approvePolicy(form){
   const request_id=form.dataset.id,scope=scopeFrom(form);
   notify('선택한 장치·계정·기능·기간에 대한 패스키 인증을 시작합니다.');
   const options=await post('approve/options',{request_id,scope});
-  const response=await webauthn.startAuthentication({optionsJSON:options.optionsJSON});
+  const response=await webauthn.startAuthentication({optionsJSON:deviceOptions(options.optionsJSON)});
   const result=await post('approve/verify',{challenge_id:options.challenge_id,response,kind:'approve_policy'});
   notify('정책 등록 완료 · '+result.state+' · grant_id '+result.grant_id+' · 만료 '+when(result.expires_at));
   await refresh(true);
@@ -121,7 +228,7 @@ async function approveJob(id,repeat=false){
   if(!available())return;
   notify(repeat?'동일 장치의 저장장치 조회를 24시간 동안 추가 12회 승인합니다.':'이 작업 하나에 대한 패스키 인증을 시작합니다.');
   const options=await post('approve/options',{job_id:id,...(repeat?{scope:{repeat_inventory:true}}:{})});
-  const response=await webauthn.startAuthentication({optionsJSON:options.optionsJSON});
+  const response=await webauthn.startAuthentication({optionsJSON:deviceOptions(options.optionsJSON)});
   const result=await post('approve/verify',{challenge_id:options.challenge_id,response,kind:'approve_job'});
   notify('작업 승인 완료 · '+result.state+' · 작업 ID '+result.jobId);
   await refresh(true);
@@ -137,7 +244,7 @@ center?.addEventListener('submit',async event=>{
       notify('변경 요청이 생성됐습니다. 새 범위는 패스키로 승인할 때까지 적용되지 않습니다. 요청 ID '+result.request_id);
       await refresh(true);
     }
-  }catch(error){notify('요청 실패: '+error.message,true);}
+  }catch(error){notify(failureMessage(error),true);}
   finally{if(button?.isConnected)button.disabled=false;}
 });
 center?.addEventListener('click',async event=>{
@@ -159,7 +266,7 @@ center?.addEventListener('click',async event=>{
     }else if(button.dataset.action==='logout'){
       await post('logout',{});location.replace(base);
     }
-  }catch(error){notify('요청 실패: '+error.message,true);}
+  }catch(error){notify(failureMessage(error),true);}
   finally{if(button.isConnected)button.disabled=false;}
 });
 if(center){refresh(true);setInterval(()=>refresh(),5000);}
