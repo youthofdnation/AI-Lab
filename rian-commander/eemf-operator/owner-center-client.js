@@ -592,9 +592,10 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
     '<p>선택한 PC와 세 대화에만 적용합니다. 작업방에서 ‘웹 3사로 보내기’로 보낸 새 글은 자동으로 검토하고 답변을 저장합니다. Claude와 Gemini의 답변은 ChatGPT에도 전달됩니다.</p>'+
     '<label>승인 기간 <select id="sync-duration"><option value="3600">1시간</option><option value="86400">24시간</option><option value="604800">7일</option><option value="2592000" selected>Chrome 등록 만료까지 (최대 30일)</option></select></label>'+
     '<p>로그아웃 후에도 계속됩니다. 권한센터에서 중지하거나 등록을 해제하면 남은 전송을 취소합니다. Chrome과 세 대화 탭을 열어 두세요. 실행 중에는 탭이 전환됩니다. 1시간이 지난 대기 요청은 버립니다.</p>'+
-    '<label id="sync-panel-label" hidden><input type="checkbox" id="sync-panels" style="width:auto"> <span></span></label>'+
+    '<p id="sync-summary" role="status" style="overflow-wrap:anywhere"></p>'+
+    '<label id="sync-panel-label" hidden style="display:none"><input type="checkbox" id="sync-panels" style="width:auto"> <span></span></label>'+
     '<label><input style="width:auto" id="sync-test" type="checkbox" checked> 시작할 때 연결 시험 2회 (총 8번 전송, 시험 기록 저장)</label>'+
-    '<p><button id="sync-approve" disabled>패스키로 연속 동기화 시작</button></p>'+
+    '<p><button id="sync-approve-all" hidden disabled>패스키로 3사 패널 포함 시작</button> <button id="sync-approve" disabled>패스키로 연속 동기화 시작</button></p>'+
     '<p id="sync-info" role="status"></p><div id="sync-list"></div></section>'+
     '<h3>한 번만 실행</h3><label>검토할 글 (비우면 합성 연결 테스트) <textarea rows="3" cols="30" maxlength="2000"></textarea></label>'+
     '<p>ChatGPT, Claude, Gemini에 각 1회 전송합니다. Claude와 Gemini의 새 답변을 ChatGPT에 함께 보내고 네 번의 질문과 답변을 작업방에 저장합니다. 각 대화를 다시 열어 기록을 확인합니다. 최대 10분간 유효합니다.</p>'+
@@ -618,6 +619,25 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
     if(el.selectedIndex<0)el.selectedIndex=0;
   };
   let data,busy=false,reading=false,initial=true;
+  let manualDevice=false,manualRoom=false;
+  // URL hints narrow the visible choices. They never grant or enable forwarding.
+  function preselect(){
+    const targeted=/^#sync-settings(?:\?|$)/.test(location.hash);
+    const hints=new URLSearchParams(targeted?location.hash.split('?')[1]||'':'');
+    const matches=(key,value)=>!hints.has(key)||hints.get(key)===value;
+    const enrolled=(data.enrolled||[]).filter(e=>matches('profile',e.profile.slice(0,8)));
+    const choices=data.choices.filter(r=>matches('project',r.project)&&matches('name',r.name));
+    if(!manualDevice&&!dev.value&&enrolled.length===1){
+      const profile=data.profiles.find(p=>deviceKey(p)===deviceKey(enrolled[0]));
+      if(profile){dev.value=deviceKey(profile);manualDevice=true;}
+    }
+    if(!manualRoom&&!room.value&&choices.length===1){
+      room.value=choices[0].room;
+      manualRoom=true;
+    }
+    if(initial&&targeted)dev.scrollIntoView({block:'start'});
+    initial=false;
+  }
   for(const el of box.querySelectorAll('select,textarea')){el.style.maxWidth='100%';el.style.boxSizing='border-box';}
   const pairing=document.createElement('details');
   pairing.innerHTML='<summary>이 PC의 Chrome 처음 등록하기</summary>'+
@@ -682,6 +702,7 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
     }
   }
   const deviceKey=p=>[p.device,p.profile,p.host].join('/');
+  const allSync=find('#sync-approve-all'),summary=find('#sync-summary');
   const startSync=find('#sync-approve'),testSync=find('#sync-test'),panels=find('#sync-panels');
   const duration=find('#sync-duration'),syncInfo=find('#sync-info'),syncList=find('#sync-list');
   function renderSyncs(){
@@ -714,6 +735,9 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
       syncList.append(line);
     }
   }
+  function allPaired(r){
+    return r?.panels?.length===3&&['chatgpt-web','claude-web','gemini-web'].every(k=>r.panels.includes(k));
+  }
   function selection(){
     const r=data?.choices.find(x=>x.room===room.value);
     const d=data?.profiles.find(x=>deviceKey(x)===dev.value);
@@ -727,12 +751,36 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
     startSync.disabled=run.disabled||!data?.enrolled?.some(e=>e.device===d?.device);
     startSync.title=!r||!d?'PC와 작업방을 선택하세요':occupied?'이미 연속 동기화 중입니다':startSync.disabled?'등록된 Chrome을 선택하세요':'';
     const tag=find('#sync-panel-label');
-    tag.hidden=!r?.panels?.length;
-    if(tag.dataset.binding!==r?.panelHash){panels.checked=false;tag.dataset.binding=r?.panelHash||'';}
-    tag.querySelector('span').textContent='현재 연결된 '+(r?.panels||[]).join(', ')+' 패널에서 자동 수집한 새 질문도 다른 두 곳에 전송 (패널 연결 만료까지, 첨부 제외)';
+    tag.hidden=!r?.panels?.length||allPaired(r);
+    tag.style.display=tag.hidden?'none':'block';
+    panels.disabled=busy||tag.hidden;
+    if(tag.hidden||tag.dataset.binding!==r?.panelHash){panels.checked=false;tag.dataset.binding=r?.panelHash||'';}
+    const names={'chatgpt-web':'ChatGPT','claude-web':'Claude','gemini-web':'Gemini'};
+    const sources=(r?.panels||[]).map(x=>names[x]||x).join(', ');
+    tag.querySelector('span').textContent=sources+' 패널에서 자동 수집한 새 질문도 다른 두 곳에 전송 (패널 연결 만료까지, 첨부 제외)';
+    allSync.hidden=!allPaired(r)||!!occupied;
+    allSync.disabled=allSync.hidden||startSync.disabled;
+    startSync.textContent=panels.checked?'패스키로 선택한 패널 포함 시작':allPaired(r)?'패스키로 작업방만 시작':'패스키로 연속 동기화 시작';
+    const panelInfo=sources?'입력 패널 '+r.panels.length+'/3 · '+sources:'연결된 입력 패널 없음 · 작업방에서 보낸 질문만 처리합니다.';
+    summary.textContent=!d||!r?'등록된 온라인 Chrome과 작업방을 선택하세요.':
+      occupied?'이미 승인된 동기화가 있습니다. 아래 실행 내역을 확인하세요.':
+      !data.enrolled?.some(e=>e.device===d.device)?'등록된 Chrome을 선택하세요.':
+      [d.host,d.profile.slice(0,8),r.project,r.name,'승인 대기',panelInfo].join(' · ');
+    if(allPaired(r)&&!startSync.disabled){
+      summary.textContent+=' · 3사 패널을 포함하면 각 패널에서 자동 수집한 새 질문을 다른 두 곳에도 보냅니다. 패널 연결 만료까지 적용하며 첨부는 제외합니다.';
+    }
     return {d,r};
   }
-  dev.onchange=room.onchange=selection;
+  dev.onchange=()=>{manualDevice=true;selection();};
+  room.onchange=()=>{manualRoom=true;selection();};
+  panels.onchange=selection;
+  window.addEventListener('hashchange',()=>{
+    if(busy||!/^#sync-settings(?:\?|$)/.test(location.hash))return;
+    initial=true;manualDevice=manualRoom=false;
+    dev.value=room.value='';panels.checked=false;
+    selection();
+    void load();
+  });
   async function load(){
     if(reading||busy)return;
     reading=true;
@@ -743,15 +791,7 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
       showLinks(data.enrolled||[]);renderSyncs();
       fill(dev,data.profiles,deviceKey,p=>p.host+' · '+(p.device.startsWith('chrome:')?'Chrome':p.device)+' · '+p.profile.slice(0,8));
       fill(room,data.choices,r=>r.room,r=>r.project+' · '+r.name);
-      if(initial&&location.hash.startsWith('#sync-settings')){
-        const candidates=data.profiles.filter(p=>data.enrolled?.some(e=>e.device===p.device));
-        if(candidates.length===1)dev.value=deviceKey(candidates[0]);
-        const filter=new URLSearchParams(location.hash.split('?')[1]||'').get('project');
-        const rooms=data.choices.filter(r=>!filter||r.project===filter);
-        if(rooms.length===1)room.value=rooms[0].room;
-        dev.scrollIntoView({block:'start'});
-      }
-      initial=false;
+      preselect();
       selection();
       msg.textContent=!data.profiles.length?'V2 Chrome 연결기가 온라인인 PC가 없습니다.':!data.choices.length?'세 대화를 연결하고 동기화를 허용한 작업방이 없습니다.':'';
       jobs.replaceChildren();
@@ -767,19 +807,22 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
         jobs.append(p);
       }
     }catch(e){
-      startSync.disabled=run.disabled=true;data=null;
+      data=null;selection();
+      startSync.disabled=allSync.disabled=run.disabled=true;
       syncList.textContent='현재 연속 동기화 상태를 확인할 수 없습니다. 연결이 복구되면 다시 표시합니다.';
       jobs.replaceChildren();
       msg.textContent='연결 상태를 확인할 수 없습니다. '+e.message;
     }
     finally{reading=false;}
   }
-  async function authorize(continuous){
+  async function authorize(continuous,includeAll=false){
     const {d,r}=selection();
     if(!d||!r||busy||!available()||(continuous?startSync:run).disabled)return;
+    if(includeAll&&(!continuous||!allPaired(r)||allSync.disabled))return;
+    const withPanels=continuous&&(includeAll||panels.checked);
     busy=true;
     const input=find('textarea');
-    startSync.disabled=testSync.disabled=panels.disabled=duration.disabled=input.disabled=run.disabled=room.disabled=dev.disabled=true;
+    startSync.disabled=allSync.disabled=testSync.disabled=panels.disabled=duration.disabled=input.disabled=run.disabled=room.disabled=dev.disabled=true;
     syncInfo.textContent='';
     try{
       const sum=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(r.targets)));
@@ -787,7 +830,7 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
       const cmd={...d,project:r.project,room:r.room,id:crypto.randomUUID(),targetHash,prompt:input.value.trim()};
       const prefix=continuous?'sync-':'';
       if(continuous)Object.assign(cmd,{prompt:'',duration:Number(duration.value),test:testSync.checked,
-        panels:panels.checked,panelHash:r.panelHash});
+        panels:withPanels,panelHash:r.panelHash});
       await exclusiveCeremony('approve',async()=>{
         const o=await call(prefix+'options',cmd);
         const response=await webauthn.startAuthentication({optionsJSON:deviceOptions(o.optionsJSON,{method:selectedMethod()})});
@@ -798,6 +841,7 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
     }catch(e){syncInfo.textContent='승인 또는 실행 상태 확인이 필요합니다. '+e.message;}
     finally{busy=false;testSync.disabled=panels.disabled=duration.disabled=input.disabled=dev.disabled=room.disabled=false;await load();}
   }
+  allSync.onclick=()=>authorize(true,true);
   startSync.onclick=()=>authorize(true);
   run.onclick=()=>authorize(false);
   find('#chrome-read').onclick=load;

@@ -215,9 +215,10 @@ test('Chrome rejects duplicate tabs, stale documents, and unapproved page change
   await assert.rejects(other.inject({id:1,href:chat,document:'abc'},()=>{},[]),/TAB/);
 });
 
-test('V2 permission center on a phone viewport displays exact targets and approves and revokes a single run',{skip:!chromiumPath,timeout:30000},async t=>{
+for(const withPanels of [false,true])
+test('V2 permission center on a phone viewport selects only exact targets and requires a gesture for '+(withPanels?'three panels':'room only'),{skip:!chromiumPath,timeout:30000},async t=>{
   const {chromium}=createRequire(import.meta.url)('playwright');
-  const {f,key,session,device,code,pulse,hello}=await pairFixture(t);
+  const {f,key,session,device,code,pulse,hello,cmd}=await pairFixture(t);
   pulse();await hello();
   const browser=await chromium.launch({executablePath:chromiumPath,headless:true,args:['--disable-background-networking']});
   t.after(()=>browser.close());
@@ -258,11 +259,55 @@ test('V2 permission center on a phone viewport displays exact targets and approv
     assert.ok((await device({op:'hello'})).idle);
     assert.deepEqual(errors,[]);
     assert.ok(await page.locator('#chrome-control').evaluate(el=>el.scrollWidth<=el.clientWidth));
-    await page.selectOption('#chrome-device',await page.locator('#chrome-device option[value^="chrome:"]').getAttribute('value'));
-    await page.click('#sync-approve');
+    // Only an unambiguous enrolled Chrome may be selected. No login,
+    // forwarding or passkey prompt is triggered by opening a link.
+    await page.reload();
+    await page.waitForSelector('#sync-approve:enabled');
+    assert.match(await page.inputValue('#chrome-device'),/^chrome:/);
+    assert.equal(await page.inputValue('#chrome-room'),f.room);
+    assert.equal(await page.isVisible('#sync-panel-label'),false);
+    assert.equal(await page.isVisible('#sync-approve-all'),false);
+    assert.match(await page.innerText('#sync-summary'),/입력 패널 없음/);
+    await page.selectOption('#chrome-room','');
+    await page.click('#chrome-read');
+    await page.waitForLoadState('networkidle');
+    assert.equal(await page.inputValue('#chrome-room'),'');
+    const path=f.origin+'/v2/permissions#sync-settings?project=';
+    await page.goto(path+'other&profile=xxxx0000');
+    await page.waitForFunction(()=>document.querySelector('#chrome-device').value==='');
+    assert.equal(await page.inputValue('#chrome-room'),'');
+    assert.ok(await page.isDisabled('#sync-approve'));
+    if(withPanels){
+      const pair=link=>{
+        const {code}=f.act('live_start',{provider:link.provider,link_id:link.link_id,mode:'panel',scope:'shared',confirm:true});
+        f.links.live.handle(f.svc.directory,code,{action:'pair',target:sha(JSON.stringify([link.url])),mode:'panel'});
+      };
+      const [one,two,three]=f.list().links;
+      pair(one);
+      await page.goto(path+'project-a&profile='+cmd.profile.slice(0,8));
+      await page.waitForSelector('#sync-approve:enabled');
+      assert.equal(await page.inputValue('#chrome-room'),f.room);
+      assert.equal(await page.isVisible('#sync-approve-all'),false);
+      assert.equal(await page.isChecked('#sync-panels'),false);
+      assert.match(await page.innerText('#sync-summary'),/1\/3/);
+      pair(two);pair(three);
+      await page.click('#chrome-read');
+      await page.waitForSelector('#sync-approve-all:enabled');
+      assert.equal(await page.isChecked('#sync-panels'),false);
+      assert.equal(signCount,2);
+      assert.ok((await hello()).idle);
+      await page.click('#sync-approve-all');
+    }else{
+      await page.goto(path+'project-a&profile='+cmd.profile.slice(0,8));
+      await page.waitForSelector('#sync-approve:enabled');
+      assert.equal(signCount,2);
+      await page.click('#sync-approve');
+    }
     await page.waitForSelector('#sync-list button');
     assert.equal(signCount,3);
     assert.ok((await page.innerText('#sync-list')).includes('대기 2건'));
+    if(withPanels)assert.match(await page.innerText('#sync-list'),/입력 패널 chatgpt-web, claude-web, gemini-web/);
+    else assert.doesNotMatch(await page.innerText('#sync-list'),/입력 패널/);
     assert.ok(await page.locator('#chrome-control').evaluate(el=>el.scrollWidth<=el.clientWidth));
     const roomPath=await page.getAttribute('#sync-list a','href');
     await page.goto(f.origin+roomPath);
