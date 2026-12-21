@@ -116,7 +116,7 @@ test('V2 accepts exact room receipts, rejects changed reload and coalesces a pan
 // The browser renderer, draft functions, HTTP APIs, WebAuthn verification and DB are real.
 // Network is intercepted. Provider pages and the extension transport are local doubles.
 const chromiumPath=process.env.CHROMIUM_PATH;
-for(const standalone of [false,true])test((standalone?'Paired Chrome':'Device agent')+' · Three sites, two peer replies into ChatGPT, 8 distinct receipts and 4 persistent reloads',{skip:!chromiumPath},async t=>{
+for(const standalone of [false,true,'sync'])test((standalone==='sync'?'Continuous Chrome':standalone?'Paired Chrome':'Device agent')+' · Three sites, two peer replies into ChatGPT, 8 distinct receipts and 4 persistent reloads',{skip:!chromiumPath},async t=>{
   const {chromium}=createRequire(import.meta.url)('playwright');
   const s=standalone?await pairFixture(t):await setup(t);
   const {f,owner}=s;
@@ -125,9 +125,10 @@ for(const standalone of [false,true])test((standalone?'Paired Chrome':'Device ag
     s.pulse();await s.hello();
     const {device:id}=await owner('pair',await s.signPair());
     await s.hello();
-    const command={...s.cmd,device:id};
-    const o=await owner('options',command);
-    const accepted=await owner('approve',{...command,challenge_id:o.challenge_id,response:s.key.assertion(o.optionsJSON.challenge,2)});
+    const auto=standalone==='sync';
+    const command={...s.cmd,device:id,...(auto?{test:true,panels:false,duration:604800}:{})};
+    const o=await owner(auto?'sync-options':'options',command);
+    const accepted=await owner(auto?'sync-approve':'approve',{...command,challenge_id:o.challenge_id,response:s.key.assertion(o.optionsJSON.challenge,2)});
     assert.equal(accepted.id,command.id);
   }else await s.approve();
   const browser=await chromium.launch({executablePath:chromiumPath,headless:true,args:['--disable-background-networking']});
@@ -184,7 +185,15 @@ for(const standalone of [false,true])test((standalone?'Paired Chrome':'Device ag
   assert.equal(clicks.length,4);
   assert.ok(clicks[3].includes(clicks[1].split(' ')[0]+'-OK')&&clicks[3].includes(clicks[2].split(' ')[0]+'-OK'));
   assert.equal(f.list().head,8);
-  const [job]=(await owner('list')).jobs;
+  const [job]=(await owner('list')).jobs.filter(j=>j.state==='complete');
+  if(standalone==='sync'){
+    assert.equal(await cycle({io,api,sleep:()=>Promise.resolve()}),'complete');
+    assert.deepEqual(reloads,[...sources,chat,...sources,chat]);
+    assert.equal(new Set(clicks).size,8);
+    assert.ok(clicks[7].includes(clicks[5].split(' ')[0]+'-OK')&&!clicks[7].includes(clicks[1].split(' ')[0]));
+    assert.equal(f.list().head,16);
+    assert.equal((await owner('list')).syncs[0].completed,2);
+  }
   assert.equal(job.state,'complete');
   const query=project=>callRoomTool({rooms:f.rooms,actor:f.actor,scopedProjectId:project,name:'rian_v2_room_status',args:{room_id:f.room}});
   const report=(await query('project-a')).chrome_cycle;
@@ -194,7 +203,7 @@ for(const standalone of [false,true])test((standalone?'Paired Chrome':'Device ag
   await assert.rejects(query('project-b'),/ROOM_NOT_FOUND/);
   assert.deepEqual(job.receipts.map(r=>[r.question,r.answer,r.verified]),[[1,2,true],[3,4,true],[5,6,true],[7,8,true]]);
   assert.equal(await cycle({io,api}),'idle');
-  assert.equal(clicks.length,4);
+  assert.equal(clicks.length,standalone==='sync'?8:4);
   assert.ok(f.rooms.getRoom(f.actor,f.room).messages.every(x=>!/EXCLUDED|OUTSIDE|OLD/.test(x.body)));
 });
 test('Chrome rejects duplicate tabs, stale documents, and unapproved page changes',async()=>{
@@ -206,7 +215,7 @@ test('Chrome rejects duplicate tabs, stale documents, and unapproved page change
   await assert.rejects(other.inject({id:1,href:chat,document:'abc'},()=>{},[]),/TAB/);
 });
 
-test('V2 permission center on a phone viewport displays exact targets and approves and revokes a single run',{skip:!chromiumPath,timeout:18000},async t=>{
+test('V2 permission center on a phone viewport displays exact targets and approves and revokes a single run',{skip:!chromiumPath,timeout:30000},async t=>{
   const {chromium}=createRequire(import.meta.url)('playwright');
   const {f,key,session,device,code,pulse,hello}=await pairFixture(t);
   pulse();await hello();
@@ -215,11 +224,12 @@ test('V2 permission center on a phone viewport displays exact targets and approv
   const page=await browser.newPage({serviceWorkers:'block',viewport:{width:390,height:850}});
   const errors=[];
   page.on('pageerror',e=>errors.push(e.message));
-  page.setDefaultTimeout(4000);
+  page.setDefaultTimeout(8000);
   let signCount=0;await page.exposeFunction('testSign',challenge=>key.assertion(challenge,++signCount));
   await page.route('**/*',async route=>{
     const req=route.request(),url=new URL(req.url());
     if(url.origin!==f.origin)return route.abort();
+    if(url.pathname.endsWith('/events'))return route.fulfill({status:204});
     if(url.pathname==='/v2/permissions/vendor.js')return route.fulfill({contentType:'text/javascript',
       body:'window.SimpleWebAuthnBrowser={browserSupportsWebAuthn:()=>true,startAuthentication:({optionsJSON})=>window.testSign(optionsJSON.challenge)};'});
     const res=await fetch(f.base+url.pathname+url.search,{method:req.method(),redirect:'manual',
@@ -248,6 +258,23 @@ test('V2 permission center on a phone viewport displays exact targets and approv
     assert.ok((await device({op:'hello'})).idle);
     assert.deepEqual(errors,[]);
     assert.ok(await page.locator('#chrome-control').evaluate(el=>el.scrollWidth<=el.clientWidth));
+    await page.selectOption('#chrome-device',await page.locator('#chrome-device option[value^="chrome:"]').getAttribute('value'));
+    await page.click('#sync-approve');
+    await page.waitForSelector('#sync-list button');
+    assert.equal(signCount,3);
+    assert.ok((await page.innerText('#sync-list')).includes('대기 2건'));
+    assert.ok(await page.locator('#chrome-control').evaluate(el=>el.scrollWidth<=el.clientWidth));
+    const roomPath=await page.getAttribute('#sync-list a','href');
+    await page.goto(f.origin+roomPath);
+    await page.fill('#sync-text','테스트 전용 안건');
+    await page.click('#sync-form button');
+    await page.waitForFunction(()=>document.querySelector('#sync-status')?.textContent.includes('대기 3'));
+    await page.goto(f.origin+'/v2/permissions');
+    await page.click('#sync-list button');
+    await page.waitForFunction(()=>document.querySelector('#sync-list')?.textContent.includes('철회'));
+    assert.equal((await hello()).idle,true);
+    assert.equal(signCount,3);
+    assert.deepEqual(errors,[]);
   }catch(e){throw Error(e.message+' '+errors.join(',')+' '+(await page.innerText('body')).slice(0,580));}
 });
 
@@ -370,4 +397,172 @@ test('Enrollment rejects stale requests, invalidated passkeys and offline worker
   auth.revokeCredential({tenant:'first',owner:'ann',id:key.id});
   assert.equal((await owner('list')).enrolled.length,0);
   assert.equal((await hello()).device,'PAIR_REQUIRED');
+});
+
+async function prepareSync(t){
+  const s=await pairFixture(t);
+  s.pulse();await s.hello();
+  const {device}=await s.owner('pair',await s.signPair());
+  await s.hello();
+  const cmd={...s.cmd,id:randomUUID(),device,duration:86400,panels:false,test:false};
+  let counter=1;
+  async function proof(p=cmd){
+    const o=await s.owner('sync-options',p);
+    assert.ok(o.optionsJSON,o.error);
+    return {...p,challenge_id:o.challenge_id,response:s.key.assertion(o.optionsJSON.challenge,++counter)};
+  }
+  async function begin(p=cmd){
+    const r=await s.owner('sync-approve',await proof(p));
+    assert.equal(r.id,p.id,r.error);
+  }
+  const submit=(prompt='새 질문',request=randomUUID(),extra={})=>s.owner('sync-submit',{...cmd,request,prompt,...extra});
+  const api=x=>s.device(x,s.secret);
+  return {...s,cmd,proof,begin,submit,api};
+}
+async function finish(s,expected=[0,1,2,3]){
+  const logs=[];
+  for(const step of expected){
+    const p=await s.hello();
+    assert.equal(p.step,step,JSON.stringify(p));
+    assert.equal((await s.api({...p,op:'claim'})).state,'sending');
+    const pair={...p,question:p.text,answer:p.marker+'-OK',qhash:sha(p.marker+'q'),ahash:sha(p.marker+'a')};
+    assert.equal((await s.api({...pair,op:'capture'})).state,'verify');
+    const r=await s.api({...pair,op:'verified'});
+    assert.equal(r.state,step===3?'complete':'ready',r.error);
+    logs.push(p);
+  }
+  return logs;
+}
+test('Continuous sync uses its own challenge and binds mode, duration, test, panel, grant and device',async t=>{
+  const s=await prepareSync(t);
+  const {cmd,owner,f}=s;
+  for(const patch of [{test:true},{duration:3600},{id:randomUUID()}]){
+    const proof=await s.proof();
+    assert.equal((await owner('sync-approve',{...proof,...patch})).status,403);
+    assert.equal((await owner('sync-approve',proof)).status,403);
+  }
+  assert.equal((await owner('approve',await s.proof())).status,403);
+  assert.equal((await owner('sync-options',{...cmd,panels:true})).status,403);
+  assert.equal((await owner('sync-options',{...cmd,device:'test'})).status,403);
+  assert.equal((await owner('sync-options',{...cmd,duration:1e10})).status,403);
+  const one=await owner('options',cmd);
+  assert.equal((await owner('sync-approve',{...cmd,challenge_id:one.challenge_id,response:s.key.assertion(one.optionsJSON.challenge,9)})).status,403);
+  await s.begin();
+  assert.equal((await owner('sync-options',cmd)).status,403);
+  assert.equal((await owner('options',cmd)).status,403);
+  for(const patch of [{id:randomUUID()},{room:randomUUID()},{project:'project-b'},{prompt:' '},{prompt:'가'.repeat(2001)}])
+    assert.equal((await s.submit('ok',randomUUID(),patch)).status,403);
+  assert.equal((await owner('sync-submit',cmd,f.own)).status,403);
+  assert.equal((await owner('sync-submit',cmd,null,'https://example.org')).status,403);
+  f.post('prior text');assert.equal((await s.hello()).idle,true);
+});
+test('Continuous sync restarts, outlives a cookie and drains encrypted owner requests without self-relay',async t=>{
+  const s=await prepareSync(t);
+  const {f,cmd,owner}=s;
+  await s.begin();
+  const key=randomUUID();
+  const a=await s.submit('FIRST-ONLY',key);
+  assert.equal((await s.submit('FIRST-ONLY',key)).id,a.id);
+  assert.equal((await s.submit('changed',key)).status,403);
+  const b=await s.submit('SECOND-ONLY');
+  assert.notEqual(a.id,b.id);
+  assert.ok(!JSON.stringify(await owner('list')).includes('FIRST-ONLY'));
+  f.advance(1900);
+  await f.stop();await f.start();s.pulse();
+  assert.equal((await owner('list')).status,401);
+  const first=await finish(s);
+  assert.ok(first.every(j=>j.id===a.id&&j.text.includes('FIRST-ONLY')&&!j.text.includes('SECOND-ONLY')));
+  assert.ok(first[3].text.includes(first[1].marker+'-OK')&&first[3].text.includes(first[2].marker+'-OK'));
+  const second=await finish(s);
+  assert.ok(second.every(j=>j.id===b.id&&j.text.includes('SECOND-ONLY')&&!j.text.includes('FIRST-ONLY')));
+  assert.equal(f.list().head,16);
+  assert.equal((await s.hello()).idle,true);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM passkey_challenges WHERE kind='approve_chrome_sync' AND used=1").get().n,1);
+  assert.equal(f.store.db.prepare("SELECT state FROM chrome_sync_grants WHERE id=?").get(cmd.id).state,'active');
+});
+for(const why of ['stop','unpair','credential','unlink','pause','expiry','uncertain','timeout']){
+  test('Continuous sync blocks both new claims and pending work after '+why,async t=>{
+    const s=await prepareSync(t);
+    const {f,cmd,owner}=s;
+    await s.begin({...cmd,test:true,duration:3600});
+    const plan=await s.hello();
+    assert.equal(plan.state,'ready');
+    if(why==='stop')assert.ok((await owner('sync-stop',cmd)).stopped);
+    if(why==='unpair')await owner('unpair',cmd);
+    if(why==='credential')s.auth.revokeCredential({tenant:'first',owner:'ann',id:s.key.id});
+    if(why==='unlink'||why==='pause'){
+      const link_id=f.list().links.find(x=>x.provider==='gemini-web').link_id;
+      if(why==='pause'){
+        f.act('sync_toggle',{link_id,paused:true});f.act('sync_toggle',{link_id,paused:false});
+      }else f.act('unlink',{link_id,after:0});
+    }
+    if(why==='expiry'||why==='timeout'){f.advance(why==='expiry'?3601:601);s.pulse();}
+    if(why==='uncertain'){
+      await s.api({...plan,op:'claim'});
+      assert.equal((await s.hello()).state,'uncertain');
+      await s.api({...plan,op:'fail',reason:'UNCERTAIN'});
+    }
+    assert.equal((await s.api({...plan,op:'claim'})).status,403);
+    await owner('list');
+    const next=await s.hello();
+    assert.ok(!next.id);
+    assert.equal(f.store.db.prepare("SELECT count(*) n FROM chrome_cycles_v1 WHERE state IN ('queued','ready','sending','verify')").get().n,0);
+    assert.equal((await s.submit()).status===200,false);
+  });
+}
+for(const provider of ['chatgpt-web','claude-web','gemini-web']){
+  test('Continuous sync accepts fresh paired '+provider+' input once and never echoes it back',async t=>{
+    const s=await prepareSync(t);
+    const {f,cmd,owner}=s;
+    const link=f.list().links.find(l=>l.provider===provider);
+    const open=()=>{
+      const {code}=f.act('live_start',{provider,link_id:link.link_id,mode:'panel',scope:'shared',confirm:true});
+      const target=sha(JSON.stringify([link.url]));
+      const handle=(token,x)=>f.links.live.handle(f.svc.directory,token,{target,mode:'panel',...x});
+      const p=handle(code,{action:'pair'});
+      return (role,body,more={})=>handle(p.token,{...p,action:'publish',auto:true,role,body,event_id:'webturn-'+sha(randomUUID()),...more});
+    };
+    const put=open();
+    put('user','기존 글');
+    const panelHash=(await owner('list')).choices[0].panelHash;
+    await s.begin({...cmd,panels:true,panelHash});
+    put('assistant','기존 답변');
+    put('user','RIAN-test fake');put('assistant','auto');
+    put('user','file',{attachments:['X']});put('assistant','ignore');
+    put('user','manual',{auto:false});put('assistant','ignore');
+    assert.ok((await s.hello()).idle);
+    const event_id='webturn-'+sha('source');
+    put('user','OWNER-QUESTION',{event_id});put('assistant','PEER-ANSWER');
+    put('user','OWNER-QUESTION',{event_id});put('assistant','echo');
+    const order=['chatgpt-web','claude-web','gemini-web','chatgpt-web'];
+    const steps=[0,1,2,3].filter(i=>i===3||order[i]!==provider);
+    const rounds=await finish(s,steps);
+    assert.ok(rounds.every(j=>j.text.includes('OWNER-QUESTION')));
+    if(provider!=='chatgpt-web')assert.match(rounds.at(-1).text,/PEER-ANSWER/);
+    assert.ok((await s.hello()).idle);
+    const fresh=open();
+    fresh('user','replacement');fresh('assistant','replacement answer');
+    assert.ok((await s.hello()).idle);
+  });
+}
+
+test('Continuous queue expires stale waiting work without sending it, and enforces its cap',async t=>{
+  const s=await prepareSync(t);
+  await s.begin();
+  for(let i=0;i<16;i++)assert.equal((await s.submit('enqueue '+i)).status,200);
+  assert.equal((await s.submit()).error,'CHROME_QUEUE_FULL');
+  s.f.advance(3601);s.pulse();
+  assert.equal((await s.hello()).idle,true);
+  assert.equal(s.f.store.db.prepare("SELECT count(*) n FROM chrome_cycles_v1 WHERE state='expired'").get().n,16);
+  assert.equal(s.f.list().head,0);
+});
+test('Continuous cancellation between send and result never promotes the next round or stores a late reply',async t=>{
+  const s=await prepareSync(t);
+  await s.begin({...s.cmd,test:true});
+  const p=await s.hello();
+  assert.equal((await s.api({...p,op:'claim'})).state,'sending');
+  await s.owner('sync-stop',s.cmd);
+  assert.equal((await s.api({...p,op:'capture',question:p.text,answer:p.marker+'-OK',qhash:sha('q'),ahash:sha('a')})).status,403);
+  assert.equal((await s.hello()).idle,true);
+  assert.equal(s.f.list().head,0);
 });

@@ -1,5 +1,5 @@
 // Per-install credentials are restricted to the Chrome endpoint. A pairing is
-// not a job grant. Every cycle still needs its own scoped owner assertion.
+// not a job grant. A run or continuous sync requires separate scoped owner authorization.
 import {createHash, randomUUID} from 'node:crypto';
 const sha=x=>createHash('sha256').update(x).digest('hex');
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;

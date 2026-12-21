@@ -1,4 +1,5 @@
 // V2 only. A device can consume a bounded plan, never arbitrary Chrome actions.
+import {chromeSync} from './chrome-sync.mjs';
 import {chromeEnrollment} from './chrome-enrollment.mjs';
 import {createHash, randomUUID} from 'node:crypto';
 const digest=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
@@ -21,10 +22,16 @@ export function chromeControl({store,rooms,directory,authStore,authenticationOpt
     CREATE UNIQUE INDEX IF NOT EXISTS chrome_active_device ON chrome_cycles_v1(tenant,device) WHERE `+active+
     ';CREATE UNIQUE INDEX IF NOT EXISTS chrome_active_room ON chrome_cycles_v1(room) WHERE '+active);
   const enrollment=chromeEnrollment({store,rooms,directory,authStore,authenticationOptions,verifyAssertion,clock});
+  const sync=chromeSync({store,rooms,now,links,scope,order,limit:LIMIT});
+  // Correlate the paired test client within one deployment only. Never log
+  // identifiers, tokens, messages, URLs, or a digest of a message.
+  const connected=new Set(),launch=process.env.RAILWAY_DEPLOYMENT_ID||randomUUID();
+  const testTag=x=>digest([launch,x.host,x.profile.slice(0,8)]).slice(0,12);
   function expire(){
     enrollment.expire();
+    sync.expire();
     db.prepare("UPDATE chrome_cycles_v1 SET state='expired' WHERE "+active+` AND (deadline<=?
-      OR NOT EXISTS(SELECT 1 FROM owner_center_sessions WHERE sha=session AND expires>?)
+      OR (session NOT LIKE 'sync:%' AND NOT EXISTS(SELECT 1 FROM owner_center_sessions WHERE sha=session AND expires>?))
       OR NOT EXISTS(SELECT 1 FROM passkey_credentials WHERE id=credential AND status='ACTIVE'))`).run(now(),now());
     db.prepare('DELETE FROM chrome_profiles_v1 WHERE seen<?').run(now()-86400);
     db.prepare('DELETE FROM chrome_cycles_v1 WHERE deadline<?').run(now()-7*86400);
@@ -40,10 +47,10 @@ export function chromeControl({store,rooms,directory,authStore,authenticationOpt
       return {provider,id:x.link_id,url:x.url};
     });
   }
-  function scope(actor,x){
+  function scope(actor,x,online=true){
     const targets=links(actor,x.room,x.project);
     check(uuid.test(x.id)&&uuid.test(x.profile),'CHROME_IDS');
-    check(db.prepare('SELECT 1 FROM chrome_profiles_v1 WHERE tenant=? AND owner=? AND device=? AND profile=? AND host=? AND seen>?')
+    if(online)check(db.prepare('SELECT 1 FROM chrome_profiles_v1 WHERE tenant=? AND owner=? AND device=? AND profile=? AND host=? AND seen>?')
       .get(actor.tenantId,actor.id,x.device,x.profile,x.host,now()-135),'CHROME_OFFLINE');
     check(typeof x.prompt==='string'&&x.prompt.length<=2000&&x.prompt===x.prompt.trim(),'CHROME_PROMPT');
     if(x.prompt)rooms.validateMessage(x.prompt);
@@ -55,29 +62,35 @@ export function chromeControl({store,rooms,directory,authStore,authenticationOpt
     const {actor,session}=auth,{tenant,owner,sha:sessionSha}=session;
     expire();
     if(['pair-info','pair-options','pair','unpair'].includes(action))return enrollment.owner(auth,action,x,stillLoggedIn);
+    if(action==='sync-stop')return sync.stop(actor,x.id);
+    if(action==='sync-submit')return sync.submit(actor,x);
     if(action==='list'){
       const profiles=db.prepare('SELECT device,profile,host FROM chrome_profiles_v1 WHERE tenant=? AND owner=? AND seen>?').all(tenant,owner,now()-135);
-      const jobs=db.prepare('SELECT id,device,project,room,state,step,receipts,reason,deadline FROM chrome_cycles_v1 WHERE tenant=? AND owner=? ORDER BY rowid DESC LIMIT 12')
+      const jobs=db.prepare("SELECT id,device,project,room,state,step,receipts,reason,deadline,CASE WHEN session LIKE 'sync:%' THEN substr(session,6) END AS sync_id FROM chrome_cycles_v1 WHERE tenant=? AND owner=? ORDER BY rowid DESC LIMIT 12")
         .all(tenant,owner).map(j=>({...j,receipts:events(j)}));
       const choices=[];
       for(const r of rooms.listRooms(actor,{limit:100})){
         try{
           const targets=links(actor,r.room_id,r.project_id);
-          choices.push({room:r.room_id,project:r.project_id,name:r.name,targets});
+          const panels=sync.panelSources(r.room_id);
+          choices.push({room:r.room_id,project:r.project_id,name:r.name,targets,panelHash:panels.hash,panels:panels.providers});
         }catch{ /* Only complete, active triplets are eligible. */ }
       }
-      return {profiles,choices,jobs,enrolled:enrollment.list(actor)};
+      return {profiles,choices,jobs,enrolled:enrollment.list(actor),syncs:sync.list(actor)};
     }
     if(action==='stop'){
       check(uuid.test(x.id));
       const r=db.prepare("UPDATE chrome_cycles_v1 SET state='revoked' WHERE id=? AND tenant=? AND owner=? AND "+active).run(x.id,tenant,owner);
       return {stopped:!!r.changes};
     }
-    check(['options','approve'].includes(action));
-    const scopeHash=scope(actor,x);
+    const continuous=action==='sync-options'||action==='sync-approve';
+    check(continuous||['options','approve'].includes(action));
+    sync.free(x);
+    const compute=()=>continuous?sync.binding(actor,x).signed:scope(actor,x);
+    const scopeHash=compute();
     check(x.targetHash===digest(links(actor,x.room,x.project)),'CHROME_LINK_CHANGED');
-    const binding={kind:'approve_chrome',tenant,owner,sessionSha};
-    if(action==='options'){
+    const binding={kind:continuous?'approve_chrome_sync':'approve_chrome',tenant,owner,sessionSha};
+    if(action==='options'||action==='sync-options'){
       const keys=authStore.credentials(tenant,owner);
       check(keys.length,'CHROME_PASSKEY_REQUIRED');
       const optionsJSON=await authenticationOptions(keys);
@@ -90,7 +103,9 @@ export function chromeControl({store,rooms,directory,authStore,authenticationOpt
       check(proof.scope_hash===scopeHash && proof.request_id===x.id);
       key=await verifyAssertion(x.response,proof.challenge,tenant,owner);
     }catch{throw Error('CHROME_PROOF_REJECTED');}
-    check(stillLoggedIn()&&scope(actor,x)===scopeHash&&authStore.credential(key.id));
+    check(stillLoggedIn()&&compute()===scopeHash&&authStore.credential(key.id));
+    if(continuous)return sync.issue(actor,x,key.id,scopeHash);
+    sync.free(x);
     const secret=store.encrypt(Buffer.from(JSON.stringify(x.prompt)),'chrome:'+x.id);
     const deadline=Math.min(now()+LIMIT,session.expires_at);
     const inserted=db.prepare(`INSERT OR IGNORE INTO chrome_cycles_v1 VALUES(?,?,?,?,?,?,?,?,?,?,?,?, 'ready',0,'[]',?,NULL,?,?,?)`)
@@ -108,14 +123,27 @@ export function chromeControl({store,rooms,directory,authStore,authenticationOpt
       db.prepare(`INSERT INTO chrome_profiles_v1 VALUES(?,?,?,?,?,?) ON CONFLICT(tenant,owner,device,profile)
         DO UPDATE SET seen=excluded.seen,host=excluded.host WHERE seen<excluded.seen-25 OR host<>excluded.host`).run(...ids,now());
     }
+    if(x.op==='hello'&&auth.via==='chrome-profile'){
+      if(!connected.has(deviceId)){
+        connected.add(deviceId);
+        if(process.env.RIAN_STAGE_ONLY==='1')console.info('RIAN_SYNC_V1 paired_online',testTag(x));
+      }
+      sync.promote(auth,ids);
+    }
     const j=db.prepare('SELECT * FROM chrome_cycles_v1 WHERE tenant=? AND owner=? AND device=? AND profile=? AND host=? AND '+active).get(...ids);
     if(!j&&x.op==='hello')return {idle:true,device:deviceId};
     check(j,'CHROME_INACTIVE');
+    sync.checkJob(auth,j);
     const receipts=events(j);
     const change=(state,step=j.step,reason=null)=>{
       const r=db.prepare('UPDATE chrome_cycles_v1 SET state=?,step=?,receipts=?,reason=? WHERE id=? AND state=? AND step=? AND deadline>?')
         .run(state,step,JSON.stringify(receipts),reason,j.id,j.state,j.step,now());
       check(r.changes===1,'CHROME_STALE');
+      if(j.session.startsWith('sync:')&&process.env.RIAN_STAGE_ONLY==='1'){
+        const type=db.prepare('SELECT source FROM chrome_sync_items WHERE id=?').get(j.id)?.source;
+        if(type==='test')console.info('RIAN_SYNC_V1 test',testTag(j),digest(j.session).slice(0,10),digest(j.id).slice(0,8),
+          state,step,receipts.filter(r=>r.verified).length,reason||'');
+      }
       return {state,step};
     };
     if(x.op==='fail'&&j.id===x.id&&j.step===x.step){
@@ -161,13 +189,14 @@ export function chromeControl({store,rooms,directory,authStore,authenticationOpt
       rooms.validateMessage(x.answer);
       const q=save('사용자 질문',text,x.qhash);
       const a=save('AI 답변',x.answer,x.ahash);
-      receipts.push({provider,question:q.seq,answer:a.seq,answer_id:a.message_id,verified:false});
+      receipts.splice(j.step,0,{provider,question:q.seq,answer:a.seq,answer_id:a.message_id,verified:false});
       return change('verify');
     }
     if(x.op==='verified'){
       check(j.state==='verify'&&x.question===text&&x.answer===answer(j.step),'CHROME_RELOAD');
       receipts[j.step].verified=true;
-      return change(j.step===3?'complete':'ready',j.step+1);
+      const next=j.step+(receipts[j.step+1]?.origin&&receipts[j.step+1].provider===order[j.step+1]?2:1);
+      return change(next===4?'complete':'ready',next);
     }
     throw Error('CHROME_STALE');
   }
@@ -182,5 +211,11 @@ export function chromeControl({store,rooms,directory,authStore,authenticationOpt
     return {id:item.id,state:item.state,verified_steps:item.step,reason:item.reason,
       execution_path:'web_live',receipts:events(item).map(({provider,question,answer,verified})=>({provider,question,answer,verified}))};
   };
-  return {owner,worker,enrollment};
+  function roomSync(actor,room){
+    expire();
+    const g=sync.list(actor,room).find(row=>row.state==='active');
+    if(!g)return null;
+    return {id:g.id,host:g.host,queued:g.queued,running:g.running,expires:g.expires};
+  }
+  return {owner,worker,enrollment,roomSync};
 }

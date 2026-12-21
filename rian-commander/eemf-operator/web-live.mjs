@@ -195,11 +195,13 @@ export class WebLive {
         : '';
       const label=g.mode==='panel'?(roleTag?`리안 패널 · ${roleTag}`:'리안 패널'):'연결기';
       const body='['+names[g.provider]+' · '+label+']\n'+input.body.trim()+attachNote;
-      return this.record(actor,{...g,id:g.link_id},capture?'capture':g.mode,input.event_id,body,'web:'+g.provider,{
+      const saved=this.record(actor,{...g,id:g.link_id},capture?'capture':g.mode,input.event_id,body,'web:'+g.provider,{
         sourceProvider:g.provider,
         targetProviders:Array.isArray(input.target_providers)?input.target_providers:null,
         reviewRound:Number.isInteger(input.review_round)?input.review_round:0,
       });
+      if(capture&&!saved.duplicate&&this.onPanelTurn)this.onPanelTurn(actor,g,input,saved);
+      return saved;
     }
     if(action==='feed'){
       requireOK(g.mode==='panel',unreadable);

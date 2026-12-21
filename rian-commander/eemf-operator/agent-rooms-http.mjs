@@ -620,7 +620,7 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
       return fail('CROSS_ORIGIN_BLOCKED', 403);
     }
 
-    const chromePath=/^\/v2\/rooms\/api\/chrome\/(list|stop|options|approve|pair-info|pair-options|pair|unpair)$/.exec(path);
+    const chromePath=/^\/v2\/rooms\/api\/chrome\/(list|stop|options|approve|pair-info|pair-options|pair|unpair|sync-options|sync-approve|sync-submit|sync-stop)$/.exec(path);
     if(chromePath || path==='/v2/rooms/api/bridge/chrome'){
       if(method!=='POST')return fail('METHOD_NOT_ALLOWED',405);
       try {
@@ -851,7 +851,9 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
 
       if (method === 'GET' && sub === '') {
         const includeContent = url.searchParams.get('include_content') === '1';
-        return json({room: rooms.getRoom(actor, roomId, {includeArtifactContent: includeContent})});
+        const room=rooms.getRoom(actor, roomId, {includeArtifactContent: includeContent});
+        if(auth.via==='cookie')room.chrome_sync=chrome.roomSync(actor,roomId);
+        return json({room});
       }
 
       // No links on room summaries, bridge claims, public events or generic MCP tools.

@@ -15,9 +15,15 @@ const popupHost='https://extension.example.test';
 const sourceFile=name=>readFileSync(new URL('./web-chat-extension/'+name,import.meta.url),'utf8');
 async function setup(t){
   const browser=await chromium.launch({executablePath,headless:true,args:['--disable-background-networking']});
-  t.after(async()=>browser.close());
+  let ctx;
+  t.after(async()=>{
+    try{
+      // Finish in-flight fixture requests before destroying the renderer.
+      if(ctx){await ctx.setOffline(true);await ctx.unrouteAll({behavior:'wait'});}
+    }finally{await browser.close();}
+  });
   const f=await fixture(t);
-  const ctx=await browser.newContext({locale:'ko-KR',viewport:{width:1440,height:960},serviceWorkers:'block'});
+  ctx=await browser.newContext({locale:'ko-KR',viewport:{width:1440,height:960},serviceWorkers:'block'});
   const session=new OwnerCenterStore({store:f.store,rpID:new URL(f.origin).hostname})
     .createSession({tenant:'first',owner:'ann',method:'password'});
   await ctx.addCookies([{name:'__Host-rian_owner',value:session.token,url:f.origin,secure:true,httpOnly:true,sameSite:'Strict'}]);

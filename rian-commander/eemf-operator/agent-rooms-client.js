@@ -46,6 +46,9 @@
   const badge = (v, custom = null) => '<span class="badge ' + badgeClass(v) + '">' + esc(custom || label(v)) + '</span>';
   const notice = (msg, error = false) => { $('notice').textContent = msg; $('notice').classList.toggle('error', error); };
   const readableError = code => ({
+    CHROME_SYNC_INACTIVE:'동기화가 종료됐습니다. V2 권한센터를 확인하세요.',
+    CHROME_QUEUE_FULL:'현재 16건을 처리하고 있습니다. 완료 후 보내세요.',
+    CHROME_PROMPT:'웹 3사에는 1자에서 2,000자까지 전송할 수 있습니다.',
     WEB_PANEL_REQUIRED:'선택한 작업방에서 대상 웹 패널을 모두 연결하고 일시정지를 해제하세요.',
     WEB_PANEL_TARGET:'대상 웹 서비스를 선택해 주세요.',
     REVIEW_SEALED:'이미 승인된 검토입니다. 새 검토에서 다시 요청하세요.',
@@ -395,6 +398,9 @@
         '<section class="chat-card" aria-label="AI 대화">' +
           '<div id="room-heading" class="chat-top"></div>' +
           '<div id="room-timeline" class="timeline" role="log" aria-label="대화 기록"></div>' +
+          '<form id="sync-form" class="composer" hidden><label for="sync-text"><strong>웹 3사 연속 동기화</strong> <small id="sync-status"></small></label>'+
+            '<textarea id="sync-text" name="prompt" rows="2" maxlength="2000" required placeholder="ChatGPT · Claude · Gemini에 보낼 새 질문"></textarea>'+
+            '<div class="row-between"><a href="/v2/permissions#chrome-control">권한 관리</a><button type="submit">웹 3사로 보내기</button></div></form>'+
           '<form id="ask-form" class="composer">' +
             '<div id="mention-bar" class="mention-bar"></div>' +
             '<div class="composer-controls">' +
@@ -466,6 +472,7 @@
     const target = $('ask-target');
     if (!target) return;
     $('ask-form').hidden=!!room.review_team;
+    $('ask-form').style.display=room.review_team||(room.chrome_sync&&!room.participants.some(p=>LOCAL.has(p.provider)))?'none':'';
     if(room.mobile_worker){
       target.replaceChildren(new Option('휴대폰 명령','phone'));
       $('ask-device').replaceChildren(new Option(room.mobile_worker,room.mobile_worker));
@@ -547,6 +554,14 @@
     }
     webPanel.tick(room.messages?.at(-1)?.seq || 0);
     current = room;
+    const sync=room.chrome_sync;
+    if($('sync-form').dataset.grant!==(sync?.id||'')){
+      $('sync-text').value='';
+      $('sync-form').dataset.grant=sync?.id||'';
+    }
+    $('sync-form').hidden=!sync;
+    $('sync-form').style.display=sync?'block':'none';
+    if(sync)$('sync-status').textContent=sync.host+' · 실행 '+sync.running+' · 대기 '+sync.queued;
     const coord = room.participants.find(p => p.participant_id === room.coordinator_id);
     const result = presentation(room);
     const roster = room.participants.map(p => {
@@ -1058,6 +1073,23 @@
     ev.preventDefault();
     if (!current || busy) return;
     const form = ev.target, id = current.room_id, path = '/v2/rooms/api/rooms/' + id, body = Object.fromEntries(new FormData(form).entries());
+    if(form.id==='sync-form'){
+      const grant=current.chrome_sync;
+      if(!grant)return;
+      const input=$('sync-text'),button=form.querySelector('button');
+      const prompt=input.value.trim();
+      if(form.lastPrompt!==prompt||form.lastGrant!==grant.id){
+        form.lastPrompt=prompt;form.lastGrant=grant.id;form.request=crypto.randomUUID();
+      }
+      input.disabled=button.disabled=true;
+      await action(async()=>{
+        await api('/v2/rooms/api/chrome/sync-submit',{method:'POST',body:{
+          id:grant.id,project:current.project_id,room:id,request:form.request,prompt}});
+        input.value='';form.lastPrompt=null;
+      },'3사 전송 대기열에 등록했습니다.');
+      input.disabled=button.disabled=false;
+      return;
+    }
     if (form.id === 'ask-form' && current.mobile_worker) {
       switchView('mobile');
       $('phone-text').value=body.body||'';
@@ -1196,7 +1228,10 @@
   if(location.hash==='#review')switchView('review');
   else if(location.hash==='#mobile')switchView('mobile');
   loadProviders();
-  loadRooms().catch(e => notice(readableError(e.message), true));
+  loadRooms().then(()=>{
+    const match=/^#room=([a-f0-9-]{36})$/.exec(location.hash);
+    if(match&&!selected)return openRoom(match[1]);
+  }).catch(e => notice(readableError(e.message), true));
   setInterval(loadProviders, 20000);
   setInterval(refresh, 12000);
 })();
