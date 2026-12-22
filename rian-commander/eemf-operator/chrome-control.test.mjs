@@ -361,6 +361,28 @@ test('V2 permission center on a phone viewport selects only exact targets and re
     else if(withPanels)assert.match(await page.innerText('#sync-list'),/입력 패널 chatgpt-web, claude-web, gemini-web/);
     else assert.doesNotMatch(await page.innerText('#sync-list'),/입력 패널/);
     assert.ok(await page.locator('#chrome-control').evaluate(el=>el.scrollWidth<=el.clientWidth));
+    if(withPanels==='direct'){
+      // The extension can read all three tabs even when the first composer is busy.
+      await page.evaluate(()=>{Object.defineProperty(document,'hidden',{configurable:true,value:true});});
+      const initial=await device(emptyReport,secret);
+      await device({...emptyReport,grant:initial.grant,ready:providers},secret);
+      const first=await hello();
+      assert.equal(first.step,0);
+      const held=await device({op:'fail',id:first.id,step:first.step,reason:'COMPOSER'},secret);
+      assert.equal(held.state,'queued');
+      // No click or visibility event wakes the status view while the AI tab is active.
+      await page.waitForSelector('#sync-list [data-recheck]:enabled');
+      assert.match(await page.title(),/입력창 확인/);
+      await page.evaluate(()=>{delete document.hidden;document.dispatchEvent(new Event('visibilitychange'));});
+      assert.match(await page.innerText('#sync-health'),/시험 보류/);
+      assert.match(await page.innerText('#sync-summary'),/첫 전송 전/);
+      assert.match(await page.innerText('#sync-list'),/초안과 첨부/);
+      assert.ok((await hello()).idle);
+      await page.click('#sync-list [data-recheck]');
+      await page.waitForFunction(()=>!document.querySelector('#sync-list [data-recheck]'));
+      assert.doesNotMatch(await page.title(),/입력창 확인/);
+      assert.equal(signCount,3);
+    }
     const roomPath=await page.getAttribute('#sync-list a','href');
     await page.goto(f.origin+roomPath);
     await page.fill('#sync-text','테스트 전용 안건');
