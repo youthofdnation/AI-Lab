@@ -150,6 +150,7 @@ export function chromeControl({store,rooms,directory,authStore,authenticationOpt
             const a=sync.acceptance(ids);
             if(a)console.info('RIAN_SYNC_V1 acceptance',testTag(x),'tests',a.tests,'passed',a.passed,'verified',a.verified,'records',a.records,'panels',a.panels);
             else console.info('RIAN_SYNC_V1 no_active_grant',testTag(x));
+            if(a?.directCount!==undefined)console.info('RIAN_SYNC_V1 roundtrip',testTag(x),'origins',a.directCount);
           }catch{console.warn('RIAN_SYNC_V1 receipt_check_failed');}
         }
       }
@@ -166,7 +167,7 @@ export function chromeControl({store,rooms,directory,authStore,authenticationOpt
       check(r.changes===1,'CHROME_STALE');
       if(j.session.startsWith('sync:')&&process.env.RIAN_STAGE_ONLY==='1'){
         const type=db.prepare('SELECT source FROM chrome_sync_items WHERE id=?').get(j.id)?.source;
-        if(type==='test'&&state==='complete')connected.delete(deviceId);
+        if((type==='test'||type==='direct')&&state==='complete')connected.delete(deviceId);
         if(type==='test')console.info('RIAN_SYNC_V1 test',testTag(j),digest(j.session).slice(0,10),digest(j.id).slice(0,8),
           state,step,receipts.filter(r=>r.verified).length,reason?.split('_').slice(0,2).join('_')||'');
       }

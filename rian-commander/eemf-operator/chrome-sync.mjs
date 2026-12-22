@@ -245,6 +245,44 @@ export function chromeSync({store,rooms,now,links,scope,order,limit}){
     return stats;
   }
   const isDirect=g=>JSON.parse(g.streams).some(s=>s.direct===true);
+  // A trial or a ready tab is not evidence of a user turn. For each source
+  // reconcile one completed round with the original pair, both peer pairs
+  // and the final ChatGPT pair. Inspect only receipt and provenance metadata.
+  function directOrigins(g){
+    if(!isDirect(g))return [];
+    const rows=db.prepare(`SELECT i.request,j.receipts FROM chrome_sync_items i
+      JOIN chrome_cycles_v1 j ON j.id=i.id AND j.session='sync:'||i.grant_id
+      WHERE i.grant_id=? AND i.source='direct' AND j.state='complete' AND j.step=4
+        AND j.tenant=? AND j.owner=? AND j.room=? AND j.project=? AND j.device=?
+        AND j.profile=? AND j.host=? AND j.credential=? ORDER BY i.rowid DESC`)
+      .iterate(g.id,g.tenant,g.owner,g.room,g.project,g.device,g.profile,g.host,g.credential);
+    const message=db.prepare(`SELECT m.id FROM agent_room_messages m JOIN agent_web_origin w ON w.message_id=m.id
+      WHERE m.room_id=? AND m.seq=? AND m.from_id=? AND w.channel='capture' AND w.source_provider=?`);
+    const verified=new Set(),used=new Set();
+    for(const row of rows){
+      let pairs;
+      try{pairs=JSON.parse(row.receipts);}catch{continue;}
+      if(!Array.isArray(pairs)||pairs.length!==order.length)continue;
+      const origin=pairs.findIndex(p=>p?.origin===true);
+      if(origin<0||origin>=sources.length||verified.has(order[origin]))continue;
+      const ids=new Set();
+      const valid=order.every((provider,i)=>{
+        const p=pairs[i];
+        if(p?.provider!==provider||p.verified!==(i!==origin)||(i!==origin&&p.origin)||
+          !Number.isSafeInteger(p.question)||!Number.isSafeInteger(p.answer)||p.answer<=p.question)return false;
+        const q=message.get(g.room,p.question,'web:'+provider,provider);
+        const a=message.get(g.room,p.answer,'web:'+provider,provider);
+        if(!q||!a||a.id!==p.answer_id||(i===origin&&q.id!==row.request)||used.has(q.id)||used.has(a.id))return false;
+        ids.add(q.id);ids.add(a.id);
+        return true;
+      });
+      if(!valid||ids.size!==8)continue;
+      for(const id of ids)used.add(id);
+      verified.add(order[origin]);
+      if(verified.size===sources.length)break;
+    }
+    return sources.filter(p=>verified.has(p));
+  }
   function readiness(g){
     if(!isDirect(g))return {};
     const r=reader(g.device,g.profile);
@@ -310,7 +348,7 @@ export function chromeSync({store,rooms,now,links,scope,order,limit}){
     if(!g)return null;
     const panels=JSON.parse(g.streams).filter(s=>s.expires>now()&&
       db.prepare('SELECT 1 FROM agent_web_live WHERE id=? AND paired=1').get(s.id)).length;
-    return {...testAudit(g),panels};
+    return {...testAudit(g),panels,...(isDirect(g)?{directCount:directOrigins(g).length}:{})};
   }
   function list(actor,room=null){
     const grants=db.prepare(`SELECT * FROM chrome_sync_grants
@@ -322,7 +360,9 @@ export function chromeSync({store,rooms,now,links,scope,order,limit}){
         count(*) FILTER(WHERE state IN ${live}) running,count(*) FILTER(WHERE state='complete') completed
         FROM chrome_cycles_v1 WHERE session=?`).get('sync:'+g.id);
       const hold=row.state==='active'?db.prepare("SELECT id,reason,deadline FROM chrome_cycles_v1 WHERE session=? AND state='queued' AND reason GLOB 'HOLD_*' LIMIT 1").get('sync:'+g.id):null;
-      return {...g,...stats,...readiness(row),hold,acceptance:testAudit(row),panels:JSON.parse(streams).filter(s=>s.expires>now()&&
+      return {...g,...stats,...readiness(row),hold,acceptance:testAudit(row),
+        ...(row.state==='active'&&isDirect(row)?{directOrigins:directOrigins(row)}:{}),
+        panels:JSON.parse(streams).filter(s=>s.expires>now()&&
         db.prepare('SELECT 1 FROM agent_web_live WHERE id=? AND paired=1').get(s.id)).map(s=>s.provider)};
     });
   }

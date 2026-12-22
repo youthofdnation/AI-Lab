@@ -797,6 +797,54 @@ test('Direct reader requires fresh distinct consent, authenticated device, all t
   assert.equal((await s.api(watch)).enabled,false);
   assert.ok((await s.hello()).idle);
 });
+test('Direct evidence counts each originating site once with all eight distinct room records, survives restart, and excludes trials and room messages',async t=>{
+  const old=process.env.RIAN_STAGE_ONLY;
+  t.after(()=>{if(old===undefined)delete process.env.RIAN_STAGE_ONLY;else process.env.RIAN_STAGE_ONLY=old;});
+  process.env.RIAN_STAGE_ONLY='1';
+  const signals=[];
+  t.mock.method(console,'info',(...args)=>{if(args[0]?.startsWith('RIAN_SYNC_V1'))signals.push(args.join(' '));});
+  const s=await preparePreflight(t),grant=s.cmd.id;
+  const origins=async()=>(await s.owner('list')).syncs[0].directOrigins;
+  await s.ready();
+  await finish(s);await finish(s);
+  await s.submit('ROOM-ONLY');await finish(s);
+  assert.deepEqual(await origins(),[]);
+  const jobs=[];
+  for(const [n,i] of [0,0,1,2].entries()){
+    const msg={op:'input',grant,url:[chat,claude,gem][i],provider:providers[i],
+      question:'PRIVATE-TURN-'+n,answer:'PRIVATE-RESULT-'+n,attachments:false,qhash:sha('in'+n),ahash:sha('out'+n)};
+    const made=await s.api(msg);
+    assert.equal(made.duplicate,false);
+    assert.equal((await s.api(msg)).duplicate,true);
+    assert.deepEqual(await origins(),providers.slice(0,n===1?1:i));
+    await finish(s,[0,1,2,3].filter(v=>v!==i));
+    assert.deepEqual(await origins(),providers.slice(0,i+1));
+    jobs.push(made.id);
+  }
+  await s.f.stop();await s.f.start();s.pulse();
+  assert.equal((await s.hello()).idle,true);
+  assert.deepEqual(await origins(),providers);
+  assert.match(signals.at(-1),/^RIAN_SYNC_V1 roundtrip [a-f0-9]{12} origins 3$/);
+  assert.ok(!signals.some(line=>['PRIVATE-','ROOM-ONLY',s.cmd.host,s.cmd.profile,s.cmd.room,s.cmd.device,grant,...jobs,...providers].some(v=>line.includes(v))));
+  const db=s.f.store.db;
+  const load=id=>JSON.parse(db.prepare('SELECT receipts FROM chrome_cycles_v1 WHERE id=?').get(id).receipts);
+  const last=load(jobs[3]);
+  for(const bad of [
+    load(jobs[2]),
+    last.map((p,i)=>i===3?{...p,verified:false}:p),
+    last.map((p,i)=>i===3?last[0]:p),
+    last.map((p,i)=>i===2?{...p,answer_id:randomUUID()}:p),
+    last.map((p,i)=>i===1?{...p,provider:providers[2]}:p)
+  ]){
+    db.prepare('UPDATE chrome_cycles_v1 SET receipts=? WHERE id=?').run(JSON.stringify(bad),jobs[3]);
+    assert.deepEqual(await origins(),providers.slice(0,2));
+  }
+  assert.equal(db.prepare("SELECT count(*) n FROM passkey_challenges WHERE kind='approve_chrome_sync' AND used=1").get().n,1);
+  await s.owner('sync-stop',s.cmd);
+  await s.api(emptyReport);
+  await s.begin({...s.cmd,id:randomUUID(),directInputs:true});
+  assert.deepEqual(await origins(),[]);
+});
 test('Direct mode sees the three test tails, preserves a single ceremony beyond 8h and excludes old, changed and attached turns',async t=>{
   const s=await prepareSync(t);
   const grant=s.cmd.id;
@@ -835,6 +883,7 @@ test('Direct mode sees the three test tails, preserves a single ceremony beyond 
   assert.equal(s.f.list().head,18);
   const next=await finish(s,[0,2,3]);
   assert.ok(next.every(j=>j.text.includes('OWNER')));
+  assert.equal((await s.owner('list')).status,401);
   assert.ok((await s.hello()).idle);
   assert.equal(s.f.store.db.prepare("SELECT count(*) n FROM passkey_challenges WHERE kind='approve_chrome_sync' AND used=1").get().n,1);
   s.f.advance(16*3600);s.pulse();

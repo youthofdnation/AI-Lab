@@ -742,6 +742,10 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
       if(g.state==='active'&&g.directInputs){
         line.textContent+='세 대화 직접 연결 · 입력 준비 '+g.ready.length+'/3 · ';
         if(g.acceptance?.tests)line.textContent+='시험 응답 감지 '+g.observed.length+'/3 · ';
+        const origins=g.directOrigins||[];
+        line.textContent+='직접 입력한 질문의 왕복 확인 '+origins.length+'/3'+
+          (origins.length?' ('+origins.map(p=>names[p]).join(', ')+')':'')+' · ';
+        if(origins.length<3)line.textContent+='연결 시험은 제외합니다. 각 사이트에서 보낸 새 질문이 다른 두 곳에 전달되고 최종 답변까지 저장되면 집계됩니다. ';
       }
       if(g.state==='active'&&!data.profiles.some(p=>p.device===g.device))
         line.textContent+='Chrome 응답 대기 중 · ';
