@@ -161,9 +161,9 @@ export function chromeControl({store,rooms,directory,authStore,authenticationOpt
     check(j,'CHROME_INACTIVE');
     sync.checkJob(auth,j);
     const receipts=events(j);
-    const change=(state,step=j.step,reason=null)=>{
-      const r=db.prepare('UPDATE chrome_cycles_v1 SET state=?,step=?,receipts=?,reason=? WHERE id=? AND state=? AND step=? AND deadline>?')
-        .run(state,step,JSON.stringify(receipts),reason,j.id,j.state,j.step,now());
+    const change=(state,step=j.step,reason=null,deadline=j.deadline)=>{
+      const r=db.prepare('UPDATE chrome_cycles_v1 SET state=?,step=?,receipts=?,reason=?,deadline=? WHERE id=? AND state=? AND step=? AND deadline>?')
+        .run(state,step,JSON.stringify(receipts),reason,deadline,j.id,j.state,j.step,now());
       check(r.changes===1,'CHROME_STALE');
       if(j.session.startsWith('sync:')&&process.env.RIAN_STAGE_ONLY==='1'){
         const type=db.prepare('SELECT source FROM chrome_sync_items WHERE id=?').get(j.id)?.source;
@@ -174,6 +174,8 @@ export function chromeControl({store,rooms,directory,authStore,authenticationOpt
       return {state,step};
     };
     if(x.op==='fail'&&j.id===x.id&&j.step===x.step){
+      const wait=sync.waitPlan(actor,j,x.reason);
+      if(wait)return change('queued',j.step,wait.reason,wait.deadline);
       if(sync.canWait(actor,j,x.reason))return change('queued',j.step,'HOLD_'+x.reason+'_'+randomUUID());
       return change('stopped',j.step,['COMPOSER','TAB','TIMEOUT','CHANGED','LOGIN','STOP','CHECK','RESULT','NETWORK','UNCERTAIN'].includes(x.reason)?x.reason:'UNCERTAIN');
     }

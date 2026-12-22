@@ -611,7 +611,7 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
     '<p>로그아웃 후에도 계속됩니다. 권한센터에서 중지하거나 등록을 해제하면 남은 전송을 취소합니다. Chrome과 세 대화 탭을 열어 두세요. 실행 중에는 탭이 전환됩니다. 1시간이 지난 대기 요청은 버립니다.</p>'+
     '<label id="sync-panel-label" hidden style="display:none"><input type="checkbox" id="sync-panels" style="width:auto"> <span></span></label>'+
     '<label><input style="width:auto" id="sync-test" type="checkbox" checked> 시작할 때 연결 시험 2회 (총 8번 전송, 시험 기록 저장)</label>'+
-    '<div id="direct-disclosure" hidden><p><strong>시작 전</strong> ChatGPT, Claude, Gemini 대화를 각각 한 탭에서 여세요. 세 입력창에 남은 초안과 첨부는 따로 보관하고 비워 주세요. 확장의 3/3 표시는 세 대화를 읽었다는 뜻입니다.</p><p>이 PC의 위 세 대화에서 직접 보낸 새 질문과 답변을 이 작업방에 저장합니다. 새 질문은 다른 두 곳으로 보내고 Claude와 Gemini의 답변은 ChatGPT에 전달합니다. 첨부가 있는 대화 차례와 기존 기록은 제외합니다. 로그아웃 후에도 선택한 기간 동안 작동합니다. 각 시험의 첫 전송 전에 탭이나 입력창이 막히면 최대 10분 안에 이 탭으로 돌아와 같은 승인으로 재개할 수 있습니다. 기한이 지나면 연속 승인이 종료됩니다.</p></div>'+
+    '<div id="direct-disclosure" hidden><p><strong>시작 전</strong> ChatGPT, Claude, Gemini 대화를 각각 한 탭에서 여세요. 세 입력창에 남은 초안과 첨부는 따로 보관하고 비워 주세요. 확장의 3/3 표시는 세 대화를 읽었다는 뜻입니다.</p><p>이 PC의 위 세 대화에서 직접 보낸 새 질문과 답변을 이 작업방에 저장합니다. 새 질문은 다른 두 곳으로 보내고 Claude와 Gemini의 답변은 ChatGPT에 전달합니다. 첨부가 있는 대화 차례와 기존 기록은 제외합니다. 로그아웃 후에도 선택한 기간 동안 작동합니다. 탭이나 초안 때문에 전송하지 못하면 요청을 받은 시점부터 최대 1시간 동안 자동으로 다시 확인합니다. 입력창을 비우면 추가 승인 없이 전송됩니다. 기한이 지난 요청은 버리고 연속 승인은 유지합니다. 전송 여부를 확인할 수 없으면 중복 방지를 위해 중단합니다.</p></div>'+
     '<p><button id="sync-direct" hidden disabled>패스키로 3사 양방향 시작</button> <button id="sync-approve-all" hidden disabled>패스키로 3사 패널 포함 시작</button> <button id="sync-approve" disabled>패스키로 연속 동기화 시작</button></p>'+
     '</div><p id="sync-info" role="status"></p></section>'+
     '<div id="single-run"><h3>한 번만 실행</h3><label>검토할 글 (비우면 합성 연결 테스트) <textarea rows="3" cols="30" maxlength="2000"></textarea></label>'+
@@ -733,12 +733,12 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
     // Only follow a test started here. Never sign, retry or move focus from a hidden tab.
     if(!followId)return;
     const current=rows.find(x=>x.id===followId);
-    if(!current||current.state!=='active'||current.acceptance?.passed===2){
+    if(!current||current.state!=='active'||current.acceptance?.passed===2||current.expiredTests+current.acceptance?.passed===2){
       followId='';followUntil=0;
-      document.title=current?.reason==='PRECHECK_EXPIRED'?'시험 기한 만료 · RIAN':normalTitle;
+      document.title=current?.reason==='PRECHECK_EXPIRED'||current?.expiredTests?'시험 기한 만료 · RIAN':normalTitle;
       return;
     }
-    document.title=current.hold?(current.hold.reason.startsWith('HOLD_TAB_')?
+    document.title=current.hold?(current.hold.reason.includes('_TAB_')?
       '대화 탭 확인 · RIAN':'입력창 확인 · RIAN'):'연결 시험 '+current.acceptance.passed+'/2 · RIAN';
   }
   const names={'chatgpt-web':'ChatGPT','claude-web':'Claude','gemini-web':'Gemini'};
@@ -777,20 +777,25 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
       }
       line.style.overflowWrap='anywhere';
       if(g.state==='active'){
+        if(g.expiredTests)line.textContent+='기한이 지난 연결 시험 '+g.expiredTests+'건 · ';
         if(g.hold){
           const recheck=document.createElement('button');
           const note=document.createElement('strong');
-          note.append(g.hold.reason.startsWith('HOLD_TAB_')?
+          if(g.hold.automatic){
+            note.append(g.hold.reason.startsWith('WAIT_TAB_')?'세 대화를 각각 한 탭에 열어 주세요. ':
+              names[g.hold.provider]+' 입력창과 전송 버튼을 확인하세요. 초안과 첨부는 따로 보관한 후 입력창을 비워 주세요. ',
+              when(g.hold.deadline)+'까지 자동으로 다시 확인합니다. ',document.createElement('br'));
+          }else note.append(g.hold.reason.startsWith('HOLD_TAB_')?
             '세 대화를 각각 한 탭에 열어 주세요. 중복 탭도 확인하세요. ':
             'ChatGPT 입력창과 전송 버튼을 확인하세요. 남은 초안과 첨부는 따로 보관한 뒤 세 입력창을 모두 비워 주세요. ',
             when(g.hold.deadline)+'까지 재개 가능 ',document.createElement('br'));
-          recheck.textContent='입력창 다시 확인하고 시험 재개';
+          recheck.textContent=g.hold.automatic?'기다리지 않고 지금 다시 확인':'입력창 다시 확인하고 시험 재개';
           recheck.disabled=g.ready.length!==3;
           recheck.onclick=async()=>{
             recheck.disabled=true;
             try{
               await call('sync-recheck',{id:g.id,job:g.hold.id,hold:g.hold.reason});
-              syncInfo.textContent='승인된 시험을 재개합니다. 전송이 끝날 때까지 세 탭을 열어 두세요.';
+              syncInfo.textContent='다시 확인합니다. 세 탭을 열어 두세요.';
             }catch{syncInfo.textContent='현재 시험 상태와 승인 기한을 확인하세요.';}
             await load();
           };
@@ -833,7 +838,7 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
     if(!busy&&syncInfo.dataset.binding&&syncInfo.dataset.binding!==active?.id)clearResult();
     const connection=!data?'상태 조회 실패':!d?data.profiles.length?'Chrome 선택 필요':'Chrome 오프라인':
       d.host+' · Chrome 온라인'+(enrolledHere?'':' · 등록 필요');
-    const state=!data?'연결을 다시 확인하고 있습니다.':active?.hold?'연속 승인 유효 · 전송 전 시험 보류':active?
+    const state=!data?'연결을 다시 확인하고 있습니다.':active?.hold?.automatic?'연속 승인 유효 · 자동 재확인 대기':active?.hold?'연속 승인 유효 · 전송 전 시험 보류':active?
       '연속 승인 유효 · '+(active.directInputs?'대화 인식 '+active.ready.length:'입력 패널 '+active.panels.length)+'/3 · 완료 '+active.completed+'회':
       occupied?'다른 연결에서 사용 중':!d||!r?'PC와 작업방 선택 대기':!enrolledHere?'등록 대기':'연속 승인 필요';
     const banner=connection+'  /  '+state;
@@ -889,13 +894,17 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
     if(!occupied&&latest?.reason==='PRECHECK_EXPIRED'&&!direct.hidden)
       explanation=r.name+' · 이전 시험의 재개 기한이 지나 연속 승인이 종료됐습니다. 세 입력창을 비운 뒤 아래에서 양방향 동기화를 새로 시작하세요.';
     if(active?.hold){
-      explanation=r.name+' · 이번 시험은 첫 전송 전에 멈췄습니다. 기한 안에 아래 버튼으로 재개하면 패스키를 다시 입력할 필요가 없습니다.';
+      explanation=active.hold.automatic?
+        r.name+' · 전송 대기 중입니다. 탭과 입력창이 준비되면 같은 승인으로 자동 재개합니다.':
+        r.name+' · 이번 시험은 첫 전송 전에 멈췄습니다. 기한 안에 아래 버튼으로 재개하면 패스키를 다시 입력할 필요가 없습니다.';
       if(active.id===syncInfo.dataset.binding)clearResult();
-      if(!document.hidden&&focusedHold!==active.hold.reason){
-        focusedHold=active.hold.reason;
+      if(!document.hidden&&focusedHold!==active.hold.id){
+        focusedHold=active.hold.id;
         summary.scrollIntoView({block:'start'});
       }
     }
+    else if(active?.expiredTests&&!active.running&&!active.queued)
+      explanation=r.name+' · 연속 승인은 유효합니다. 연결 시험 '+active.acceptance.passed+'/2 완료 · 대기 기한이 지난 시험은 전송하지 않습니다. 새 질문을 기다립니다.';
     else if(active?.directInputs&&active.acceptance?.tests&&active.acceptance.passed<2)
       explanation=r.name+' · 양방향 승인 완료 · 대화 인식 '+active.ready.length+'/3 · 연결 시험 '+active.acceptance.passed+'/2 완료 · '+
         (active.running?'전송 중입니다. 탭을 전환하지 마세요.':active.ready.length<3?'대기 중인 탭 · '+Object.keys(names).filter(k=>!active.ready.includes(k)).map(k=>names[k]).join(', '):'전송 대기 중입니다.');
@@ -965,7 +974,7 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
       const cmd={...d,project:r.project,room:r.room,id:crypto.randomUUID(),targetHash,prompt:input.value.trim()};
       const prefix=continuous?'sync-':'';
       if(continuous)Object.assign(cmd,{prompt:'',duration:Number(duration.value),test:testSync.checked,
-        panels:withPanels,panelHash:r.panelHash,...(directInputs?{directInputs:true,...(testSync.checked?{preflight:true}:{})}:{})});
+        panels:withPanels,panelHash:r.panelHash,...(directInputs?{directInputs:true,autoWait:true,...(testSync.checked?{preflight:true}:{})}:{})});
       await exclusiveCeremony('approve',async()=>{
         stage='options';
         const o=await call(prefix+'options',cmd);

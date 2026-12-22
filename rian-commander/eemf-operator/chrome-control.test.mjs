@@ -374,9 +374,9 @@ test('V2 permission center on a phone viewport selects only exact targets and re
       await page.waitForSelector('#sync-list [data-recheck]:enabled');
       assert.match(await page.title(),/입력창 확인/);
       await page.evaluate(()=>{delete document.hidden;document.dispatchEvent(new Event('visibilitychange'));});
-      assert.match(await page.innerText('#sync-health'),/시험 보류/);
-      assert.match(await page.innerText('#sync-summary'),/첫 전송 전/);
-      assert.match(await page.innerText('#sync-list'),/초안과 첨부/);
+      assert.match(await page.innerText('#sync-health'),/자동 재확인 대기/);
+      assert.match(await page.innerText('#sync-summary'),/자동 재개/);
+      assert.match(await page.innerText('#sync-list'),/ChatGPT 입력창.*초안과 첨부/);
       assert.ok((await hello()).idle);
       await page.click('#sync-list [data-recheck]');
       await page.waitForFunction(()=>!document.querySelector('#sync-list [data-recheck]'));
@@ -964,4 +964,119 @@ test('Three isolated provider DOMs with trusted clicks, keyboard, tab checks, lo
     assert.ok((await s.hello()).idle);
   }
   assert.equal(s.f.list().head,24);
+});
+
+async function waitingSync(t,extra={}){
+  const s=await prepareSync(t);
+  await s.api(emptyReport);
+  await s.begin({...s.cmd,test:true,preflight:true,directInputs:true,autoWait:true,...extra});
+  const ready=(ready=providers)=>s.api({...emptyReport,grant:s.cmd.id,ready});
+  const fail=(p,reason='COMPOSER')=>s.api({op:'fail',id:p.id,step:p.step,reason});
+  const advance=n=>{s.f.advance(n);s.pulse();};
+  const info=async()=>(await s.owner('list')).syncs[0];
+  await ready();
+  return {...s,ready,fail,advance,info};
+}
+
+test('Auto wait must be covered by the new direct signature',async t=>{
+  const s=await prepareSync(t);
+  await s.api(emptyReport);
+  assert.equal((await s.owner('sync-options',{...s.cmd,autoWait:true})).status,403);
+  const x={...s.cmd,directInputs:true,test:true,preflight:true};
+  const before=await s.proof(x);
+  assert.equal((await s.owner('sync-approve',{...before,autoWait:true})).status,403);
+  const {autoWait,...after}=await s.proof({...x,autoWait:true});
+  assert.equal((await s.owner('sync-approve',after)).status,403);
+});
+
+test('Auto wait resumes a draft on reconnect past ten minutes, one approval and no extra sends',async t=>{
+  const s=await waitingSync(t);
+  const p=await s.hello();
+  assert.equal((await s.fail(p)).state,'queued');
+  const hold=(await s.info()).hold;
+  assert.ok(hold.automatic);
+  assert.equal(hold.provider,providers[0]);
+  assert.equal((await s.api({...p,op:'claim'})).status,403);
+  assert.equal((await s.hello()).idle,true);
+  await s.f.stop();await s.f.start();s.advance(650);
+  assert.equal((await s.hello()).idle,true);
+  await s.ready(providers.slice(0,2));assert.ok((await s.hello()).idle);
+  await s.ready();
+  const retry=await s.hello();
+  assert.equal(retry.id,p.id);assert.equal(retry.marker,p.marker);
+  assert.equal((await s.fail(retry,'TAB')).state,'queued');
+  assert.equal((await s.info()).hold.deadline,hold.deadline);
+  s.advance(181);await s.ready();
+  await finish(s);await s.ready();await finish(s);
+  assert.equal((await s.hello()).idle,true);
+  const g=await s.info();
+  assert.equal(g.state,'active');
+  assert.deepEqual(g.acceptance,{tests:2,passed:2,verified:8,records:16});
+  assert.equal(s.f.store.db.prepare("SELECT count(*) n FROM audit WHERE action='CHROME_SYNC_GRANTED'").get().n,1);
+});
+
+test('Auto wait discards stale tests but keeps a valid grant for all three fresh origins',async t=>{
+  const s=await waitingSync(t);
+  await s.fail(await s.hello());
+  s.advance(3601);await s.ready();
+  assert.ok((await s.hello()).idle);
+  assert.equal((await s.owner('list')).status,401);
+  const db=s.f.store.db;
+  assert.equal(db.prepare("SELECT count(*) n FROM chrome_cycles_v1 WHERE state='expired' AND reason='QUEUE_EXPIRED'").get().n,2);
+  for(const [i,provider] of providers.entries()){
+    const req={op:'input',grant:s.cmd.id,url:[chat,claude,gem][i],provider,
+      question:'NEW-'+i,answer:'SOURCE-'+i,attachments:false,qhash:sha('q'+i),ahash:sha('a'+i)};
+    assert.equal((await s.api(req)).duplicate,false);
+    const p=await s.hello();
+    assert.equal((await s.fail(p)).state,'queued');
+    assert.equal((await s.hello()).idle,true);
+    s.advance(21);await s.ready();
+    const plans=await finish(s,[0,1,2,3].filter(j=>i!==j));
+    assert.equal(plans[0].id,p.id);
+    assert.equal((await s.api(req)).duplicate,true);
+    assert.ok((await s.hello()).idle);
+  }
+  assert.equal(db.prepare("SELECT count(*) n FROM chrome_cycles_v1 WHERE state='complete' AND step=4").get().n,3);
+  assert.equal(db.prepare("SELECT state FROM chrome_sync_grants WHERE id=?").get(s.cmd.id).state,'active');
+  assert.equal(db.prepare("SELECT count(*) n FROM audit WHERE action='CHROME_SYNC_GRANTED'").get().n,1);
+  assert.equal(s.f.list().head,24);
+});
+test('Auto wait can only resume the outstanding step, never a previous receipt',async t=>{
+  const s=await waitingSync(t);
+  const [first]=await finish(s,[0]);
+  const second=await s.hello();
+  await s.fail(second);
+  assert.equal((await s.info()).hold.provider,providers[1]);
+  s.advance(21);await s.ready();
+  assert.equal((await s.hello()).marker,second.marker);
+  assert.equal((await s.api({...first,op:'claim'})).status,403);
+  await finish(s,[1,2,3]);
+  assert.equal((await s.info()).acceptance.passed,1);
+  assert.equal(s.f.list().head,8);
+});
+for(const cause of ['stop','expiry','claim','uncertain','offline'])
+test('Auto wait bounds after '+cause,async t=>{
+  const s=await waitingSync(t,{duration:3600});
+  const p=await s.hello();
+  if(cause==='offline'){
+    s.advance(601);await s.ready();
+    assert.ok((await s.hello()).idle);
+    s.advance(181);await s.ready();
+    assert.equal((await s.hello()).id,p.id);
+    assert.equal((await s.info()).state,'active');
+    return;
+  }
+  if(cause==='claim'||cause==='uncertain'){
+    assert.equal((await s.api({...p,op:'claim'})).state,'sending');
+    if(cause==='claim')assert.equal((await s.fail(p)).state,'stopped');
+    else s.advance(601);
+  }else{
+    await s.fail(p);
+    if(cause==='stop')await s.owner('sync-stop',s.cmd);
+    else s.advance(3601);
+  }
+  await s.ready();
+  assert.ok((await s.hello()).idle);
+  assert.notEqual(s.f.store.db.prepare('SELECT state FROM chrome_sync_grants WHERE id=?').get(s.cmd.id).state,'active');
+  assert.equal(s.f.list().head,0);
 });

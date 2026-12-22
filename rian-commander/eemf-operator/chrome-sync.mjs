@@ -57,6 +57,15 @@ export function chromeSync({store,rooms,now,links,scope,order,limit}){
           WHERE id=substr(NEW.session,6) AND state='active';
       END;
   `);
+  // New signed scopes only. A saved wait never grants a second send after a claim.
+  const autoWait=g=>JSON.parse(g.streams).some(s=>s.direct===true&&s.autoWait===true);
+  const waiting=/^WAIT_(TAB|COMPOSER)_([0-9]+)_[a-f0-9-]{36}$/;
+  function defer(g,j,why){
+    if(j.state!=='ready'||!['TAB','COMPOSER'].includes(why)||!autoWait(g))return null;
+    const at=now(),age=at-j.created,delay=age<60?20:age<300?60:180;
+    const until=Math.min(g.expires,j.created+waitLimit);
+    return {deadline:until,reason:'WAIT_'+why+'_'+(at+delay)+'_'+randomUUID()};
+  }
   function expire(){
     for(const [key,r] of readers)if(r.at<=now()-60)readers.delete(key);
     db.prepare(`UPDATE chrome_sync_grants SET state='expired',reason='GRANT_EXPIRED' WHERE state='active' AND
@@ -65,6 +74,15 @@ export function chromeSync({store,rooms,now,links,scope,order,limit}){
         AND e.host=chrome_sync_grants.host AND e.expires>?)
       OR NOT EXISTS (SELECT 1 FROM passkey_credentials c WHERE c.id=chrome_sync_grants.credential
         AND c.tenant=chrome_sync_grants.tenant AND c.owner=chrome_sync_grants.owner AND c.status='ACTIVE'))`).run(now(),now());
+    // A disconnected worker cannot have sent a ready step. A sending or verify
+    // step remains subject to the original fail-closed timeout below.
+    const lost=db.prepare("SELECT id,session,step,state,created FROM chrome_cycles_v1 WHERE state='ready' AND session LIKE 'sync:%' AND deadline<=?").all(now());
+    for(const j of lost){
+      const g=db.prepare("SELECT streams,expires FROM chrome_sync_grants WHERE id=? AND state='active' AND expires>?").get(j.session.slice(5),now());
+      const w=g&&defer(g,j,'TAB');
+      if(w)db.prepare("UPDATE chrome_cycles_v1 SET state='queued',reason=?,deadline=? WHERE id=? AND state='ready' AND step=? AND deadline<=?")
+        .run(w.reason,w.deadline,j.id,j.step,now());
+    }
     db.prepare(`UPDATE chrome_sync_grants SET state='stopped',reason='PRECHECK_EXPIRED'
       WHERE state='active' AND id IN (SELECT substr(session,6) FROM chrome_cycles_v1
       WHERE state='queued' AND reason GLOB 'HOLD_*' AND session LIKE 'sync:%' AND deadline<=?)`).run(now());
@@ -88,11 +106,12 @@ export function chromeSync({store,rooms,now,links,scope,order,limit}){
     requireOk(targets===x.targetHash,'CHROME_LINK_CHANGED');
     const p=panelSources(x.room);
     requireOk(x.preflight===undefined||(x.preflight===true&&x.directInputs===true&&x.test));
+    requireOk(x.autoWait===undefined||(x.autoWait===true&&x.directInputs===true));
     if(x.directInputs===true){
       requireOk(!x.panels && !!reader(x.device,x.profile),'CHROME_INPUT_CLIENT_REQUIRED');
       // Distinct consent. Neither a room-only nor a legacy panel assertion can
       // be used for reading the three conversations under the enrollment.
-      const streams=sources.map(provider=>({provider,direct:true,...(x.preflight?{preflight:true}:{})}));
+      const streams=sources.map(provider=>({provider,direct:true,...(x.autoWait?{autoWait:true}:{}),...(x.preflight?{preflight:true}:{})}));
       const signed=hash(['chrome-direct-input-v1',scope(actor,x),targets,e.worker,e.expires,
         x.duration,x.test,streams,backlog,waitLimit,limit,order]);
       return {signed,targets,streams,expires:Math.min(e.expires,now()+x.duration)};
@@ -178,6 +197,10 @@ export function chromeSync({store,rooms,now,links,scope,order,limit}){
       JSON.parse(g.streams).some(s=>s.direct===true&&s.preflight===true) &&
       !!db.prepare("SELECT 1 FROM chrome_sync_items WHERE id=? AND grant_id=? AND source='test'").get(j.id,g.id);
   }
+  function waitPlan(actor,j,why){
+    if(!j.session.startsWith('sync:')||j.state!=='ready')return null;
+    return defer(grant(actor,j.session.slice(5)),j,why);
+  }
   function canWait(actor,j,why){
     if(j.state!=='ready'||!['TAB','COMPOSER'].includes(why)||!j.session.startsWith('sync:'))return false;
     return firstTest(grant(actor,j.session.slice(5)),j);
@@ -185,7 +208,8 @@ export function chromeSync({store,rooms,now,links,scope,order,limit}){
   function retry(actor,x){
     const g=grant(actor,x.id);
     const j=db.prepare("SELECT * FROM chrome_cycles_v1 WHERE id=? AND state='queued' AND deadline>?").get(x.job,now());
-    requireOk(j&&firstTest(g,j)&&j.reason===x.hold&&/^HOLD_(TAB|COMPOSER)_/.test(j.reason),'CHROME_RECHECK_STALE');
+    requireOk(j&&j.session==='sync:'+g.id&&j.reason===x.hold&&
+      ((autoWait(g)&&waiting.test(j.reason))||(firstTest(g,j)&&/^HOLD_(TAB|COMPOSER)_/.test(j.reason))),'CHROME_RECHECK_STALE');
     valid(actor,g);
     requireOk(readiness(g).ready.length===3,'CHROME_TABS_NOT_READY');
     const changed=db.prepare("UPDATE chrome_cycles_v1 SET reason=NULL WHERE id=? AND state='queued' AND reason=?")
@@ -200,11 +224,15 @@ export function chromeSync({store,rooms,now,links,scope,order,limit}){
     if(!g)return;
     const j=db.prepare("SELECT * FROM chrome_cycles_v1 WHERE session=? AND state='queued' ORDER BY rowid LIMIT 1").get('sync:'+g.id);
     if(!j)return;
-    if(j.reason?.startsWith('HOLD_')||(firstTest(g,j)&&readiness(g).ready.length!==3))return;
+    if(j.reason){
+      const wait=waiting.exec(j.reason);
+      if(!wait||!autoWait(g)||Number(wait[2])>now())return;
+    }
+    if((autoWait(g)||firstTest(g,j))&&readiness(g).ready.length!==3)return;
     try{valid(auth.actor,g);}catch{stop(auth.actor,g.id);return;}
-    db.prepare(`UPDATE chrome_cycles_v1 SET state='ready',deadline=? WHERE id=? AND state='queued' AND deadline>?
+    db.prepare(`UPDATE chrome_cycles_v1 SET state='ready',reason=NULL,deadline=? WHERE id=? AND state='queued' AND deadline>?
       AND NOT EXISTS(SELECT 1 FROM chrome_cycles_v1 WHERE (device=? OR room=?) AND state IN ${live})`)
-      .run(Math.min(g.expires,now()+limit),j.id,now(),g.device,g.room);
+      .run(Math.min(g.expires,now()+limit,autoWait(g)?j.created+waitLimit:Infinity),j.id,now(),g.device,g.room);
   }
   function checkJob(auth,j){
     if(!j.session.startsWith('sync:'))return;
@@ -359,8 +387,11 @@ export function chromeSync({store,rooms,now,links,scope,order,limit}){
       const stats=db.prepare(`SELECT count(*) FILTER(WHERE state='queued') queued,
         count(*) FILTER(WHERE state IN ${live}) running,count(*) FILTER(WHERE state='complete') completed
         FROM chrome_cycles_v1 WHERE session=?`).get('sync:'+g.id);
-      const hold=row.state==='active'?db.prepare("SELECT id,reason,deadline FROM chrome_cycles_v1 WHERE session=? AND state='queued' AND reason GLOB 'HOLD_*' LIMIT 1").get('sync:'+g.id):null;
-      return {...g,...stats,...readiness(row),hold,acceptance:testAudit(row),
+      const hold=row.state==='active'?db.prepare("SELECT id,reason,deadline,step FROM chrome_cycles_v1 WHERE session=? AND state='queued' AND (reason GLOB 'HOLD_*' OR reason GLOB 'WAIT_*') ORDER BY rowid LIMIT 1").get('sync:'+g.id):null;
+      const wait=hold&&waiting.exec(hold.reason);
+      if(wait)Object.assign(hold,{automatic:true,provider:order[hold.step],next:Number(wait[2])});
+      const expiredTests=autoWait(row)?db.prepare("SELECT count(*) n FROM chrome_sync_items i JOIN chrome_cycles_v1 j ON j.id=i.id WHERE i.grant_id=? AND i.source='test' AND j.state='expired'").get(g.id).n:0;
+      return {...g,...stats,...readiness(row),hold,expiredTests,acceptance:testAudit(row),
         ...(row.state==='active'&&isDirect(row)?{directOrigins:directOrigins(row)}:{}),
         panels:JSON.parse(streams).filter(s=>s.expires>now()&&
         db.prepare('SELECT 1 FROM agent_web_live WHERE id=? AND paired=1').get(s.id)).map(s=>s.provider)};
@@ -392,5 +423,5 @@ export function chromeSync({store,rooms,now,links,scope,order,limit}){
       db.prepare("UPDATE chrome_sync_grants SET state='stopped',reason='PANEL_INPUT' WHERE id=?").run(g.id);
     }
   };
-  return {expire,panelSources,binding,free,issue,submit,stop,promote,checkJob,list,acceptance,watch,input,reader,canWait,retry};
+  return {expire,panelSources,binding,free,issue,submit,stop,promote,checkJob,list,acceptance,watch,input,reader,waitPlan,canWait,retry};
 }
