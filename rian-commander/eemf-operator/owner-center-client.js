@@ -611,12 +611,12 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
     '<p>로그아웃 후에도 계속됩니다. 권한센터에서 중지하거나 등록을 해제하면 남은 전송을 취소합니다. Chrome과 세 대화 탭을 열어 두세요. 실행 중에는 탭이 전환됩니다. 1시간이 지난 대기 요청은 버립니다.</p>'+
     '<label id="sync-panel-label" hidden style="display:none"><input type="checkbox" id="sync-panels" style="width:auto"> <span></span></label>'+
     '<label><input style="width:auto" id="sync-test" type="checkbox" checked> 시작할 때 연결 시험 2회 (총 8번 전송, 시험 기록 저장)</label>'+
-    '<p id="direct-disclosure" hidden>이 PC의 위 세 대화에서 직접 보낸 새 질문과 답변을 이 작업방에 저장합니다. 새 질문은 다른 두 곳으로 보내고 Claude와 Gemini의 답변은 ChatGPT에 전달합니다. 첨부가 있는 대화 차례와 기존 기록은 제외합니다. 로그아웃 후에도 선택한 기간 동안 작동합니다. 세 탭을 하나씩 열어 두고 입력 준비 3/3을 확인한 뒤 사용하세요.</p>'+
+    '<p id="direct-disclosure" hidden>이 PC의 위 세 대화에서 직접 보낸 새 질문과 답변을 이 작업방에 저장합니다. 새 질문은 다른 두 곳으로 보내고 Claude와 Gemini의 답변은 ChatGPT에 전달합니다. 첨부가 있는 대화 차례와 기존 기록은 제외합니다. 로그아웃 후에도 선택한 기간 동안 작동합니다. 세 대화를 각각 한 탭에 열고 입력창을 비워 두세요. 연결 시험은 입력 준비 3/3이 되면 시작합니다. 각 시험에서 첫 전송 전에 탭이나 입력창이 막히면 최대 10분간 같은 승인으로 시험을 재개할 수 있습니다.</p>'+
     '<p><button id="sync-direct" hidden disabled>패스키로 3사 양방향 시작</button> <button id="sync-approve-all" hidden disabled>패스키로 3사 패널 포함 시작</button> <button id="sync-approve" disabled>패스키로 연속 동기화 시작</button></p>'+
     '</div><p id="sync-info" role="status"></p></section>'+
-    '<h3>한 번만 실행</h3><label>검토할 글 (비우면 합성 연결 테스트) <textarea rows="3" cols="30" maxlength="2000"></textarea></label>'+
+    '<div id="single-run"><h3>한 번만 실행</h3><label>검토할 글 (비우면 합성 연결 테스트) <textarea rows="3" cols="30" maxlength="2000"></textarea></label>'+
     '<p>ChatGPT, Claude, Gemini에 각 1회 전송합니다. Claude와 Gemini의 새 답변을 ChatGPT에 함께 보내고 네 번의 질문과 답변을 작업방에 저장합니다. 각 대화를 다시 열어 기록을 확인합니다. 최대 10분간 유효합니다.</p>'+
-    '<button id="chrome-approve" disabled>패스키로 1회 승인하고 실행</button><button id="chrome-read">새로고침</button>'+
+    '<button id="chrome-approve" disabled>패스키로 1회 승인하고 실행</button></div><button id="chrome-read">새로고침</button>'+
     '<p role="status"></p><div id="chrome-jobs"></div>';
   center.before(box);
   const find=q=>box.querySelector(q),dev=find('#chrome-device'),room=find('#chrome-room'),run=find('#chrome-approve');
@@ -751,6 +751,24 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
       }
       line.style.overflowWrap='anywhere';
       if(g.state==='active'){
+        if(g.hold){
+          const recheck=document.createElement('button');
+          line.append(document.createElement('br'),g.hold.reason.startsWith('HOLD_TAB_')?
+            '세 대화를 각각 한 탭에 열어 주세요. 중복 탭도 확인하세요. ':
+            'ChatGPT 입력창과 전송 버튼을 확인하세요. 작성 중인 내용과 첨부는 따로 보관한 뒤 입력창을 비워 주세요. ',
+            when(g.hold.deadline)+'까지 재개 가능 ',document.createElement('br'));
+          recheck.textContent='입력창 다시 확인하고 시험 재개';
+          recheck.disabled=g.ready.length!==3;
+          recheck.onclick=async()=>{
+            recheck.disabled=true;
+            try{
+              await call('sync-recheck',{id:g.id,job:g.hold.id,hold:g.hold.reason});
+              syncInfo.textContent='승인된 시험을 재개합니다. 전송이 끝날 때까지 세 탭을 열어 두세요.';
+            }catch{syncInfo.textContent='현재 시험 상태와 승인 기한을 확인하세요.';}
+            await load();
+          };
+          line.append(recheck,' ');
+        }
         const link=document.createElement('a');
         link.href='/v2/rooms#room='+encodeURIComponent(g.room);
         link.textContent='작업방 열기';
@@ -783,7 +801,7 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
     if(!busy&&syncInfo.dataset.binding&&syncInfo.dataset.binding!==active?.id)clearResult();
     const connection=!data?'상태 조회 실패':!d?data.profiles.length?'Chrome 선택 필요':'Chrome 오프라인':
       d.host+' · Chrome 온라인'+(enrolledHere?'':' · 등록 필요');
-    const state=!data?'연결을 다시 확인하고 있습니다.':active?
+    const state=!data?'연결을 다시 확인하고 있습니다.':active?.hold?'연속 승인 유효 · 전송 전 시험 보류':active?
       '연속 승인 유효 · '+(active.directInputs?'입력 준비 '+active.ready.length:'입력 패널 '+active.panels.length)+'/3 · 완료 '+active.completed+'회':
       occupied?'다른 연결에서 사용 중':!d||!r?'PC와 작업방 선택 대기':!enrolledHere?'등록 대기':'연속 승인 필요';
     const banner=connection+'  /  '+state;
@@ -793,23 +811,26 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
     run.disabled=busy||!r||!d||occupied;
     startSync.disabled=run.disabled||!enrolledHere;
     direct.hidden=!!occupied||!r||!enrolledHere||!d?.inputClient;
+    const directOnly=new URLSearchParams(syncFragment().slice('#sync-settings?'.length)).get('mode')==='direct';
+    startSync.hidden=directOnly;
+    find('#single-run').hidden=directOnly;
     direct.disabled=direct.hidden||startSync.disabled;
     find('#direct-disclosure').hidden=direct.hidden;
     startSync.title=!r||!d?'PC와 작업방을 선택하세요':occupied?'이미 연속 동기화 중입니다':startSync.disabled?'등록된 Chrome을 선택하세요':'';
     const tag=find('#sync-panel-label');
-    tag.hidden=!r?.panels?.length||allPaired(r);
+    tag.hidden=directOnly||!r?.panels?.length||allPaired(r);
     tag.style.display=tag.hidden?'none':'block';
     panels.disabled=busy||tag.hidden;
     if(tag.hidden||tag.dataset.binding!==r?.panelHash){panels.checked=false;tag.dataset.binding=r?.panelHash||'';}
     const sources=(r?.panels||[]).map(x=>names[x]||x).join(', ');
     const missing=Object.keys(names).filter(key=>!r?.panels?.includes(key)).map(key=>names[key]);
-    setupLink.hidden=!r||!missing.length||!direct.hidden||!!active?.directInputs;
+    setupLink.hidden=directOnly||!r||!missing.length||!direct.hidden||!!active?.directInputs;
     if(!setupLink.hidden){
       setupLink.href='/v2/rooms#room='+encodeURIComponent(r.room)+'&panels=1';
       setupLink.textContent=missing.join(' · ')+' 입력 패널 설정 열기 ↗';
     }else setupLink.removeAttribute('href');
     tag.querySelector('span').textContent=sources+' 패널에서 자동 수집한 새 질문도 다른 두 곳에 전송 (패널 연결 만료까지, 첨부 제외)';
-    allSync.hidden=!allPaired(r)||!!occupied;
+    allSync.hidden=directOnly||!allPaired(r)||!!occupied;
     allSync.disabled=allSync.hidden||startSync.disabled;
     startSync.textContent=panels.checked?'패스키로 선택한 패널 포함 시작':'패스키로 작업방만 시작';
     const panelInfo=sources?'입력 패널 '+r.panels.length+'/3 · '+sources:'연결된 입력 패널 없음 · 작업방에서 보낸 질문만 처리합니다.';
@@ -832,6 +853,11 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
         '입력 준비 대기 중 · '+waiting.join(', ')+' · 시험 또는 전송 중에는 기다려 주세요.':
         '입력 준비 3/3 · 세 대화에 직접 쓴 새 질문도 공유합니다.');
     }else if(active&&active.panels.length<3)explanation+=' 새로 연결한 패널은 기존 승인에 자동으로 추가되지 않습니다.';
+    if(directOnly&&d&&r&&enrolledHere&&!occupied&&!d.inputClient)explanation='0.4.1 양방향 연결 신호 대기 중입니다. 세 탭과 R 아이콘의 연결 상태를 확인하세요.';
+    if(active?.hold)explanation=r.name+' · 현재 시험은 첫 전송 전에 보류됐습니다. 아래 안내에 따라 같은 승인으로 재개하세요.';
+    else if(active?.directInputs&&active.acceptance?.tests&&active.acceptance.passed<2)
+      explanation=r.name+' · 양방향 승인 완료 · 입력 준비 '+active.ready.length+'/3 · 연결 시험 '+active.acceptance.passed+'/2 완료 · '+
+        (active.running?'전송 중입니다. 탭을 전환하지 마세요.':active.ready.length<3?'대기 중인 탭 · '+Object.keys(names).filter(k=>!active.ready.includes(k)).map(k=>names[k]).join(', '):'전송 대기 중입니다.');
     if(summary.textContent!==explanation)summary.textContent=explanation;
     return {d,r};
   }
@@ -861,7 +887,7 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
       jobs.replaceChildren();
       for(const j of data.jobs){
         const p=document.createElement('p');
-        p.textContent=[j.device,j.project,j.id.slice(0,8),status[j.state],j.step+'/4',j.reason,
+        p.textContent=[j.device,j.project,j.id.slice(0,8),status[j.state],j.step+'/4',j.reason?.startsWith('HOLD_')?'전송 전 보류':j.reason,
           ...j.receipts.map(r=>r.provider+' #'+r.question+' / #'+r.answer+(r.origin?' 원본':r.verified?' 확인':' 저장'))].filter(Boolean).join(' · ');
         if(['ready','sending','verify'].includes(j.state)){
           const b=document.createElement('button');b.textContent=j.sync_id?'연속 동기화 전체 중지':'남은 전송 중지';
@@ -898,7 +924,7 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
       const cmd={...d,project:r.project,room:r.room,id:crypto.randomUUID(),targetHash,prompt:input.value.trim()};
       const prefix=continuous?'sync-':'';
       if(continuous)Object.assign(cmd,{prompt:'',duration:Number(duration.value),test:testSync.checked,
-        panels:withPanels,panelHash:r.panelHash,...(directInputs?{directInputs:true}:{})});
+        panels:withPanels,panelHash:r.panelHash,...(directInputs?{directInputs:true,...(testSync.checked?{preflight:true}:{})}:{})});
       await exclusiveCeremony('approve',async()=>{
         stage='options';
         const o=await call(prefix+'options',cmd);

@@ -318,8 +318,10 @@ test('V2 permission center on a phone viewport selects only exact targets and re
     assert.equal(await page.isVisible('#sync-direct'),false);
     if(withPanels==='direct'){
       assert.equal((await device({op:'watch',grant:'',ready:[],markers:[]},secret)).enabled,false);
-      await page.goto(path+'project-a&profile='+cmd.profile.slice(0,8));
+      await page.goto(path+'project-a&profile='+cmd.profile.slice(0,8)+'&mode=direct');
       await page.waitForSelector('#sync-direct:enabled');
+      assert.ok(await page.isHidden('#sync-approve'));
+      assert.ok(await page.isHidden('#single-run'));
       assert.equal(await page.isVisible('#sync-setup'),false);
       assert.equal(await page.isVisible('#direct-disclosure'),true);
       assert.equal(signCount,2);
@@ -700,6 +702,69 @@ test('Staging Chrome heartbeat distinguishes an idle pairing from verified synth
 import {directMonitor,userSendCount,readTarget} from './web-chat-extension/direct.js';
 const emptyReport={op:'watch',grant:'',ready:[],markers:[]};
 const providers=['chatgpt-web','claude-web','gemini-web'];
+async function preparePreflight(t){
+  const s=await prepareSync(t);
+  await s.api(emptyReport);
+  await s.begin({...s.cmd,directInputs:true,test:true,preflight:true});
+  const ready=(ready=providers)=>s.api({...emptyReport,grant:s.cmd.id,ready});
+  const fail=plan=>s.api({op:'fail',id:plan.id,step:plan.step,reason:'COMPOSER'});
+  return {...s,ready,fail};
+}
+test('Startup preflight is bound to new direct test consent',async t=>{
+  const s=await prepareSync(t);
+  await s.api(emptyReport);
+  const cmd={...s.cmd,test:true};
+  assert.equal((await s.owner('sync-options',{...cmd,preflight:true})).status,403);
+  const proof=await s.proof({...cmd,directInputs:true});
+  assert.equal((await s.owner('sync-approve',{...proof,preflight:true})).status,403);
+});
+test('Direct tests wait for all readers and resume a held first step once under the same consent',async t=>{
+  const s=await preparePreflight(t);
+  assert.equal((await s.hello()).idle,true);
+  await s.ready(providers.slice(0,2));
+  assert.equal((await s.hello()).idle,true);
+  await s.ready();
+  const plan=await s.hello();
+  assert.equal(plan.step,0);
+  assert.equal((await s.fail(plan)).state,'queued');
+  assert.equal((await s.hello()).idle,true);
+  const g=(await s.owner('list')).syncs[0];
+  const req={id:g.id,job:g.hold.id,hold:g.hold.reason};
+  assert.equal(req.job,plan.id);
+  const retry=(x=req,...args)=>s.owner('sync-recheck',x,...args);
+  assert.equal((await retry(req,null,'https://elsewhere.invalid')).status,403);
+  assert.equal((await retry({...req,hold:'HOLD_COMPOSER_invalid'})).status,403);
+  assert.equal((await retry({...req,job:randomUUID()})).status,403);
+  await s.ready([]);
+  assert.equal((await retry()).status,403);
+  await s.ready();
+  assert.ok((await retry()).resumed);
+  assert.equal((await retry()).status,403);
+  assert.equal((await finish(s))[0].id,plan.id);
+  assert.notEqual((await finish(s))[0].id,plan.id);
+  assert.equal(s.f.list().head,16);
+  assert.equal(s.f.store.db.prepare("SELECT count(*) n FROM passkey_challenges WHERE kind='approve_chrome_sync' AND used=1").get().n,1);
+});
+for(const cause of ['stop','expiry','claim'])
+test('No preflight recovery after '+cause,async t=>{
+  const s=await preparePreflight(t);
+  await s.ready();
+  const plan=await s.hello();
+  if(cause==='claim'){
+    assert.equal((await s.api({...plan,op:'claim'})).state,'sending');
+    assert.equal((await s.fail(plan)).state,'stopped');
+  }else{
+    assert.equal((await s.api({op:'fail',id:plan.id,step:0,reason:'TAB'})).state,'queued');
+    const g=(await s.owner('list')).syncs[0];
+    if(cause==='stop')await s.owner('sync-stop',s.cmd);
+    else {s.f.advance(601);s.pulse();}
+    await s.ready();
+    assert.equal((await s.owner('sync-recheck',{id:g.id,job:g.hold.id,hold:g.hold.reason})).status,403);
+  }
+  assert.equal((await s.hello()).idle,true);
+  assert.equal(s.f.list().head,0);
+  assert.notEqual(s.f.store.db.prepare("SELECT state FROM chrome_sync_grants WHERE id=?").get(s.cmd.id).state,'active');
+});
 test('Direct reader requires fresh distinct consent, authenticated device, all three tabs and the original grant',async t=>{
   const s=await prepareSync(t);
   const cmd={...s.cmd,directInputs:true};

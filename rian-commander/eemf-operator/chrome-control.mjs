@@ -63,6 +63,7 @@ export function chromeControl({store,rooms,directory,authStore,authenticationOpt
     expire();
     if(['pair-info','pair-options','pair','unpair'].includes(action))return enrollment.owner(auth,action,x,stillLoggedIn);
     if(action==='sync-stop')return sync.stop(actor,x.id);
+    if(action==='sync-recheck')return sync.retry(actor,x);
     if(action==='sync-submit')return sync.submit(actor,x);
     if(action==='list'){
       const profiles=db.prepare('SELECT device,profile,host FROM chrome_profiles_v1 WHERE tenant=? AND owner=? AND seen>?').all(tenant,owner,now()-135);
@@ -167,11 +168,12 @@ export function chromeControl({store,rooms,directory,authStore,authenticationOpt
         const type=db.prepare('SELECT source FROM chrome_sync_items WHERE id=?').get(j.id)?.source;
         if(type==='test'&&state==='complete')connected.delete(deviceId);
         if(type==='test')console.info('RIAN_SYNC_V1 test',testTag(j),digest(j.session).slice(0,10),digest(j.id).slice(0,8),
-          state,step,receipts.filter(r=>r.verified).length,reason||'');
+          state,step,receipts.filter(r=>r.verified).length,reason?.split('_').slice(0,2).join('_')||'');
       }
       return {state,step};
     };
     if(x.op==='fail'&&j.id===x.id&&j.step===x.step){
+      if(sync.canWait(actor,j,x.reason))return change('queued',j.step,'HOLD_'+x.reason+'_'+randomUUID());
       return change('stopped',j.step,['COMPOSER','TAB','TIMEOUT','CHANGED','LOGIN','STOP','CHECK','RESULT','NETWORK','UNCERTAIN'].includes(x.reason)?x.reason:'UNCERTAIN');
     }
     const prompt=JSON.parse(store.decrypt(j,'chrome:'+j.id).toString('utf8'));

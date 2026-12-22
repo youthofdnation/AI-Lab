@@ -620,7 +620,7 @@ export function createAgentRoomsHandler({store, directory, rooms, runner, memory
       return fail('CROSS_ORIGIN_BLOCKED', 403);
     }
 
-    const chromePath=/^\/v2\/rooms\/api\/chrome\/(list|stop|options|approve|pair-info|pair-options|pair|unpair|sync-options|sync-approve|sync-submit|sync-stop)$/.exec(path);
+    const chromePath=/^\/v2\/rooms\/api\/chrome\/(list|stop|options|approve|pair-info|pair-options|pair|unpair|sync-options|sync-approve|sync-submit|sync-stop|sync-recheck)$/.exec(path);
     if(chromePath || path==='/v2/rooms/api/bridge/chrome'){
       if(method!=='POST')return fail('METHOD_NOT_ALLOWED',405);
       try {
