@@ -56,6 +56,17 @@ export function ownerAssertions(auth,publicOrigin){
 }
 
 const authStyle=`
+  #chrome-control{overflow-wrap:anywhere}
+  #sync-health{background:#102039;padding:12px 14px;border-radius:8px;border-left:4px solid #87baff;line-height:1.6;font-weight:650;color:#bfdaff}
+  #sync-health[data-state=active]{border-color:#60dcb5;background:#0d3136;color:#a1f6d8}
+  #sync-health[data-state=waiting]{border-color:#f8be6b;color:#ffda9a}
+  #chrome-control select{background:#0b182b;border:1px solid #506788;color:#edf3ff;min-height:44px;box-sizing:border-box}
+  #sync-settings{background:#102139}#sync-info:empty,#sync-list:empty,#chrome-jobs:empty{display:none}
+  #sync-setup:not([hidden]){display:inline-block;padding:8px 0}
+  #sync-list button,#chrome-control #sync-approve-all:not([hidden]) + button{background:#344e70}
+  #chrome-targets{font-size:14px}#chrome-targets p{margin:.25em 0}
+  #sync-approve-all{background:#08715d}
+  @media(max-width:540px){#chrome-control select{display:block;width:100%;margin-top:5px}#sync-start button{display:block;width:100%;margin:6px 0}#sync-start [hidden]{display:none}}
   .auth{padding:16px 18px;margin:16px 0;background:#12243c;border:1px solid #345071;border-radius:14px}
   .auth strong{display:flex;align-items:center;gap:9px;color:#a2ddff;font-size:15px}
   .auth strong svg{width:21px;height:21px;flex:none}

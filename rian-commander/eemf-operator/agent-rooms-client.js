@@ -400,7 +400,7 @@
           '<div id="room-timeline" class="timeline" role="log" aria-label="대화 기록"></div>' +
           '<form id="sync-form" class="composer" hidden><label for="sync-text"><strong>웹 3사 연속 동기화</strong> <small id="sync-status"></small></label>'+
             '<textarea id="sync-text" name="prompt" rows="2" maxlength="2000" required placeholder="ChatGPT · Claude · Gemini에 보낼 새 질문"></textarea>'+
-            '<div class="row-between"><a href="/v2/permissions#chrome-control">권한 관리</a><button type="submit">웹 3사로 보내기</button></div></form>'+
+            '<div class="row-between"><a id="sync-manage" href="/v2/permissions#chrome-control">권한 관리</a><button type="submit">웹 3사로 보내기</button></div></form>'+
           '<form id="ask-form" class="composer">' +
             '<div id="mention-bar" class="mention-bar"></div>' +
             '<div class="composer-controls">' +
@@ -555,6 +555,8 @@
     webPanel.tick(room.messages?.at(-1)?.seq || 0);
     current = room;
     const sync=room.chrome_sync;
+    const syncUrl='/v2/permissions#sync-settings?room='+encodeURIComponent(room.room_id);
+    $('sync-manage').href=syncUrl;
     if($('sync-form').dataset.grant!==(sync?.id||'')){
       $('sync-text').value='';
       $('sync-form').dataset.grant=sync?.id||'';
@@ -572,7 +574,9 @@
     }).join('');
     $('room-heading').innerHTML =
       '<div class="row-between"><div class="row"><h2>' + esc(room.name) + '</h2>' + badge(result.state, result.label) + '</div>' +
-        '<div class="row"><button type="button" data-web-open="1">웹 대화 이어가기</button><button type="button" class="secondary" data-copy-room-link="1">작업방 링크 복사</button><button type="button" data-goto-invite="1">+ AI 초대</button></div></div>' +
+        '<div class="row"><button type="button" data-web-open="1">웹 대화 이어가기</button>'+
+        (room.mobile_worker?'':'<a href="'+esc(syncUrl)+'">'+(sync?'연속 동기화 관리':'3사 동기화 설정')+'</a>')+
+        '<button type="button" class="secondary" data-copy-room-link="1">작업방 링크 복사</button><button type="button" data-goto-invite="1">+ AI 초대</button></div></div>' +
       '<div class="muted">총괄 ' + esc(coord?.display_name || '미지정') + ' · 프로젝트 ' + esc(room.project_id) + ' · 공동 기억 rev ' + Number(room.memory_head_revision || 0) + (room.workspace_path ? ' · 작업공간 ' + esc(room.workspace_path) : '') + '</div>' +
       '<div class="roster-strip">' + (roster || '<small>참여 AI 없음</small>') + '</div>';
 
@@ -1228,9 +1232,11 @@
   if(location.hash==='#review')switchView('review');
   else if(location.hash==='#mobile')switchView('mobile');
   loadProviders();
-  loadRooms().then(()=>{
-    const match=/^#room=([a-f0-9-]{36})$/.exec(location.hash);
-    if(match&&!selected)return openRoom(match[1]);
+  loadRooms().then(async()=>{
+    const match=/^#room=([a-f0-9-]{36})(&panels=1)?$/.exec(location.hash);
+    if(!match)return;
+    if(!selected)await openRoom(match[1]);
+    if(match[2]&&rendered===match[1]&&selected===match[1])webPanel?.show(true);
   }).catch(e => notice(readableError(e.message), true));
   setInterval(loadProviders, 20000);
   setInterval(refresh, 12000);

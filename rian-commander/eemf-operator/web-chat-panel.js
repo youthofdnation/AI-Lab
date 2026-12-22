@@ -285,11 +285,18 @@
       $('.web-sites').replaceChildren();$('.web-body').replaceChildren();note('');
     });
     return {
-      show(){
+      show(setup=false){
         if(dialog.open||!valid())return;
         dialog.showModal();
         $('.web-body').innerHTML='<div class="row">'+button('reload','새로고침')+'</div>';
-        run(load);
+        run(async active=>{
+          await load(active);
+          if(!setup||!active())return;
+          const missing=state.links.find(l=>!(l.live||[]).some(s=>s.mode==='panel'&&s.paired&&s.expires*1000>Date.now()));
+          if(missing){provider=missing.provider;draw();}
+          const section=$('.web-live');
+          if(section){section.open=true;section.scrollIntoView({block:'nearest'});}
+        });
         poll=setInterval(()=>{
           if(!valid()||!dialog.open){clearInterval(poll);return;}
           const secret=$('#live-code');

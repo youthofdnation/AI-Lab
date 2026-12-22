@@ -226,15 +226,22 @@ test('V2 permission center on a phone viewport selects only exact targets and re
   const errors=[];
   page.on('pageerror',e=>errors.push(e.message));
   page.setDefaultTimeout(8000);
-  let signCount=0;await page.exposeFunction('testSign',challenge=>key.assertion(challenge,++signCount));
+  let signCount=0,forceLogin=false,hideChrome=false;
+  await page.exposeFunction('testSign',challenge=>key.assertion(challenge,++signCount));
   await page.route('**/*',async route=>{
     const req=route.request(),url=new URL(req.url());
     if(url.origin!==f.origin)return route.abort();
     if(url.pathname.endsWith('/events'))return route.fulfill({status:204});
     if(url.pathname==='/v2/permissions/vendor.js')return route.fulfill({contentType:'text/javascript',
       body:'window.SimpleWebAuthnBrowser={browserSupportsWebAuthn:()=>true,startAuthentication:({optionsJSON})=>window.testSign(optionsJSON.challenge)};'});
+    const omit=forceLogin&&url.pathname==='/v2/permissions';
+    if(omit)forceLogin=false;
     const res=await fetch(f.base+url.pathname+url.search,{method:req.method(),redirect:'manual',
-      headers:{cookie:'__Host-rian_owner='+session.token,origin:f.origin,'content-type':'application/json'},body:req.postData()||undefined});
+      headers:{cookie:omit?'':'__Host-rian_owner='+session.token,origin:f.origin,'content-type':'application/json'},body:req.postData()||undefined});
+    if(hideChrome&&url.pathname.endsWith('/chrome/list')){
+      const body=await res.json();
+      return route.fulfill({json:{...body,profiles:[]}});
+    }
     return route.fulfill({status:res.status,contentType:res.headers.get('content-type'),
       headers:{'content-security-policy':res.headers.get('content-security-policy')||''},body:await res.text()});
   });
@@ -268,6 +275,37 @@ test('V2 permission center on a phone viewport selects only exact targets and re
     assert.equal(await page.isVisible('#sync-panel-label'),false);
     assert.equal(await page.isVisible('#sync-approve-all'),false);
     assert.match(await page.innerText('#sync-summary'),/입력 패널 없음/);
+    assert.match(await page.innerText('#sync-health'),/온라인.*승인 필요/);
+    assert.equal(await page.getAttribute('#sync-setup','href'),'/v2/rooms#room='+f.room+'&panels=1');
+    hideChrome=true;
+    await page.click('#chrome-read');
+    await page.waitForFunction(()=>document.querySelector('#sync-health').textContent.includes('오프라인'));
+    assert.ok(await page.isDisabled('#sync-approve'));
+    hideChrome=false;
+    await page.click('#chrome-read');
+    await page.waitForSelector('#sync-approve:enabled');
+    assert.ok((await page.inputValue('#chrome-device')).includes(cmd.profile));
+    // Cross-site navigation can omit the login cookie on the initial HTML load.
+    // The session confirmation must not discard a mismatched target or trigger a grant.
+    const mismatch='#sync-settings?room='+randomUUID()+'&profile='+cmd.profile.slice(0,8);
+    forceLogin=true;
+    await page.goto('about:blank');
+    await page.goto(f.origin+'/v2/permissions'+mismatch);
+    await page.waitForSelector('#chrome-device option:nth-child(2)',{state:'attached'});
+    assert.equal(new URL(page.url()).hash,mismatch);
+    assert.equal(await page.inputValue('#chrome-room'),'');
+    assert.ok(await page.isDisabled('#sync-approve'));
+    assert.equal(signCount,2);
+    const exact='#sync-settings?room='+f.room;
+    // A shortcut to panel setup opens the missing provider, without pairing it.
+    await page.goto(f.origin+'/v2/rooms#room='+f.room+'&panels=1');
+    await page.waitForSelector('.web-chat-dialog[open] .web-live[open]');
+    assert.ok(await page.isHidden('#live-code'));
+    await page.click('.web-chat-dialog button[aria-label="닫기"]');
+    assert.equal(await page.getAttribute('#room-heading a[href*="sync-settings"]','href'),'/v2/permissions'+exact);
+    await page.click('#room-heading a[href*="sync-settings"]');
+    await page.waitForSelector('#sync-approve:enabled');
+    assert.equal(await page.inputValue('#chrome-room'),f.room);
     await page.selectOption('#chrome-room','');
     await page.click('#chrome-read');
     await page.waitForLoadState('networkidle');
@@ -305,6 +343,8 @@ test('V2 permission center on a phone viewport selects only exact targets and re
     }
     await page.waitForSelector('#sync-list button');
     assert.equal(signCount,3);
+    assert.match(await page.innerText('#sync-health'),withPanels?/승인 유효.*3\/3/:/승인 유효.*0\/3/);
+    assert.equal(await page.isVisible('#sync-start'),false);
     assert.ok((await page.innerText('#sync-list')).includes('대기 2건'));
     if(withPanels)assert.match(await page.innerText('#sync-list'),/입력 패널 chatgpt-web, claude-web, gemini-web/);
     else assert.doesNotMatch(await page.innerText('#sync-list'),/입력 패널/);
@@ -317,6 +357,7 @@ test('V2 permission center on a phone viewport selects only exact targets and re
     await page.goto(f.origin+'/v2/permissions');
     await page.click('#sync-list button');
     await page.waitForFunction(()=>document.querySelector('#sync-list')?.textContent.includes('철회'));
+    assert.match(await page.innerText('#sync-health'),/승인 필요/);
     assert.equal((await hello()).idle,true);
     assert.equal(signCount,3);
     assert.deepEqual(errors,[]);
