@@ -169,6 +169,15 @@ for(const standalone of [false,true,'sync'])test((standalone==='sync'?'Continuou
   const io={
     async open(url){await page.goto(url);await init(sources.indexOf(url));return {href:url};},
     async inject(tab,fn,args){
+      // Simulate a delayed Send button once for each continuous cycle step.
+      if(standalone==='sync'&&fn.name==='sendGate'&&!args[3]&&!tab.delayed){
+        tab.delayed=true;
+        await page.locator('button').evaluate(b=>{b.disabled=true;});
+        const blocked=await page.evaluate('('+String(fn)+')(...'+JSON.stringify(args)+')');
+        assert.equal(blocked,false);
+        await page.locator('button').evaluate(b=>{b.disabled=false;});
+        return blocked;
+      }
       const result=await page.evaluate('('+String(fn)+')(...'+JSON.stringify(args)+')');
       if(fn.name==='sendGate'&&args[3]&&result)clicks.push(args[2]);
       return result;
@@ -398,6 +407,43 @@ test('V2 permission center on a phone viewport selects only exact targets and re
   }catch(e){throw Error(e.message+' '+errors.join(',')+' '+(await page.innerText('body')).slice(0,580));}
 });
 
+test('Work editor stays inside a single named composer with the exact draft and button',{skip:!chromiumPath},async t=>{
+  const {sendGate}=await import('./web-chat-extension/cycle.js');
+  const {putDraft}=await import('./web-chat-extension/handoff.js');
+  const {chromium}=createRequire(import.meta.url)('playwright');
+  const browser=await chromium.launch({executablePath:chromiumPath,headless:true,args:['--disable-background-networking']});
+  t.after(()=>browser.close());
+  const page=await browser.newPage();
+  await page.route('**/*',r=>r.fulfill({contentType:'text/html',body:'<main></main>'}));
+  await page.goto(chat);
+  const editor='<div contenteditable="true" id="prompt-textarea" class="ProseMirror" role="textbox"><p data-placeholder="ChatGPT로 Work 시작"><br></p></div>';
+  const send='<button type="button" data-testid="send-button">전송</button>';
+  const render=html=>page.evaluate(html=>{
+    document.querySelector('main').innerHTML=html;
+    window.clicks=0;
+    document.querySelectorAll('button').forEach(b=>b.onclick=()=>window.clicks++);
+  },html);
+  const run=(fn,...args)=>page.evaluate('('+String(fn)+')(...'+JSON.stringify([chat,'chatgpt-web','approved',...args])+')');
+  for(const attr of ['id="composer-background"','data-testid="composer-root"','data-type="unified-composer"']){
+    await render('<div '+attr+'>'+editor+send+'</div>');
+    assert.equal(await run(putDraft),'draft');
+    assert.equal(await run(sendGate,false),true);
+    assert.equal(await run(sendGate,true),true);
+    assert.equal(await page.evaluate(()=>window.clicks),1);
+  }
+  for(const markup of [
+    '<div>'+editor+send+'</div>',
+    '<div id="composer-background">'+editor+'</div>'+send,
+    '<div id="composer-background">'+editor+send+send+'</div>',
+    '<div id="composer-background">'+editor+send+'<textarea>user</textarea></div>',
+    '<div id="composer-background">'+editor+send+'<div class="attachment-preview">file</div></div>'
+  ]){
+    await render(markup);
+    assert.equal(await run(putDraft),markup.includes('<textarea>')?'unknown':'draft');
+    assert.equal(await run(sendGate,true),false);
+    assert.equal(await page.evaluate(()=>window.clicks),0);
+  }
+});
 test('No click on attachment, changed draft, dialog, duplicated button, wrong URL; reload never discards a draft',{skip:!chromiumPath},async t=>{
   const {sendGate,safeToReload}=await import('./web-chat-extension/cycle.js');
   const {chromium}=createRequire(import.meta.url)('playwright');

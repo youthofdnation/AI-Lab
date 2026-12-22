@@ -10,7 +10,14 @@ export function sendGate(url,provider,text,send){
   if([...document.querySelectorAll('[role=dialog],dialog[open],iframe[src*="captcha"],[data-is-streaming=true],button[data-testid="stop-button"],button[aria-label*="중지"],button[aria-label*="Stop"]')].some(shown))return false;
   const el=document.activeElement;
   if(!el||!shown(el)||el.closest('aside,nav,header,[role=dialog]')||(!el.isContentEditable&&!el.matches('textarea')))return false;
-  const form=el.closest('form,#composer-root,[data-testid="composer"],[data-testid="chat-input"],.input-area-container,fieldset');
+  let form=el.closest('form,#composer-root,[data-testid="composer"],[data-testid="chat-input"],.input-area-container,fieldset');
+  // Work may render a standalone composer. Match only the named editor inside
+  // the known composer container, never a nearby or page-wide send button.
+  if(!form&&provider==='chatgpt-web'&&el.id==='prompt-textarea'){
+    form=el.closest('#composer-background,[data-testid="composer-root"],[data-type="unified-composer"]');
+    if(!form||form.closest('article,[role="search"],[data-message-author-role],[data-turn]')||
+       [...form.querySelectorAll('textarea,[contenteditable=true],[contenteditable="plaintext-only"]')].filter(shown).length!==1)return false;
+  }
   if(!form||Array.from(form.querySelectorAll('input[type=file]')).some(x=>x.files?.length)||
      form.querySelector('[data-testid*="attachment-preview"],[data-testid*="file-pill"],[data-testid="file-thumbnail"],.attachment-preview,[data-file-id],.uploaded-file')||
      el.querySelector('img,video,[contenteditable=false]'))return false;
@@ -95,8 +102,15 @@ export async function cycle({api,io,running=()=>true,sleep=delay,now=Date.now}){
         requireOK(before.at(-1).role==='assistant'&&!before.some(t=>t.text.includes(marker)),'CHANGED');
         guard();
         requireOK(await inject(putDraft,tab.href,provider,text)==='draft','COMPOSER');
-        await sleep(300);
-        requireOK(await inject(sendGate,tab.href,provider,text,false),'COMPOSER');
+        // Some editors enable Send after rendering. Never insert twice or
+        // repeat a claim. Each read still requires the exact approved draft.
+        let ready=false;
+        for(let probe=0;probe<5;probe++){
+          await sleep(300);
+          guard();
+          if(await inject(sendGate,tab.href,provider,text,false)){ready=true;break;}
+        }
+        requireOK(ready,'COMPOSER');
         const last=await snapshot();
         requireOK(last?.ok&&!last.isGenerating&&JSON.stringify(last.turns)===JSON.stringify(before),'CHANGED');
         guard();
