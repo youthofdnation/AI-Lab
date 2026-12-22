@@ -10,6 +10,12 @@ const sources=['chatgpt-web','claude-web','gemini-web'];
 const waitLimit=3600, backlog=16;
 export function chromeSync({store,rooms,now,links,scope,order,limit}){
   const db=store.db;
+  // Session-independent, short-lived client readiness. This grants no access.
+  const readers=new Map();
+  function reader(device,profile){
+    const r=readers.get(device);
+    return r?.profile===profile&&r.at>now()-60?r:null;
+  }
   db.exec(`
     CREATE TABLE IF NOT EXISTS chrome_sync_grants(
       id TEXT PRIMARY KEY,tenant TEXT NOT NULL,owner TEXT NOT NULL,device TEXT NOT NULL,
@@ -52,6 +58,7 @@ export function chromeSync({store,rooms,now,links,scope,order,limit}){
       END;
   `);
   function expire(){
+    for(const [key,r] of readers)if(r.at<=now()-60)readers.delete(key);
     db.prepare(`UPDATE chrome_sync_grants SET state='expired',reason='GRANT_EXPIRED' WHERE state='active' AND
       (expires<=? OR NOT EXISTS (SELECT 1 FROM chrome_enrollments e WHERE e.device=chrome_sync_grants.device
         AND e.tenant=chrome_sync_grants.tenant AND e.owner=chrome_sync_grants.owner AND e.profile=chrome_sync_grants.profile
@@ -77,6 +84,16 @@ export function chromeSync({store,rooms,now,links,scope,order,limit}){
     const targets=hash(links(actor,x.room,x.project));
     requireOk(targets===x.targetHash,'CHROME_LINK_CHANGED');
     const p=panelSources(x.room);
+    if(x.directInputs===true){
+      requireOk(!x.panels && !!reader(x.device,x.profile),'CHROME_INPUT_CLIENT_REQUIRED');
+      // Distinct consent. Neither a room-only nor a legacy panel assertion can
+      // be used for reading the three conversations under the enrollment.
+      const streams=sources.map(provider=>({provider,direct:true}));
+      const signed=hash(['chrome-direct-input-v1',scope(actor,x),targets,e.worker,e.expires,
+        x.duration,x.test,streams,backlog,waitLimit,limit,order]);
+      return {signed,targets,streams,expires:Math.min(e.expires,now()+x.duration)};
+    }
+    requireOk(x.directInputs===undefined||x.directInputs===false);
     if(x.panels)requireOk(p.streams.length && x.panelHash===p.hash,'CHROME_PANEL_CHANGED');
     const streams=x.panels?p.streams:[];
     const signed=hash(['chrome-continuous-v1',scope(actor,x),targets,e.worker,e.expires,
@@ -199,6 +216,66 @@ export function chromeSync({store,rooms,now,links,scope,order,limit}){
     stats.records=seen.size;
     return stats;
   }
+  const isDirect=g=>JSON.parse(g.streams).some(s=>s.direct===true);
+  function readiness(g){
+    if(!isDirect(g))return {};
+    const r=reader(g.device,g.profile);
+    return {directInputs:true,ready:r?.id===g.id?r.ready:[],observed:r?.id===g.id?r.observed:[]};
+  }
+  function watch(auth,ids,x){
+    requireOk(auth.via==='chrome-profile');
+    const [,,device,profile]=ids;
+    const g=db.prepare(`SELECT * FROM chrome_sync_grants WHERE tenant=? AND owner=? AND device=?
+      AND profile=? AND host=? AND state='active' AND expires>?`).get(...ids,now());
+    if(!g||!isDirect(g)){
+      readers.set(device,{profile,at:now()});
+      return {enabled:false};
+    }
+    valid(auth.actor,g);
+    const targets=links(auth.actor,g.room,g.project);
+    const ready=[],observed=[];
+    if(x.grant===g.id && Array.isArray(x.ready) && Array.isArray(x.markers)){
+      const trial=db.prepare(`SELECT c.id FROM chrome_sync_items i JOIN chrome_cycles_v1 c ON c.id=i.id
+        WHERE i.grant_id=? AND i.source='test' AND i.request='test-2' AND c.state='complete'`).get(g.id);
+      for(const [i,provider] of sources.entries()){
+        if(x.ready.includes(provider))ready.push(provider);
+        if(trial&&x.markers[i]==='RIAN-'+trial.id+'-'+(i===0?4:i+1))observed.push(provider);
+      }
+    }
+    const prev=readers.get(device);
+    if(prev?.id===g.id)for(const p of prev.observed)if(!observed.includes(p))observed.push(p);
+    readers.set(device,{profile,at:now(),id:g.id,ready,observed});
+    return {enabled:true,grant:g.id,expires:g.expires,targets:targets.map(t=>t.url)};
+  }
+  function input(auth,ids,x){
+    requireOk(auth.via==='chrome-profile' && uuid.test(x.grant));
+    const g=grant(auth.actor,x.grant);
+    requireOk(isDirect(g)&&g.device===ids[2]&&g.profile===ids[3]&&g.host===ids[4]);
+    valid(auth.actor,g);
+    const r=reader(g.device,g.profile);
+    requireOk(r?.id===g.id && r.ready.length===3);
+    const index=sources.indexOf(x.provider);
+    const target=links(auth.actor,g.room,g.project)[index];
+    requireOk(target&&target.url===x.url&&x.attachments===false);
+    requireOk(typeof x.question==='string'&&x.question.trim()&&x.question.length<=2000&&
+      !/^RIAN-/i.test(x.question.trim())&&typeof x.answer==='string'&&x.answer.trim()&&x.answer.length<=30000);
+    requireOk([x.qhash,x.ahash].every(h=>typeof h==='string'&&/^[a-f0-9]{64}$/.test(h))&&x.qhash!==x.ahash);
+    const row=db.prepare('SELECT * FROM agent_web_links WHERE room_id=? AND id=?').get(g.room,target.id);
+    const name=['ChatGPT','Claude','Gemini'][index];
+    const format=(role,body)=>'['+name+' · 리안 패널 · '+role+']\n'+body.trim();
+    const qbody=format('사용자 질문',x.question),abody=format('AI 답변',x.answer);
+    rooms.validateMessage(qbody);
+    rooms.validateMessage(abody);
+    const save=(hash,body)=>rooms.webChats.live.record(auth.actor,row,'capture','webturn-'+hash,
+      body,'web:'+x.provider,{sourceProvider:x.provider});
+    const q=save(x.qhash,qbody),a=save(x.ahash,abody);
+    requireOk(q.seq<a.seq);
+    const prior=db.prepare('SELECT grant_id FROM chrome_sync_items WHERE request=? LIMIT 1').get(q.message_id);
+    requireOk(!prior||prior.grant_id===g.id,'CHROME_DUPLICATE');
+    const origin={index,receipt:{provider:x.provider,question:q.seq,answer:a.seq,
+      answer_id:a.message_id,verified:false,origin:true}};
+    return store.transaction(()=>enqueue(auth.actor,g,q.message_id,x.question.trim(),'direct',origin));
+  }
   function acceptance(ids){
     const g=db.prepare(`SELECT * FROM chrome_sync_grants WHERE tenant=? AND owner=? AND device=?
       AND profile=? AND host=? AND state='active' AND expires>?`).get(...ids,now());
@@ -216,7 +293,7 @@ export function chromeSync({store,rooms,now,links,scope,order,limit}){
       const stats=db.prepare(`SELECT count(*) FILTER(WHERE state='queued') queued,
         count(*) FILTER(WHERE state IN ${live}) running,count(*) FILTER(WHERE state='complete') completed
         FROM chrome_cycles_v1 WHERE session=?`).get('sync:'+g.id);
-      return {...g,...stats,acceptance:testAudit(row),panels:JSON.parse(streams).filter(s=>s.expires>now()&&
+      return {...g,...stats,...readiness(row),acceptance:testAudit(row),panels:JSON.parse(streams).filter(s=>s.expires>now()&&
         db.prepare('SELECT 1 FROM agent_web_live WHERE id=? AND paired=1').get(s.id)).map(s=>s.provider)};
     });
   }
@@ -246,5 +323,5 @@ export function chromeSync({store,rooms,now,links,scope,order,limit}){
       db.prepare("UPDATE chrome_sync_grants SET state='stopped',reason='PANEL_INPUT' WHERE id=?").run(g.id);
     }
   };
-  return {expire,panelSources,binding,free,issue,submit,stop,promote,checkJob,list,acceptance};
+  return {expire,panelSources,binding,free,issue,submit,stop,promote,checkJob,list,acceptance,watch,input,reader};
 }

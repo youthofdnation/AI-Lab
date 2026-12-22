@@ -12,6 +12,8 @@ DOMAIN = "rian-memory-lab-staging.up.railway.app"
 ENDPOINT = "/v2/rooms/api/bridge/chrome"
 ALLOWED = {
     "hello": set(),
+    "watch": {"grant", "ready", "markers"},
+    "input": {"grant", "provider", "url", "question", "answer", "qhash", "ahash", "attachments"},
     "claim": {"id", "step", "url", "text"},
     "capture": {"id", "step", "url", "question", "answer", "qhash", "ahash"},
     "verified": {"id", "step", "url", "question", "answer"},

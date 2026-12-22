@@ -65,7 +65,8 @@ const authStyle=`
   #sync-setup:not([hidden]){display:inline-block;padding:8px 0}
   #sync-list button,#chrome-control #sync-approve-all:not([hidden]) + button{background:#344e70}
   #chrome-targets{font-size:14px}#chrome-targets p{margin:.25em 0}
-  #sync-approve-all{background:#08715d}
+  #sync-approve-all,#sync-direct{background:#08715d}
+  #chrome-control #sync-direct:not([hidden]) ~ #sync-approve{background:#344e70}
   @media(max-width:540px){#chrome-control select{display:block;width:100%;margin-top:5px}#sync-start button{display:block;width:100%;margin:6px 0}#sync-start [hidden]{display:none}}
   .auth{padding:16px 18px;margin:16px 0;background:#12243c;border:1px solid #345071;border-radius:14px}
   .auth strong{display:flex;align-items:center;gap:9px;color:#a2ddff;font-size:15px}

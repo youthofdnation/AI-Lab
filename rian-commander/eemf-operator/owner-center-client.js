@@ -611,7 +611,8 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
     '<p>로그아웃 후에도 계속됩니다. 권한센터에서 중지하거나 등록을 해제하면 남은 전송을 취소합니다. Chrome과 세 대화 탭을 열어 두세요. 실행 중에는 탭이 전환됩니다. 1시간이 지난 대기 요청은 버립니다.</p>'+
     '<label id="sync-panel-label" hidden style="display:none"><input type="checkbox" id="sync-panels" style="width:auto"> <span></span></label>'+
     '<label><input style="width:auto" id="sync-test" type="checkbox" checked> 시작할 때 연결 시험 2회 (총 8번 전송, 시험 기록 저장)</label>'+
-    '<p><button id="sync-approve-all" hidden disabled>패스키로 3사 패널 포함 시작</button> <button id="sync-approve" disabled>패스키로 연속 동기화 시작</button></p>'+
+    '<p id="direct-disclosure" hidden>이 PC의 위 세 대화에서 직접 보낸 새 질문과 답변을 이 작업방에 저장합니다. 새 질문은 다른 두 곳으로 보내고 Claude와 Gemini의 답변은 ChatGPT에 전달합니다. 첨부가 있는 대화 차례와 기존 기록은 제외합니다. 로그아웃 후에도 선택한 기간 동안 작동합니다. 세 탭을 하나씩 열어 두고 입력 준비 3/3을 확인한 뒤 사용하세요.</p>'+
+    '<p><button id="sync-direct" hidden disabled>패스키로 3사 양방향 시작</button> <button id="sync-approve-all" hidden disabled>패스키로 3사 패널 포함 시작</button> <button id="sync-approve" disabled>패스키로 연속 동기화 시작</button></p>'+
     '</div><p id="sync-info" role="status"></p></section>'+
     '<h3>한 번만 실행</h3><label>검토할 글 (비우면 합성 연결 테스트) <textarea rows="3" cols="30" maxlength="2000"></textarea></label>'+
     '<p>ChatGPT, Claude, Gemini에 각 1회 전송합니다. Claude와 Gemini의 새 답변을 ChatGPT에 함께 보내고 네 번의 질문과 답변을 작업방에 저장합니다. 각 대화를 다시 열어 기록을 확인합니다. 최대 10분간 유효합니다.</p>'+
@@ -725,6 +726,7 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
   const startSync=find('#sync-approve'),testSync=find('#sync-test'),panels=find('#sync-panels');
   const duration=find('#sync-duration'),syncInfo=find('#sync-info'),syncList=find('#sync-list');
   const health=find('#sync-health'),setupLink=find('#sync-setup');
+  const direct=find('#sync-direct');
   const names={'chatgpt-web':'ChatGPT','claude-web':'Claude','gemini-web':'Gemini'};
   function clearResult(){
     syncInfo.textContent='';
@@ -737,6 +739,10 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
       const label=data.choices.find(r=>r.room===g.room)?.name||g.project;
       line.textContent=[label,g.host,status[g.state],g.reason,'완료 '+g.completed+'회','실행 '+g.running+'회',
         '대기 '+g.queued+'건',when(g.expires)+' 만료',g.panels.length?'입력 패널 '+g.panels.join(', '):''].filter(Boolean).join(' · ')+' ';
+      if(g.state==='active'&&g.directInputs){
+        line.textContent+='세 대화 직접 연결 · 입력 준비 '+g.ready.length+'/3 · ';
+        if(g.acceptance?.tests)line.textContent+='시험 응답 감지 '+g.observed.length+'/3 · ';
+      }
       if(g.state==='active'&&!data.profiles.some(p=>p.device===g.device))
         line.textContent+='Chrome 응답 대기 중 · ';
       if(g.acceptance?.tests){
@@ -778,7 +784,7 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
     const connection=!data?'상태 조회 실패':!d?data.profiles.length?'Chrome 선택 필요':'Chrome 오프라인':
       d.host+' · Chrome 온라인'+(enrolledHere?'':' · 등록 필요');
     const state=!data?'연결을 다시 확인하고 있습니다.':active?
-      '연속 승인 유효 · 입력 패널 '+active.panels.length+'/3 · 완료 '+active.completed+'회':
+      '연속 승인 유효 · '+(active.directInputs?'입력 준비 '+active.ready.length:'입력 패널 '+active.panels.length)+'/3 · 완료 '+active.completed+'회':
       occupied?'다른 연결에서 사용 중':!d||!r?'PC와 작업방 선택 대기':!enrolledHere?'등록 대기':'연속 승인 필요';
     const banner=connection+'  /  '+state;
     if(health.textContent!==banner)health.textContent=banner;
@@ -786,6 +792,9 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
     find('#sync-start').hidden=!!occupied;
     run.disabled=busy||!r||!d||occupied;
     startSync.disabled=run.disabled||!enrolledHere;
+    direct.hidden=!!occupied||!r||!enrolledHere||!d?.inputClient;
+    direct.disabled=direct.hidden||startSync.disabled;
+    find('#direct-disclosure').hidden=direct.hidden;
     startSync.title=!r||!d?'PC와 작업방을 선택하세요':occupied?'이미 연속 동기화 중입니다':startSync.disabled?'등록된 Chrome을 선택하세요':'';
     const tag=find('#sync-panel-label');
     tag.hidden=!r?.panels?.length||allPaired(r);
@@ -794,7 +803,7 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
     if(tag.hidden||tag.dataset.binding!==r?.panelHash){panels.checked=false;tag.dataset.binding=r?.panelHash||'';}
     const sources=(r?.panels||[]).map(x=>names[x]||x).join(', ');
     const missing=Object.keys(names).filter(key=>!r?.panels?.includes(key)).map(key=>names[key]);
-    setupLink.hidden=!r||!missing.length;
+    setupLink.hidden=!r||!missing.length||!direct.hidden||!!active?.directInputs;
     if(!setupLink.hidden){
       setupLink.href='/v2/rooms#room='+encodeURIComponent(r.room)+'&panels=1';
       setupLink.textContent=missing.join(' · ')+' 입력 패널 설정 열기 ↗';
@@ -812,12 +821,17 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
         (active.panels.length?'승인된 입력 패널 '+active.panels.map(k=>names[k]).join(', '):'작업방에서 보낸 질문만 처리 중입니다.'):
       occupied?'다른 작업방이나 PC에 연속 승인이 있습니다. 실행 내역을 확인하세요.':
       !enrolledHere?'등록된 Chrome을 선택하세요.':
-      [d.host,d.profile.slice(0,8),r.project,r.name,'승인 대기',panelInfo].join(' · ');
+      [d.host,d.profile.slice(0,8),r.project,r.name,'승인 대기',direct.hidden?panelInfo:'3사 양방향 지원 · 패널 연결 코드가 필요 없습니다.'].join(' · ');
     if(allPaired(r)&&!startSync.disabled){
       explanation+=' · 3사 패널을 포함하면 각 패널에서 자동 수집한 새 질문을 다른 두 곳에도 보냅니다. 패널 연결 만료까지 적용하며 첨부는 제외합니다.';
     }
-    if(d&&r&&!occupied&&missing.length)explanation+=' 세 사이트에서 직접 쓴 질문까지 공유하려면 아래에서 남은 패널을 연결한 뒤 3사 패널 포함 시작을 선택하세요.';
-    if(active&&active.panels.length<3)explanation+=' 새로 연결한 패널은 기존 승인에 자동으로 추가되지 않습니다.';
+    if(d&&r&&!occupied&&missing.length&&direct.hidden)explanation+=' 0.4.1 양방향 연결기가 감지되면 패널 코드 없이 시작할 수 있습니다. 이전 버전은 아래에서 남은 패널을 연결하세요.';
+    if(active?.directInputs){
+      const waiting=Object.keys(names).filter(k=>!active.ready.includes(k)).map(k=>names[k]);
+      explanation=r.name+' · 3사 양방향 승인 · '+when(active.expires)+' 만료 · '+(waiting.length?
+        '입력 준비 대기 중 · '+waiting.join(', ')+' · 시험 또는 전송 중에는 기다려 주세요.':
+        '입력 준비 3/3 · 세 대화에 직접 쓴 새 질문도 공유합니다.');
+    }else if(active&&active.panels.length<3)explanation+=' 새로 연결한 패널은 기존 승인에 자동으로 추가되지 않습니다.';
     if(summary.textContent!==explanation)summary.textContent=explanation;
     return {d,r};
   }
@@ -865,11 +879,13 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
     }
     finally{reading=false;}
   }
-  async function authorize(continuous,includeAll=false){
+  async function authorize(continuous,includeAll=false,directInputs=false){
     const {d,r}=selection();
     if(!d||!r||busy||!available()||(continuous?startSync:run).disabled)return;
     if(includeAll&&(!continuous||!allPaired(r)||allSync.disabled))return;
-    const withPanels=continuous&&(includeAll||panels.checked);
+    if(directInputs&&(!continuous||direct.disabled||direct.hidden||!d.inputClient))return;
+    const withPanels=continuous&&!directInputs&&(includeAll||panels.checked);
+    direct.disabled=true;
     busy=true;
     const input=find('textarea');
     startSync.disabled=allSync.disabled=testSync.disabled=panels.disabled=duration.disabled=input.disabled=run.disabled=room.disabled=dev.disabled=true;
@@ -882,7 +898,7 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
       const cmd={...d,project:r.project,room:r.room,id:crypto.randomUUID(),targetHash,prompt:input.value.trim()};
       const prefix=continuous?'sync-':'';
       if(continuous)Object.assign(cmd,{prompt:'',duration:Number(duration.value),test:testSync.checked,
-        panels:withPanels,panelHash:r.panelHash});
+        panels:withPanels,panelHash:r.panelHash,...(directInputs?{directInputs:true}:{})});
       await exclusiveCeremony('approve',async()=>{
         stage='options';
         const o=await call(prefix+'options',cmd);
@@ -907,6 +923,7 @@ if(typeof location!=='undefined'&&center&&location.pathname==='/v2/permissions')
     finally{busy=false;testSync.disabled=panels.disabled=duration.disabled=input.disabled=dev.disabled=room.disabled=false;await load();}
   }
   allSync.onclick=()=>authorize(true,true);
+  direct.onclick=()=>authorize(true,false,true);
   startSync.onclick=()=>authorize(true);
   run.onclick=()=>authorize(false);
   find('#chrome-read').onclick=load;

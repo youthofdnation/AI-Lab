@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "RIAN 웹 대화 통합 및 교차검토",
-  "version": "0.4.0",
-  "description": "V2 권한센터에서 PC, 작업방 및 대화를 승인하면 3사 검토와 최종 통합을 실행하고 다시 열어 확인합니다.",
+  "version": "0.4.1",
+  "description": "V2에서 세 대화의 양방향 동기화를 별도 승인하면 새 질문을 다른 두 곳에 전달하고 답변을 지정한 작업방에 저장합니다.",
   "minimum_chrome_version": "116",
   "permissions": [
     "activeTab",

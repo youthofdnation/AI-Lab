@@ -66,6 +66,7 @@ export function chromeControl({store,rooms,directory,authStore,authenticationOpt
     if(action==='sync-submit')return sync.submit(actor,x);
     if(action==='list'){
       const profiles=db.prepare('SELECT device,profile,host FROM chrome_profiles_v1 WHERE tenant=? AND owner=? AND seen>?').all(tenant,owner,now()-135);
+      for(const p of profiles)if(sync.reader(p.device,p.profile))p.inputClient=true;
       const jobs=db.prepare("SELECT id,device,project,room,state,step,receipts,reason,deadline,CASE WHEN session LIKE 'sync:%' THEN substr(session,6) END AS sync_id FROM chrome_cycles_v1 WHERE tenant=? AND owner=? ORDER BY rowid DESC LIMIT 12")
         .all(tenant,owner).map(j=>({...j,receipts:events(j)}));
       const choices=[];
@@ -123,6 +124,18 @@ export function chromeControl({store,rooms,directory,authStore,authenticationOpt
     check(uuid.test(x.profile)&&typeof x.host==='string'&&/^[A-Za-z0-9._-]{1,80}$/.test(x.host));
     const ids=[actor.tenantId,actor.id,deviceId,x.profile,x.host];
     expire();
+    if(x.op==='watch'){
+      const before=sync.reader(deviceId,x.profile);
+      const reply=sync.watch(auth,ids,x);
+      const after=sync.reader(deviceId,x.profile);
+      if(process.env.RIAN_STAGE_ONLY==='1'){
+        if(!before)console.info('RIAN_SYNC_V1 input_client',testTag(x));
+        if(reply.enabled&&(before?.id!==after.id||before.ready.length!==after.ready.length||before.observed.length!==after.observed.length))
+          console.info('RIAN_SYNC_V1 direct',testTag(x),'ready',after.ready.length,'observed',after.observed.length);
+      }
+      return reply;
+    }
+    if(x.op==='input')return sync.input(auth,ids,x);
     if(x.op==='hello'){
       db.prepare(`INSERT INTO chrome_profiles_v1 VALUES(?,?,?,?,?,?) ON CONFLICT(tenant,owner,device,profile)
         DO UPDATE SET seen=excluded.seen,host=excluded.host WHERE seen<excluded.seen-25 OR host<>excluded.host`).run(...ids,now());
@@ -142,7 +155,7 @@ export function chromeControl({store,rooms,directory,authStore,authenticationOpt
       sync.promote(auth,ids);
     }
     const j=db.prepare('SELECT * FROM chrome_cycles_v1 WHERE tenant=? AND owner=? AND device=? AND profile=? AND host=? AND '+active).get(...ids);
-    if(!j&&x.op==='hello')return {idle:true,device:deviceId};
+    if(!j&&x.op==='hello')return {idle:true,device:deviceId,...(auth.via==='chrome-profile'?{directV1:true}:{})};
     check(j,'CHROME_INACTIVE');
     sync.checkJob(auth,j);
     const receipts=events(j);

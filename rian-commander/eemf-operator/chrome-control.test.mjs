@@ -215,10 +215,10 @@ test('Chrome rejects duplicate tabs, stale documents, and unapproved page change
   await assert.rejects(other.inject({id:1,href:chat,document:'abc'},()=>{},[]),/TAB/);
 });
 
-for(const withPanels of [false,true])
-test('V2 permission center on a phone viewport selects only exact targets and requires a gesture for '+(withPanels?'three panels':'room only'),{skip:!chromiumPath,timeout:30000},async t=>{
+for(const withPanels of [false,true,'direct'])
+test('V2 permission center on a phone viewport selects only exact targets and requires a gesture for '+(withPanels==='direct'?'direct input':withPanels?'three panels':'room only'),{skip:!chromiumPath,timeout:30000},async t=>{
   const {chromium}=createRequire(import.meta.url)('playwright');
-  const {f,key,session,device,code,pulse,hello,cmd}=await pairFixture(t);
+  const {f,key,session,device,code,pulse,hello,cmd,secret}=await pairFixture(t);
   pulse();await hello();
   const browser=await chromium.launch({executablePath:chromiumPath,headless:true,args:['--disable-background-networking']});
   t.after(()=>browser.close());
@@ -315,7 +315,16 @@ test('V2 permission center on a phone viewport selects only exact targets and re
     await page.waitForFunction(()=>document.querySelector('#chrome-device').value==='');
     assert.equal(await page.inputValue('#chrome-room'),'');
     assert.ok(await page.isDisabled('#sync-approve'));
-    if(withPanels){
+    assert.equal(await page.isVisible('#sync-direct'),false);
+    if(withPanels==='direct'){
+      assert.equal((await device({op:'watch',grant:'',ready:[],markers:[]},secret)).enabled,false);
+      await page.goto(path+'project-a&profile='+cmd.profile.slice(0,8));
+      await page.waitForSelector('#sync-direct:enabled');
+      assert.equal(await page.isVisible('#sync-setup'),false);
+      assert.equal(await page.isVisible('#direct-disclosure'),true);
+      assert.equal(signCount,2);
+      await page.click('#sync-direct');
+    }else if(withPanels){
       const pair=link=>{
         const {code}=f.act('live_start',{provider:link.provider,link_id:link.link_id,mode:'panel',scope:'shared',confirm:true});
         f.links.live.handle(f.svc.directory,code,{action:'pair',target:sha(JSON.stringify([link.url])),mode:'panel'});
@@ -343,10 +352,11 @@ test('V2 permission center on a phone viewport selects only exact targets and re
     }
     await page.waitForSelector('#sync-list button');
     assert.equal(signCount,3);
-    assert.match(await page.innerText('#sync-health'),withPanels?/승인 유효.*3\/3/:/승인 유효.*0\/3/);
+    assert.match(await page.innerText('#sync-health'),withPanels===true?/승인 유효.*3\/3/:/승인 유효.*0\/3/);
     assert.equal(await page.isVisible('#sync-start'),false);
     assert.ok((await page.innerText('#sync-list')).includes('대기 2건'));
-    if(withPanels)assert.match(await page.innerText('#sync-list'),/입력 패널 chatgpt-web, claude-web, gemini-web/);
+    if(withPanels==='direct')assert.match(await page.innerText('#sync-list'),/세 대화 직접 연결/);
+    else if(withPanels)assert.match(await page.innerText('#sync-list'),/입력 패널 chatgpt-web, claude-web, gemini-web/);
     else assert.doesNotMatch(await page.innerText('#sync-list'),/입력 패널/);
     assert.ok(await page.locator('#chrome-control').evaluate(el=>el.scrollWidth<=el.clientWidth));
     const roomPath=await page.getAttribute('#sync-list a','href');
@@ -685,4 +695,137 @@ test('Staging Chrome heartbeat distinguishes an idle pairing from verified synth
   assert.equal((await s.hello()).idle,true);
   assert.match(signals.at(-1),/^RIAN_SYNC_V1 acceptance [a-f0-9]{12} tests 2 passed 2 verified 8 records 16 panels 0$/);
   assert.ok(!signals.some(line=>[s.cmd.host,s.cmd.profile,s.cmd.room,s.cmd.device,s.cmd.id].some(id=>id&&line.includes(id))));
+});
+
+import {directMonitor,userSendCount,readTarget} from './web-chat-extension/direct.js';
+const emptyReport={op:'watch',grant:'',ready:[],markers:[]};
+const providers=['chatgpt-web','claude-web','gemini-web'];
+test('Direct reader requires fresh distinct consent, authenticated device, all three tabs and the original grant',async t=>{
+  const s=await prepareSync(t);
+  const cmd={...s.cmd,directInputs:true};
+  assert.equal((await s.owner('sync-options',cmd)).status,403);
+  assert.equal((await s.device(emptyReport)).status,403);
+  assert.equal((await s.api(emptyReport)).enabled,false);
+  const proof=await s.proof();
+  assert.equal((await s.owner('sync-approve',{...proof,directInputs:true})).status,403);
+  assert.equal((await s.owner('sync-options',{...cmd,panels:true})).status,403);
+  await s.begin();
+  assert.equal((await s.api(emptyReport)).enabled,false);
+  await s.owner('sync-stop',cmd);
+  cmd.id=randomUUID();
+  await s.begin(cmd);
+  const watch={...emptyReport,grant:cmd.id,ready:providers};
+  const input={op:'input',grant:cmd.id,url:chat,provider:providers[0],question:'NEW',answer:'SAVED',
+    attachments:false,qhash:sha('q'),ahash:sha('a')};
+  assert.equal((await s.api(input)).status,403);
+  assert.deepEqual((await s.api(watch)).targets,[chat,claude,gem]);
+  assert.equal((await s.device(input)).status,403);
+  for(const patch of [{grant:s.cmd.id},{url:gem},{attachments:true},{provider:providers[1]},
+    {question:'RIAN-replay'},{question:'x'.repeat(2001)},{host:'WRONG'},{profile:randomUUID()}])
+    assert.equal((await s.api({...input,...patch})).status,403);
+  assert.equal(s.f.list().head,0);
+  assert.equal((await s.api(input)).duplicate,false);
+  assert.equal((await s.api(input)).duplicate,true);
+  assert.equal(s.f.list().head,2);
+  await s.owner('sync-stop',cmd);
+  assert.equal((await s.api(input)).status,403);
+  assert.equal((await s.api(watch)).enabled,false);
+  assert.ok((await s.hello()).idle);
+});
+test('Direct mode sees the three test tails, preserves a single ceremony beyond 8h and excludes old, changed and attached turns',async t=>{
+  const s=await prepareSync(t);
+  const grant=s.cmd.id;
+  await s.api(emptyReport);
+  await s.begin({...s.cmd,directInputs:true,test:true});
+  await finish(s);
+  const last=await finish(s);
+  const docs=[3,1,2].map(i=>({doc:randomUUID(),count:0,turns:[
+    {text:last[i].text,role:'user',attachments:[]},{text:last[i].marker+'-OK',role:'assistant',attachments:[]}]}));
+  const detector=directMonitor(async (u,p)=>docs[providers.indexOf(p)],()=>0);
+  const poll=async()=>detector.poll(s.api,()=>true);
+  await poll();await poll();await poll();
+  const g=(await s.owner('list')).syncs[0];
+  assert.deepEqual(g.observed,providers);assert.deepEqual(g.ready,providers);
+  assert.equal(g.acceptance.passed,2);assert.equal(g.acceptance.records,16);
+  function add(doc,text,attachments=[]){
+    doc.turns.push({role:'user',text,attachments},{role:'assistant',text:'OK',attachments:[]});
+  }
+  add(docs[0],'PRELOADED');
+  docs[1].count++;add(docs[1],'FILE',['skip']);
+  docs[2].count++;add(docs[2],'RIAN-auto');
+  await poll();await poll();
+  docs[1].count++;docs[1].turns[0].text='rewritten';add(docs[1],'SKIP');
+  docs[0].doc=randomUUID();docs[0].count++;add(docs[0],'REOPENED');
+  await poll();await poll();
+  assert.equal(s.f.list().head,16);
+  assert.ok((await s.hello()).idle);
+  s.f.advance(9*3600);
+  s.pulse();
+  await poll();
+  docs[1].count++;add(docs[1],'OWNER');
+  docs[1].generating=true;
+  await poll();await poll();assert.equal(s.f.list().head,16);
+  docs[1].generating=false;
+  await poll();await poll();await poll();
+  assert.equal(s.f.list().head,18);
+  const next=await finish(s,[0,2,3]);
+  assert.ok(next.every(j=>j.text.includes('OWNER')));
+  assert.ok((await s.hello()).idle);
+  assert.equal(s.f.store.db.prepare("SELECT count(*) n FROM passkey_challenges WHERE kind='approve_chrome_sync' AND used=1").get().n,1);
+  s.f.advance(16*3600);s.pulse();
+  assert.equal((await s.api({...emptyReport,grant})).enabled,false);
+});
+test('Three isolated provider DOMs with trusted clicks, keyboard, tab checks, loop guard and peer synthesis',{skip:!chromiumPath},async t=>{
+  const s=await prepareSync(t);
+  const browser=await createRequire(import.meta.url)('playwright').chromium.launch({executablePath:chromiumPath,headless:true});
+  t.after(()=>browser.close());
+  const ctx=await browser.newContext({serviceWorkers:'block'});
+  const urls=[chat,claude,gem],pages=[];
+  await ctx.route('**/*',r=>r.fulfill({contentType:'text/html',body:'<main></main><form><textarea id="prompt-textarea"></textarea><button type="button" data-testid="send-button">Send</button></form>'}));
+  for(const [i,u] of urls.entries()){
+    const page=await ctx.newPage();pages.push(page);await page.goto(u);
+    await page.evaluate(i=>{
+      function append(user,text){
+        const el=document.createElement(i===2?user?'user-query':'model-response':'div');
+        if(i===0)el.dataset.messageAuthorRole=user?'user':'assistant';
+        if(i===1)el.dataset.testid=user?'user-message':'assistant-message';
+        el.textContent=text;document.querySelector('main').append(el);
+      }
+      append(true,'OLD');append(false,'PREVIOUS');
+      const box=document.querySelector('textarea');
+      const send=()=>{append(true,box.value);append(false,'RESULT-'+i);box.value='';};
+      document.querySelector('button').onclick=send;
+      box.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();send();}};
+    },i);
+  }
+  const metadata=urls.map((url,id)=>({id,url,status:'complete'}));
+  const tabs={get:async id=>metadata[id],query:async()=>metadata};
+  const scripting={executeScript:async({target,func,args})=>{
+    const result=await pages[target.tabId].evaluate('('+String(func)+')(...'+JSON.stringify(args)+')');
+    return [{result,documentId:'doc'+target.tabId}];
+  }};
+  const monitor=directMonitor((...args)=>readTarget(tabs,scripting,...args),()=>0);
+  const poll=()=>monitor.poll(s.api,()=>true);
+  assert.equal(await poll(),null);
+  await s.begin({...s.cmd,directInputs:true});
+  assert.equal(await poll(),0);
+  assert.equal(await poll(),3);
+  metadata.push(metadata[0]);
+  assert.equal(await poll(),2);
+  metadata.pop();await poll();await poll();
+  await pages[0].fill('textarea','PROGRAMMATIC');
+  await pages[0].evaluate(()=>document.querySelector('button').click());
+  await poll();await poll();
+  assert.equal(s.f.list().head,0);
+  for(const [i,p] of pages.entries()){
+    await p.bringToFront();
+    await p.fill('textarea','FRESH-'+i);
+    if(i===1)await p.press('textarea','Enter');else await p.click('button');
+    await poll();await poll();await poll();
+    const plans=await finish(s,[0,1,2,3].filter(j=>j!==i));
+    assert.ok(plans.every(j=>j.text.includes('FRESH-'+i)&&!j.text.includes('OLD')));
+    if(i)assert.ok(plans.at(-1).text.includes('RESULT-'+i));
+    assert.ok((await s.hello()).idle);
+  }
+  assert.equal(s.f.list().head,24);
 });

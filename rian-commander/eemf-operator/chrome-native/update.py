@@ -1,4 +1,4 @@
-"""Upgrade the verified unpacked 0.3.4 install and bind the same extension ID."""
+"""Upgrade a verified unpacked install and bind the same extension ID."""
 import argparse
 from datetime import datetime
 import hashlib
@@ -24,6 +24,17 @@ ORIGINAL = {
 }
 
 
+V040 = {**ORIGINAL,
+    "controller.js": "35381574dfc26136030bf1a4583afba234ae042ae7f6bd86cf44ed0fac035f96",
+    "cycle.js": "97727de87ce59a09bf93ed4f084380fda17115417f5521471b17fb1d43a001e1",
+    "manifest.json": "f6cc5549b06020bf341df2d56ef2aa394101171e7247b05dce25395f17c7922a",
+    "popup.js": "15f3bee7c043ce0af25e240cce22e5bcedffabd72f004e465a2a0e1c1c1aa290",
+    "popup.html": "8604f7465786de724b5f002b3900a6318850dd13a9380abadeaffd7fa617520b",
+    "live.js": "e8d2af9395735ee6a564d30ead88568d8bb59368d0a1bf8cec4977d706dbc919",
+    "live.html": "ed218fd976dd06e2685401ede5355a58de5161efb9451c578ea78a7560ea6496",
+}
+
+
 def signatures(folder):
     if folder.is_symlink() or not folder.is_dir():
         raise ValueError("Expected local extension folder")
@@ -46,16 +57,17 @@ def chrome_id(folder):
 def upgrade(folder, source, register):
     before = signatures(folder)
     after = signatures(source)
-    if not (set(after) == set(ORIGINAL) | {"controller.js", "cycle.js"} and
-            json.loads((source / "manifest.json").read_text(encoding="utf-8"))["version"] == "0.4.0"):
-        raise ValueError("Invalid 0.4.0 package")
+    if not (set(after) == set(V040) | {"direct.js"} and
+            json.loads((source / "manifest.json").read_text(encoding="utf-8"))["version"] == "0.4.1"):
+        raise ValueError("Invalid 0.4.1 package")
     if before == after:
         register()
         return None
-    if before != ORIGINAL or folder.parent.is_symlink():
-        raise ValueError("The original is not the verified 0.3.4 package. No changes made.")
-    backup = folder.with_name("backup-extension-034-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
-    with tempfile.TemporaryDirectory(dir=folder.parent, prefix="staging-040-") as tmp:
+    if before not in (ORIGINAL, V040) or folder.parent.is_symlink():
+        raise ValueError("Expected verified 0.3.4 or 0.4.0. No changes made.")
+    version = "040" if before == V040 else "034"
+    backup = folder.with_name("backup-extension-" + version + "-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
+    with tempfile.TemporaryDirectory(dir=folder.parent, prefix="staging-041-") as tmp:
         stage = Path(tmp) / "extension"
         shutil.copytree(source, stage)
         if signatures(stage) != after or signatures(folder) != before:
@@ -87,5 +99,5 @@ if __name__ == "__main__":
         subprocess.run([sys.executable, "-I", "-B", str(HERE / "register.py"),
                         "--extension-id", extension_id], check=True)
     backup = upgrade(args.folder, HERE.parent / "web-chat-extension", bind)
-    print("Verified 0.4.0. ID", extension_id, "Backup", backup or "unchanged")
+    print("Verified 0.4.1. ID", extension_id, "Backup", backup or "unchanged")
     print("Reload this extension in Chrome. Enable the PC on the V2 permissions page.")
