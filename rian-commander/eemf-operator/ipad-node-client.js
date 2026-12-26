@@ -2,13 +2,18 @@
 const BASE = '/v2/ipad';
 const STORAGE_NODE_ID = 'rian-ipad-node-id-v1';
 const STORAGE_LABEL = 'rian-ipad-node-label-v1';
+const STORAGE_COMPUTE = 'rian-ipad-compute-v1';
 
 const el = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 let nodeId = '';
 try { nodeId = localStorage.getItem(STORAGE_NODE_ID) || ''; } catch {}
-let computeMode = 'console_only';
+let computeMode = 'compute_foreground';
+try {
+  const savedMode = localStorage.getItem(STORAGE_COMPUTE);
+  if (savedMode === 'console_only' || savedMode === 'compute_foreground') computeMode = savedMode;
+} catch {}
 let wakeLock = null;
 let detectedCaps = null;
 let pollTimer = null;
@@ -378,26 +383,59 @@ async function init() {
   renderCaps(caps, null);
   await refreshState();
 
-  el('btn-register')?.addEventListener('click', () => registerThisIpad().catch(e => setNotice(e.message, true)));
+  const syncToggleBtn = () => {
+    const b = el('btn-toggle-compute');
+    if (b) b.textContent = computeMode === 'compute_foreground' ? '포그라운드 M1 연산 모드 ON (중지)' : '포그라운드 M1 연산 모드 켜기';
+  };
+  syncToggleBtn();
+  if (nodeId && !document.hidden) {
+    await toggleWakeLock(computeMode === 'compute_foreground');
+    heartbeatOnce();
+  }
+
+  el('btn-register')?.addEventListener('click', async () => {
+    try {
+      await registerThisIpad();
+      await toggleWakeLock(computeMode === 'compute_foreground');
+      syncToggleBtn();
+    } catch (e) { setNotice(e.message, true); }
+  });
   el('btn-toggle-compute')?.addEventListener('click', async () => {
     if (!nodeId) await registerThisIpad();
     computeMode = computeMode === 'compute_foreground' ? 'console_only' : 'compute_foreground';
+    try { localStorage.setItem(STORAGE_COMPUTE, computeMode); } catch {}
     await toggleWakeLock(computeMode === 'compute_foreground');
-    el('btn-toggle-compute').textContent = computeMode === 'compute_foreground' ? '포그라운드 M1 연산 모드 ON (중지)' : '포그라운드 M1 연산 모드 켜기';
+    syncToggleBtn();
     await api('heartbeat', {node_id: nodeId, mode: computeMode});
     setNotice(computeMode === 'compute_foreground' ? 'M1 포그라운드 연산 대기 시작 (화면 켜짐 유지)' : '제어 콘솔 전용 모드로 전환');
     await refreshState();
   });
   el('btn-bench')?.addEventListener('click', async () => {
-    setNotice('M1 WebGPU 연산 벤치마크 실행 중...');
-    const out = await runWebGpuBenchmark({elements: 65536, iterations: 64});
-    setNotice(`벤치마크 완료: ${out.metrics.backend} · ${out.metrics.elapsed_ms}ms · ${out.metrics.gflops} GFLOPS`);
+    try {
+      setNotice('M1 WebGPU 서버 왕복 벤치마크 실행 중...');
+      if (!nodeId) await registerThisIpad();
+      if (computeMode !== 'compute_foreground') {
+        computeMode = 'compute_foreground';
+        try { localStorage.setItem(STORAGE_COMPUTE, computeMode); } catch {}
+        syncToggleBtn();
+      }
+      await api('heartbeat', {node_id: nodeId, mode: 'compute_foreground'});
+      await api('dispatch', {node_id: nodeId, kind: 'webgpu.benchmark', payload: {elements: 65536, iterations: 64}});
+      await heartbeatOnce();
+    } catch (e) {
+      setNotice(`벤치마크 오류: ${e.message}`, true);
+    }
   });
 
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden && computeMode === 'compute_foreground' && nodeId) {
+    if (!nodeId) return;
+    if (document.hidden && computeMode === 'compute_foreground') {
       // Honestly pause foreground compute when iPadOS suspends/backgrounds Safari
       api('heartbeat', {node_id: nodeId, mode: 'console_only'}).catch(() => {});
+    } else if (!document.hidden && computeMode === 'compute_foreground') {
+      // Automatically resume foreground compute when Safari returns to the screen
+      toggleWakeLock(true).catch(() => {});
+      heartbeatOnce();
     }
   });
 
