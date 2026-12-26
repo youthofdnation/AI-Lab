@@ -1032,13 +1032,22 @@ function trustedSessionPage(id,s){
  '<button type="submit">이 범위의 읽기 전용 세션 승인</button></form>',200,"same-origin");
 }
 async function form(req){let s=await req.text();if(s.length>10000)throw Error("large");return new URLSearchParams(s)}
-function issue(clientId){let claims={sub:"rian-owner",scope:"eemf:operate",client_id:clientId,role:"eemf-owner"};return {access_token:jwt({...claims,typ:"access",aud:resource},1800),token_type:"Bearer",expires_in:1800,scope:"eemf:operate",refresh_token:jwt({...claims,typ:"refresh",aud:origin+"/oauth/token",jti:rand(24)},86400)}}
+const ACCESS_SECONDS=30*60,MAC_OFFLINE_IDLE_SECONDS=7*24*60*60,LEGACY_REFRESH_SECONDS=24*60*60;
+function issue(clientId,macOffline=false){
+ const claims={sub:"rian-owner",scope:"eemf:operate",client_id:clientId,role:"eemf-owner"};
+ const access={access_token:jwt({...claims,typ:"access",aud:resource},ACCESS_SECONDS),
+  token_type:"Bearer",expires_in:ACCESS_SECONDS,scope:claims.scope};
+ if(connectMac&&!macOffline)return access;
+ const ttl=connectMac?MAC_OFFLINE_IDLE_SECONDS:LEGACY_REFRESH_SECONDS;
+ return {...access,refresh_token:jwt({...claims,typ:"refresh",aud:origin+"/oauth/token",jti:rand(24)},ttl)};
+}
 function denied(){return res({error:"unauthorized",message:"OAuth sign-in required"},401,{"www-authenticate":'Bearer resource_metadata="'+origin+'/.well-known/oauth-protected-resource", scope="eemf:operate"'})}
 const meta={issuer:origin,authorization_endpoint:origin+"/oauth/authorize",token_endpoint:origin+"/oauth/token",registration_endpoint:origin+"/oauth/register",response_types_supported:["code"],grant_types_supported:["authorization_code","refresh_token"],code_challenge_methods_supported:["S256"],token_endpoint_auth_methods_supported:["none"],scopes_supported:["eemf:operate","offline_access"],authorization_response_iss_parameter_supported:true,client_id_metadata_document_supported:false};
 if(env.RIAN_TEST_MODE!=="1")Bun.serve({hostname:"0.0.0.0",port:Number(env.PORT||3000),async fetch(req){
  let u=new URL(req.url),p=u.pathname,m=req.method;
  if(connectMac){
-  if(p==="/health"&&m==="GET")return res({alive:true,version:"0.5.1",owner_center:"v2",oauth_configured:authReady,
+  if(p==="/health"&&m==="GET")return res({alive:true,version:"0.5.2",owner_center:"v2",oauth_configured:authReady,
+    offline_refresh_idle_seconds:MAC_OFFLINE_IDLE_SECONDS,access_ttl_seconds:ACCESS_SECONDS,
     backend_configured:bridgeReady,v2_jobs:v2Ready,ready:macReady(),manual_approval_required:true},macReady()?200:503);
   if(!macReady())return res({error:"temporarily_unavailable"},503);
   if(p==="/oauth/approve")return html("<h1>V2 권한센터에서 다시 연결해 주세요</h1><p>ChatGPT에서 다시 연결을 누르세요.</p>",410);
@@ -1185,14 +1194,16 @@ if(p==="/oauth/register"&&m==="POST"){
    let code=f.get("code")||"",v=f.get("code_verifier")||"",c=codes.get(code);codes.delete(code);
    let challenge=createHash("sha256").update(v).digest("base64url");
    if(!c||c.exp<=now()||c.client_id!==cid||c.redirect!==f.get("redirect_uri")||c.resource!==f.get("resource")||!/^[A-Za-z0-9_.~-]{43,128}$/.test(v)||!eq(challenge,c.challenge))return res({error:"invalid_grant"},400);
-   const issued=issue(cid);
-   if(connectMac&&!c.scope.split(" ").includes("offline_access"))delete issued.refresh_token;
-   return res(issued);
+   return res(issue(cid,connectMac&&c.scope.split(" ").includes("offline_access")));
   }
   if(f.get("grant_type")==="refresh_token"){
    let token=decodeJWT(f.get("refresh_token")||"");
    if(!token||token.typ!=="refresh"||token.aud!==origin+"/oauth/token"||token.client_id!==cid||token.scope!=="eemf:operate"||refreshSpent.has(token.jti)||typeof token.jti!=="string"||f.get("resource")&&f.get("resource")!==resource)return res({error:"invalid_grant"},400);
-   refreshSpent.set(token.jti,token.exp);return res(issue(cid));
+   // Only offline consent issues a Mac refresh token. Honor its signed expiry before rotating it.
+   refreshSpent.set(token.jti,token.exp);
+   const renewed=issue(cid,true);
+   if(connectMac)console.info("Mac V2 OAuth refresh succeeded, idle_seconds="+MAC_OFFLINE_IDLE_SECONDS);
+   return res(renewed);
   }
   return res({error:"unsupported_grant_type"},400)
  }

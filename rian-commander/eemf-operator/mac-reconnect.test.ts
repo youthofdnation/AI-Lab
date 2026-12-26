@@ -1,5 +1,5 @@
 // Run in its own Bun process. All clients, secrets and approvals are fixtures.
-import {test,expect} from 'bun:test';
+import {test,expect,setSystemTime} from 'bun:test';
 import {randomBytes,createHash} from 'node:crypto';
 const rand=()=>randomBytes(32).toString('base64url');
 const issuer='https://rian-v2-mac-gateway-stage-staging.up.railway.app';
@@ -9,8 +9,42 @@ const resource=issuer+'/mcp';
 const owner=rand();
 const handle=rand(),binding=rand(),receipt=rand();
 let gateway,prepared,approved=true,offline=false;
-const call=(path,opts={})=>gateway(new Request(issuer+path,opts));
+const call=(path,opts={})=>gateway(new Request(Bun.env.RIAN_GATEWAY_PUBLIC_URL+path,opts));
 const send=(path,data)=>call(path,{method:'POST',body:new URLSearchParams(data)});
+async function checkMacRefresh(client_id,data){
+  const claims=token=>JSON.parse(Buffer.from(token.split('.')[1],'base64url').toString());
+  const at=sec=>setSystemTime(new Date(sec*1000));
+  const rotate=(refresh_token,target=resource)=>send('/oauth/token',{
+    grant_type:'refresh_token',client_id,resource:target,refresh_token
+  });
+  const week=7*24*3600;
+  const first=claims(data.refresh_token);
+  try{
+    at(claims(data.access_token).exp);
+    const expired=await call('/mcp',{method:'POST',headers:{authorization:'Bearer '+data.access_token},
+      body:JSON.stringify({id:1,jsonrpc:'2.0',method:'initialize'})});
+    expect(expired.status).toBe(401);
+    // Reproduce the interval between the last successful exchange and the failed reconnect.
+    at(first.iat+43*3600+23*60+10);
+    expect((await rotate(data.refresh_token,upstream+'/v2/mcp')).status).toBe(400);
+    const next=await rotate(data.refresh_token);
+    expect(next.status).toBe(200);
+    expect(first.exp-first.iat).toBe(week);
+    const second=await next.json();
+    expect(second.expires_in).toBe(1800);
+    expect((await rotate(data.refresh_token)).status).toBe(400);
+    const renewed=claims(second.refresh_token);
+    expect(renewed.exp-renewed.iat).toBe(week);
+    at(renewed.exp-1);
+    const last=await rotate(second.refresh_token);
+    expect(last.status).toBe(200);
+    const third=await last.json();
+    at(claims(third.refresh_token).iat+week);
+    const stale=await rotate(third.refresh_token);
+    expect(stale.status).toBe(400);
+    expect((await stale.json()).error).toBe('invalid_grant');
+  }finally{setSystemTime();}
+}
 const original=Bun.serve,net=globalThis.fetch;
 const settings={RIAN_GATEWAY_PUBLIC_URL:issuer,RIAN_OAUTH_SIGNING_SECRET:rand(),RIAN_OWNER_PASSWORD:rand(),
  RIAN_EEMF_BACKEND_URL:'',RIAN_V2_MCP_URL:upstream+'/v2/mcp',RIAN_V2_OWNER_TOKEN:owner,RIAN_TEST_MODE:'0'};
@@ -33,7 +67,10 @@ test('V2 Mac owner interaction and existing client PKCE round trip',async()=>{
     Bun.serve=opts=>{gateway=opts.fetch};
     globalThis.fetch=stub;
     await import('./gateway.ts?mac-reconnect');
-    expect((await call('/health')).status).toBe(200);
+    const health=await call('/health');
+    expect(health.status).toBe(200);
+    expect(await health.json()).toMatchObject({owner_center:'v2',access_ttl_seconds:1800,
+      offline_refresh_idle_seconds:604800,manual_approval_required:true});
     expect((await send('/oauth/approve',{})).status).toBe(410);
     const reg=await call('/oauth/register',{method:'POST',body:JSON.stringify({redirect_uris:[callback]})});
     const {client_id}=await reg.json();
@@ -69,10 +106,14 @@ test('V2 Mac owner interaction and existing client PKCE round trip',async()=>{
       if(!wrong){
         const data=await token.json();
         expect(data.scope).toBe('eemf:operate');
+        expect(data.expires_in).toBe(1800);
         expect(Boolean(data.refresh_token)).toBe(offline);
         const r=await call('/mcp',{method:'POST',headers:{authorization:'Bearer '+data.access_token},
            body:JSON.stringify({id:1,jsonrpc:'2.0',method:'initialize'})});
         expect(r.status).toBe(200);
+        if(offline)await checkMacRefresh(client_id,data);
+        else expect((await send('/oauth/token',{grant_type:'refresh_token',client_id,resource,
+          refresh_token:data.access_token})).status).toBe(400);
       }
       expect((await send('/oauth/token',{...fields,code_verifier:verifier})).status).toBe(400);
     }
@@ -80,5 +121,41 @@ test('V2 Mac owner interaction and existing client PKCE round trip',async()=>{
     Bun.serve=original;
     globalThis.fetch=net;
     for(const [key,value] of Object.entries(prev))if(value===undefined)delete Bun.env[key];else Bun.env[key]=value;
+  }
+});
+
+test('non-Mac gateway retains its one-day refresh lifetime',async()=>{
+  const origin='https://legacy.example',target=origin+'/mcp';
+  const previousMode=Bun.env.RIAN_MAC_V2_GATEWAY;
+  try{
+    Object.assign(Bun.env,settings,{RIAN_GATEWAY_PUBLIC_URL:origin,RIAN_MAC_V2_GATEWAY:'0',RIAN_V2_MCP_URL:''});
+    Bun.serve=opts=>{gateway=opts.fetch};
+    globalThis.fetch=async()=>{throw Error('unexpected network call')};
+    await import('./gateway.ts?non-mac');
+    const reg=await call('/oauth/register',{method:'POST',body:JSON.stringify({redirect_uris:[callback]})});
+    const {client_id}=await reg.json();
+    const verifier=rand(),challenge=createHash('sha256').update(verifier).digest('base64url');
+    const q=new URLSearchParams({client_id,redirect_uri:callback,response_type:'code',resource:target,
+      state:rand(),code_challenge:challenge,code_challenge_method:'S256',scope:'eemf:operate offline_access'});
+    const page=await (await call('/oauth/authorize?'+q)).text();
+    const request=page.match(/name="request" value="([^"]+)"/)?.[1];
+    expect(Boolean(request)).toBeTrue();
+    const redirect=await send('/oauth/approve',{request,password:settings.RIAN_OWNER_PASSWORD});
+    const code=new URL(redirect.headers.get('location')).searchParams.get('code');
+    const data=await (await send('/oauth/token',{grant_type:'authorization_code',client_id,resource:target,
+      redirect_uri:callback,code,code_verifier:verifier})).json();
+    expect(data.expires_in).toBe(1800);
+    const claims=JSON.parse(Buffer.from(data.refresh_token.split('.')[1],'base64url').toString());
+    expect(claims.exp-claims.iat).toBe(86400);
+    setSystemTime(new Date(claims.exp*1000));
+    expect((await send('/oauth/token',{grant_type:'refresh_token',client_id,resource:target,
+      refresh_token:data.refresh_token})).status).toBe(400);
+  }finally{
+    setSystemTime();
+    Bun.serve=original;
+    globalThis.fetch=net;
+    for(const [key,value] of Object.entries({...prev,RIAN_MAC_V2_GATEWAY:previousMode})){
+      if(value===undefined)delete Bun.env[key];else Bun.env[key]=value;
+    }
   }
 });
