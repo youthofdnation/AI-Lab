@@ -144,7 +144,7 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
       formSecret:config.formSecret,googleOwner:config.googleOwner,directIssuer:config.directIssuer,
       transferIntents:intents&&direct?combinedTransferIntents(intents,direct):(direct||intents),clock});
     ipadNodes=new IpadNodeManager({store,clock});
-    ipadHandler=createIpadNodeHandler({store,directory,queue:jobs,ipadNodes,publicOrigin:config.publicOrigin,clock});
+    ipadHandler=createIpadNodeHandler({store,directory,queue:jobs,ipadNodes,approvers:config.approvers,publicOrigin:config.publicOrigin,clock});
     if(config.agentRoomsEnabled){
       agentRooms=new AgentRooms({store,directory,memory,clock});
       agentRoomRunner=new AgentRoomRunner({rooms:agentRooms,adapters:roomAdapters});

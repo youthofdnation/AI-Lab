@@ -65,7 +65,7 @@ test('1. M1 iPad memory classification, honest iPadOS capability limits, tenant 
 test('2. Full HTTP PWA + MCP E2E: register iPad M1 -> ChatGPT MCP discovers node -> dispatches cosine_batch -> iPad completes -> ChatGPT reads result', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'rian-ipad-e2e-'));
   const store = new StagingSqlite({filename: join(dir, 'stage.db'), encryptionKeyHex: randomBytes(32).toString('hex')});
-  const ownerTok = tok(), collabTok = tok(), ownerBTok = tok();
+  const ownerTok = tok(), collabTok = tok(), ownerBTok = tok(), offloadAgentTok = tok();
   const pass = hashApprovalPassword('Synthetic-iPad-M1-Pass-20261226!!');
   const origin = 'http://127.0.0.1';
   const config = {
@@ -76,9 +76,11 @@ test('2. Full HTTP PWA + MCP E2E: register iPad M1 -> ChatGPT MCP discovers node
     principals: [
       {id: 'ownerA', kind: 'owner', tenantId: 'tenantA', tokenSha256: sha(ownerTok)},
       {id: 'ownerB', kind: 'owner', tenantId: 'tenantB', tokenSha256: sha(ownerBTok)},
+      {id: 'youngmin-ipad-offload-mac', kind: 'agent', deviceId: 'Oui-MacStudio', tenantId: 'tenantA', tokenSha256: sha(offloadAgentTok)},
     ],
     devices: [
       {id: 'DESKTOP-EEMFO3L', tenantId: 'tenantA', allowedKinds: ['storage.inventory']},
+      {id: 'Oui-MacStudio', tenantId: 'tenantA'},
       {id: 'DESKTOP-B', tenantId: 'tenantB', allowedKinds: ['storage.inventory']},
     ],
     approvers: [
@@ -214,4 +216,16 @@ test('2. Full HTTP PWA + MCP E2E: register iPad M1 -> ChatGPT MCP discovers node
     headers: {authorization: 'Bearer ' + ownerBTok},
   });
   assert.equal(cross.status, 404);
+
+  // 8. Least-privilege Mac Studio Youngmin offload agent can state/dispatch/poll, cannot register/remove
+  const agentState = await fetch(base + '/v2/ipad/api/state', {
+    headers: {authorization: 'Bearer ' + offloadAgentTok},
+  }).then(r => r.json());
+  assert.equal(agentState.nodes.length, 1);
+  const agentBlocked = await fetch(base + '/v2/ipad/api/remove', {
+    method: 'POST',
+    headers: {authorization: 'Bearer ' + offloadAgentTok, 'content-type': 'application/json'},
+    body: JSON.stringify({node_id: reg.node_id}),
+  });
+  assert.equal(agentBlocked.status, 403);
 });

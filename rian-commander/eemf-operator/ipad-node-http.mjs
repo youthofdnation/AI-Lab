@@ -129,11 +129,15 @@ const IPAD_HTML = `<!doctype html>
 </body>
 </html>`;
 
-export function createIpadNodeHandler({store, directory, queue = null, ipadNodes, publicOrigin, clock = () => Date.now()}) {
+export function createIpadNodeHandler({store, directory, queue = null, ipadNodes, approvers = [], publicOrigin, clock = () => Date.now()}) {
   const rpID = new URL(publicOrigin).hostname;
   const auth = new OwnerCenterStore({store, clock, rpID});
   const sameOrigin = req => req.headers.get('origin') === publicOrigin ||
     (req.headers.get('origin') === 'null' && req.headers.get('sec-fetch-site') === 'same-origin');
+  const singleTenantOwner = tenantId => {
+    const matches = (approvers || []).filter(a => a && a.tenantId === tenantId);
+    return matches.length === 1 ? matches[0].ownerId : null;
+  };
 
   return async function handle(request) {
     const url = new URL(request.url), path = url.pathname, method = request.method.toUpperCase();
@@ -168,14 +172,25 @@ export function createIpadNodeHandler({store, directory, queue = null, ipadNodes
 
     let s = auth.session(cookie(request, '__Host-rian_owner'));
     let viaBearer = false;
+    let offloadAgentOnly = false;
     if (!s) {
       const authHeader = request.headers.get('authorization');
       if (authHeader && directory) {
         try {
           const actor = directory.authenticate(authHeader);
-          directory.assertOwner(actor);
-          s = {tenant: actor.tenantId, owner: actor.id};
-          viaBearer = true;
+          if (actor.kind === 'owner') {
+            directory.assertOwner(actor);
+            s = {tenant: actor.tenantId, owner: actor.id};
+            viaBearer = true;
+          } else if (actor.kind === 'agent' && /^youngmin-ipad-offload(?:-[a-z0-9_-]{1,32})?$/.test(actor.id)) {
+            const ownerId = singleTenantOwner(actor.tenantId);
+            if (ownerId) {
+              directory.ownerFromVerifiedSession(actor.tenantId, ownerId);
+              s = {tenant: actor.tenantId, owner: ownerId};
+              viaBearer = true;
+              offloadAgentOnly = true;
+            }
+          }
         } catch {}
       }
     }
@@ -201,6 +216,7 @@ export function createIpadNodeHandler({store, directory, queue = null, ipadNodes
       }
       if (method === 'POST' && path.startsWith('/v2/ipad/api/')) {
         if (!viaBearer && !sameOrigin(request)) return json({error: 'CROSS_ORIGIN_BLOCKED'}, 403);
+        if (offloadAgentOnly && path !== '/v2/ipad/api/dispatch') return json({error: 'ACCESS_DENIED'}, 403);
         const body = await readJson(request);
         if (path === '/v2/ipad/api/register') {
           return json(ipadNodes.registerNode({
