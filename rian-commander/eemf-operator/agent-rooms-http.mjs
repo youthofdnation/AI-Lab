@@ -301,6 +301,7 @@ small,.muted{font-size:12px;color:var(--muted)}
     <button class="nav-tab" data-view="executions">원격 실행</button>
     <button class="nav-tab" data-view="providers">연결된 AI</button>
     <button class="nav-tab" data-view="devices">등록 장치</button>
+    <a class="nav-tab" href="/v2/ipad" style="text-decoration:none;display:inline-flex;align-items:center">iPad M1 노드</a>
     <button class="nav-tab" data-view="memory">공동 기억 및 결과물</button>
     <button class="nav-tab" data-view="settings">설정</button>
   </nav>

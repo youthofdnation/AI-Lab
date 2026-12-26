@@ -1,11 +1,15 @@
 // A shared /mobile URL is an invitation, never evidence of the current device.
 // Hints affect only the picker. The server verifies every credential and scope.
+function onIPad(nav){
+  return /iPad/i.test(nav.userAgent)||(/Macintosh/i.test(nav.userAgent)&&nav.maxTouchPoints>1);
+}
 function onHandset(nav){
   const platform=nav.userAgentData?.platform||'';
   if(/Windows|Chrome OS/i.test(platform)||/Windows NT|CrOS/i.test(nav.userAgent))return false;
   if(/Android|iOS/i.test(platform)||/Android|iPhone|iPad|iPod/i.test(nav.userAgent))return true;
-  return nav.userAgentData?.mobile===true||(/Macintosh/i.test(nav.userAgent)&&nav.maxTouchPoints>1);
+  return nav.userAgentData?.mobile===true||onIPad(nav);
 }
+const ipadMode=typeof navigator!=='undefined'&&onIPad(navigator);
 const phoneMode=typeof navigator!=='undefined'&&onHandset(navigator);
 const picker=document.getElementById('memory-auth-device');
 const routeInfo=document.getElementById('memory-auth-info');
@@ -16,8 +20,8 @@ const routes={
     describe:'승인할 때 PC에 연결한 보안키를 터치하세요. 키에 따라 PIN을 요청할 수 있어요.'},
   local:{mode:'desktop-local',hint:'client-device',attachment:'platform',label:'이 PC',
     describe:'Windows Hello 또는 Touch ID로 본인을 확인하세요.'},
-  phone:{mode:'phone',hint:'client-device',attachment:'platform',label:'지문·기기 인증',
-    describe:'인증 창이 뜨면 휴대폰의 지문 센서에 손가락을 대세요. 기기 설정에 따라 얼굴이나 화면 잠금으로 확인할 수 있어요.'},
+  phone:{mode:'phone',hint:'client-device',attachment:'platform',label:ipadMode?'iPad Face ID · Touch ID':'지문·기기 인증',
+    describe:ipadMode?'인증 창이 뜨면 iPad의 Face ID 또는 Touch ID로 본인을 확인하세요.':'인증 창이 뜨면 휴대폰의 지문 센서에 손가락을 대세요. 기기 설정에 따라 얼굴이나 화면 잠금으로 확인할 수 있어요.'},
   hybrid:{mode:'desktop-hybrid',hint:'hybrid',label:'연결된 휴대전화',
     describe:'현재 PC에서 열렸습니다. 연결된 휴대전화로 확인하거나 휴대폰에서 권한센터를 여세요.'},
   auto:{mode:'desktop',label:'패스키',describe:'브라우저에서 사용할 패스키를 선택하세요.'}
@@ -82,7 +86,7 @@ function deviceOptions(options,{register=false,phoneOnly=false,method=selectedMe
   return request;
 }
 function waitingFor(method){
-  return method===routes.phone?'휴대폰에서 지문이나 기기 잠금으로 확인하세요.':
+  return method===routes.phone?(ipadMode?'iPad에서 Face ID 또는 Touch ID로 확인하세요.':'휴대폰에서 지문이나 기기 잠금으로 확인하세요.'):
     method===routes.key?'보안키에 불이 들어오면 터치하세요.':method===routes.local?'이 PC에서 본인 인증을 완료하세요.':
     method===routes.hybrid?'연결된 휴대전화에서 확인하세요.':'브라우저에서 패스키를 선택하세요.';
 }

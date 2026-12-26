@@ -1,5 +1,6 @@
 import {entryKinds, taskStates, verdicts} from './project-memory.mjs';
 import {publicError} from './long-job-http.mjs';
+import {IPAD_JOB_KINDS} from './ipad-node.mjs';
 import {roomToolDefinitions, callRoomTool} from './agent-rooms-mcp.mjs';
 
 const cursor = {
@@ -30,6 +31,45 @@ const tools = definitions.map(([action,permission,description,properties,require
   }
 }));
 const roomTools = roomToolDefinitions();
+const ipadTools = [
+  {
+    permission: 'read',
+    tool: {
+      name: 'rian_v2_ipad_nodes',
+      description: 'List registered iPad M1 / tablet companion nodes, online/foreground compute status, WebGPU/FP16 hardware capabilities, memory tier, and recommended local models. Read only.',
+      inputSchema: {type: 'object', properties: {}, additionalProperties: false},
+      annotations: {readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false},
+    },
+  },
+  {
+    permission: 'append',
+    tool: {
+      name: 'rian_v2_ipad_dispatch',
+      description: 'Dispatch a bounded foreground task (webgpu.benchmark, webgpu.cosine_batch, webgpu.infer_local, ui.review_card) to an online M1 iPad node. Shell/file/daemon tasks are not supported on iPadOS.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          node_id: {type: 'string', description: 'Optional specific iPad node UUID (defaults to latest online node).'},
+          kind: {type: 'string', enum: IPAD_JOB_KINDS},
+          payload: {type: 'object'},
+          room_id: {type: 'string'},
+        },
+        required: ['kind', 'payload'],
+        additionalProperties: false,
+      },
+      annotations: {readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false},
+    },
+  },
+  {
+    permission: 'read',
+    tool: {
+      name: 'rian_v2_ipad_job_status',
+      description: 'Check status, result, and real M1 WebGPU metrics for a dispatched iPad foreground job.',
+      inputSchema: {type: 'object', properties: {job_id: {type: 'string'}}, required: ['job_id'], additionalProperties: false},
+      annotations: {readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false},
+    },
+  },
+];
 // Only verified web OAuth clients can use these tools. Never infer a web chat
 // from a CLI provider alias or allow a model to set the owner confirmation cursor.
 const webTools = ['read','reply'].map(action => {
@@ -80,11 +120,28 @@ export function memoryHandler(memory,publicOrigin,oauth,roomsCtx=null) {
       const permittedRooms = hasRooms ? roomTools.filter(t => client.permissions.includes(t.permission)) : [];
       const permittedWeb = hasRooms && client.webProvider
         ? webTools.filter(t=>client.permissions.includes(t.permission)) : [];
+      const permittedIpad = roomsCtx?.ipadNodes
+        ? ipadTools.filter(t => client.permissions.includes(t.permission))
+        : [];
       if (x.method === 'tools/list') {
-        return reply({tools:[...permittedMem.map(t => t.tool), ...permittedRooms.map(t => t.tool), ...permittedWeb.map(t => t.tool)]});
+        return reply({tools:[...permittedMem.map(t => t.tool), ...permittedRooms.map(t => t.tool), ...permittedWeb.map(t => t.tool), ...permittedIpad.map(t => t.tool)]});
       }
       if (x.method !== 'tools/call') return error(-32601,'Unknown method');
       const toolName = x.params?.name;
+      const ipadTool = permittedIpad.find(t => t.tool.name === toolName);
+      if (ipadTool) {
+        const a = x.params.arguments === undefined ? {} : x.params.arguments;
+        const ownerCtx = {tenant: client.actor.tenantId, owner: client.actor.id};
+        let result;
+        if (toolName === 'rian_v2_ipad_nodes') {
+          result = {nodes: roomsCtx.ipadNodes.listNodes(ownerCtx), recent_jobs: roomsCtx.ipadNodes.listJobs({...ownerCtx, limit: 10})};
+        } else if (toolName === 'rian_v2_ipad_dispatch') {
+          result = roomsCtx.ipadNodes.dispatchJob({...ownerCtx, nodeId: a.node_id || null, kind: a.kind, payload: a.payload || {}, roomId: a.room_id || null});
+        } else {
+          result = roomsCtx.ipadNodes.getJob({...ownerCtx, jobId: a.job_id});
+        }
+        return reply({content:[{type:'text',text:JSON.stringify(result)}],structuredContent:result});
+      }
       const webTool = permittedWeb.find(t=>t.tool.name===toolName);
       if (webTool) {
         const args=x.params.arguments;

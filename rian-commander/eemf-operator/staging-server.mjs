@@ -23,6 +23,8 @@ import {DirectTransferControl,combinedTransferIntents,validateDirectRoute} from 
 import {AgentRooms} from './agent-rooms.mjs';
 import {AgentRoomRunner} from './agent-room-runner.mjs';
 import {createAgentRoomsHandler} from './agent-rooms-http.mjs';
+import {IpadNodeManager} from './ipad-node.mjs';
+import {createIpadNodeHandler} from './ipad-node-http.mjs';
 
 const LIMIT=110000;
 function parseJson(text,label){
@@ -114,7 +116,7 @@ export function stagingConfigFromEnv(env){
 
 export function createStagingService({store,config,clock=()=>Date.now(),log=()=>{},roomAdapters=null}){
   if(!(store instanceof StagingSqlite))throw Error('INVALID_STORE');
-  let artifactHandler=null,jobHandler=null,ownerCenter=null,jobs=null,directory=null,transferHandler=null,intents=null,direct=null,agentRooms=null,agentRoomRunner=null,agentRoomsHandler=null;
+  let artifactHandler=null,jobHandler=null,ownerCenter=null,jobs=null,directory=null,transferHandler=null,intents=null,direct=null,agentRooms=null,agentRoomRunner=null,agentRoomsHandler=null,ipadNodes=null,ipadHandler=null;
   if(config.artifactsEnabled||config.jobsEnabled)directory=new TenantDirectory({principals:config.principals,devices:config.devices});
   const memory=(config.collaboration||config.agentRoomsEnabled) ? new ProjectMemory({store,directory,config,clock,allowEmpty:config.agentRoomsEnabled===true}) : null;
   const memoryOAuth=memory?.hasWebClients ? createMemoryOAuth({memory,store,clock,publicOrigin:config.publicOrigin}) : null;
@@ -141,13 +143,15 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
     ownerCenter=createOwnerCenter({store,queue:jobs,directory,memory,memoryOAuth,agentRoomsEnabled:config.agentRoomsEnabled===true,approvers:config.approvers,publicOrigin:config.publicOrigin,
       formSecret:config.formSecret,googleOwner:config.googleOwner,directIssuer:config.directIssuer,
       transferIntents:intents&&direct?combinedTransferIntents(intents,direct):(direct||intents),clock});
+    ipadNodes=new IpadNodeManager({store,clock});
+    ipadHandler=createIpadNodeHandler({store,directory,queue:jobs,ipadNodes,approvers:config.approvers,publicOrigin:config.publicOrigin,clock});
     if(config.agentRoomsEnabled){
       agentRooms=new AgentRooms({store,directory,memory,clock});
       agentRoomRunner=new AgentRoomRunner({rooms:agentRooms,adapters:roomAdapters});
       agentRoomsHandler=createAgentRoomsHandler({store,directory,rooms:agentRooms,runner:agentRoomRunner,memory,approvers:config.approvers,publicOrigin:config.publicOrigin,clock});
     }
   }
-  collaboration=memory ? memoryHandler(memory,config.publicOrigin,memoryOAuth,agentRooms ? {rooms:agentRooms,runner:agentRoomRunner,clock} : null) : null;
+  collaboration=memory ? memoryHandler(memory,config.publicOrigin,memoryOAuth,agentRooms ? {rooms:agentRooms,runner:agentRoomRunner,clock,ipadNodes} : null) : null;
   const reaper=jobs?setInterval(()=>{try{jobs.reap();store.sweep(Math.floor(clock()/1000));}catch{log('RIAN_STAGING_REAP_FAILED');}},5000):null;
   reaper?.unref?.();
   const server=createServer(async(req,res)=>{
@@ -178,6 +182,7 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
       }
     }
     const target=url==='/v2/permissions'||url.startsWith('/v2/permissions/')?ownerCenter:
+      ipadHandler&&(url==='/v2/ipad'||url.startsWith('/v2/ipad/'))?ipadHandler:
       agentRoomsHandler&&(url==='/v2/rooms'||url.startsWith('/v2/rooms/'))?agentRoomsHandler:
       url==='/v2/collaboration/mcp'?collaboration:
       memoryOAuth?.matches(url)?memoryOAuth.handle:
@@ -214,6 +219,6 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
   });
   server.on('close',()=>{if(reaper)clearInterval(reaper);});
   return {server,jobs,recovery,transferIntents:intents,directTransferControl:direct,transferDirectory:transferHandler?directory:null,
-    agentRooms,agentRoomRunner,memory,directory,
+    agentRooms,agentRoomRunner,ipadNodes,memory,directory,
     artifactsEnabled:!!artifactHandler,jobsEnabled:!!jobHandler,transferEnabled:!!transferHandler,agentRoomsEnabled:!!agentRoomsHandler};
 }
