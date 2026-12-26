@@ -228,4 +228,20 @@ test('2. Full HTTP PWA + MCP E2E: register iPad M1 -> ChatGPT MCP discovers node
     body: JSON.stringify({node_id: reg.node_id}),
   });
   assert.equal(agentBlocked.status, 403);
+
+  // 9. 7-day scoped Dock Node Token survives 30-min Owner Center cookie expiry, pinned strictly to own node
+  assert.ok(typeof reg.dock_token === 'string' && reg.dock_token.length >= 40);
+  const dockHb = await fetch(base + '/v2/ipad/api/heartbeat', {
+    method: 'POST',
+    headers: {origin, 'content-type': 'application/json', 'x-rian-dock-token': reg.dock_token},
+    body: JSON.stringify({node_id: reg.node_id, mode: 'compute_foreground'}),
+  }).then(r => r.json());
+  assert.equal(dockHb.node.status, 'COMPUTE_READY');
+  // Dock token cannot remove node or dispatch arbitrary cosine jobs
+  const dockRemove = await fetch(base + '/v2/ipad/api/remove', {
+    method: 'POST',
+    headers: {origin, 'content-type': 'application/json', 'x-rian-dock-token': reg.dock_token},
+    body: JSON.stringify({node_id: reg.node_id}),
+  });
+  assert.equal(dockRemove.status, 403);
 });

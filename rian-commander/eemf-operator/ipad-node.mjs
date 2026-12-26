@@ -13,7 +13,7 @@
  *  - webgpu.infer_local  : bounded foreground local model prompt job
  *  - ui.review_card      : push interactive review card onto the iPad screen
  */
-import {randomUUID} from 'node:crypto';
+import {createHash, randomBytes, randomUUID} from 'node:crypto';
 
 export const IPAD_JOB_KINDS = Object.freeze([
   'webgpu.benchmark',
@@ -188,7 +188,43 @@ export class IpadNodeManager {
         expires INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_browser_jobs_node ON browser_compute_jobs(node_id, state, created);
+      CREATE TABLE IF NOT EXISTS browser_compute_dock_tokens (
+        node_id TEXT PRIMARY KEY REFERENCES browser_compute_nodes(id) ON DELETE CASCADE,
+        tenant TEXT NOT NULL,
+        owner TEXT NOT NULL,
+        token_sha256 TEXT NOT NULL UNIQUE,
+        created INTEGER NOT NULL,
+        expires INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_browser_dock_token_sha ON browser_compute_dock_tokens(token_sha256);
     `);
+  }
+
+  issueDockToken({tenant, owner, nodeId, ttlSeconds = 7 * 86400}) {
+    if (typeof nodeId !== 'string' || !UUID_RE.test(nodeId)) throw Error('NODE_NOT_FOUND');
+    const now = this.#now();
+    const ttl = Math.max(3600, Math.min(Number(ttlSeconds) || 7 * 86400, 14 * 86400));
+    const token = randomBytes(32).toString('base64url');
+    const sha = createHash('sha256').update(token).digest('hex');
+    return this.#store.transaction(() => {
+      const node = this.#db().prepare('SELECT id FROM browser_compute_nodes WHERE id=? AND tenant=? AND owner=?').get(nodeId, tenant, owner);
+      if (!node) throw Error('NODE_NOT_FOUND');
+      this.#db().prepare(
+        'INSERT INTO browser_compute_dock_tokens(node_id,tenant,owner,token_sha256,created,expires) VALUES(?,?,?,?,?,?) ' +
+        'ON CONFLICT(node_id) DO UPDATE SET token_sha256=excluded.token_sha256, created=excluded.created, expires=excluded.expires'
+      ).run(nodeId, tenant, owner, sha, now, now + ttl);
+      this.#store.audit(tenant, owner, nodeId, 'IPAD_DOCK_TOKEN_ISSUED', now);
+      return {dock_token: token, dock_token_expires_at: now + ttl};
+    });
+  }
+
+  authenticateDockToken(rawToken) {
+    if (typeof rawToken !== 'string' || !/^[A-Za-z0-9_-]{40,100}$/.test(rawToken.trim())) return null;
+    const sha = createHash('sha256').update(rawToken.trim()).digest('hex');
+    const row = this.#db().prepare('SELECT node_id, tenant, owner, expires FROM browser_compute_dock_tokens WHERE token_sha256=? AND expires>?')
+      .get(sha, this.#now());
+    if (!row) return null;
+    return {nodeId: row.node_id, tenant: row.tenant, owner: row.owner, expires_at: row.expires};
   }
 
   #reap(now) {

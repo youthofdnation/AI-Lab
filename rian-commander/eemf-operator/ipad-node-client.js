@@ -4,12 +4,15 @@ const STORAGE_NODE_ID = 'rian-ipad-node-id-v1';
 const STORAGE_LABEL = 'rian-ipad-node-label-v1';
 const STORAGE_COMPUTE = 'rian-ipad-compute-v1';
 const STORAGE_DOCK = 'rian-ipad-dock-v1';
+const STORAGE_DOCK_TOKEN = 'rian-ipad-dock-token-v1';
 
 const el = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 let nodeId = '';
 try { nodeId = localStorage.getItem(STORAGE_NODE_ID) || ''; } catch {}
+let dockToken = '';
+try { dockToken = localStorage.getItem(STORAGE_DOCK_TOKEN) || ''; } catch {}
 let computeMode = 'compute_foreground';
 try {
   const savedMode = localStorage.getItem(STORAGE_COMPUTE);
@@ -38,13 +41,17 @@ function setNotice(msg, isErr = false) {
 }
 
 async function api(path, body = null) {
+  const headers = body === null ? {} : {'content-type': 'application/json'};
+  if (dockToken) headers['x-rian-dock-token'] = dockToken;
   const res = await fetch(BASE + '/api/' + path, {
     method: body === null ? 'GET' : 'POST',
     credentials: 'same-origin',
-    headers: body === null ? {} : {'content-type': 'application/json'},
+    headers,
     body: body === null ? undefined : JSON.stringify(body),
   });
   if (res.status === 401) {
+    dockToken = '';
+    try { localStorage.removeItem(STORAGE_DOCK_TOKEN); } catch {}
     location.href = '/v2/permissions';
     throw Error('OWNER_LOGIN_REQUIRED');
   }
@@ -450,6 +457,10 @@ async function registerThisIpad() {
   const node = await api('register', {node_id: nodeId || undefined, label, mode: computeMode, capabilities: caps});
   nodeId = node.node_id;
   try { localStorage.setItem(STORAGE_NODE_ID, nodeId); } catch {}
+  if (node.dock_token) {
+    dockToken = node.dock_token;
+    try { localStorage.setItem(STORAGE_DOCK_TOKEN, dockToken); } catch {}
+  }
   renderCaps(caps, node);
   setNotice(`등록 완료: ${node.label} (${node.status})`);
   await refreshState();
@@ -502,7 +513,7 @@ async function init() {
     if (b) b.textContent = computeMode === 'compute_foreground' ? '포그라운드 M1 연산 모드 ON (중지)' : '포그라운드 M1 연산 모드 켜기';
   };
   syncToggleBtn();
-  if (!nodeId && dockMode && !document.hidden) {
+  if ((!nodeId || !dockToken) && dockMode && !document.hidden) {
     try { await registerThisIpad(); } catch {}
   }
   if (nodeId && !document.hidden) {
