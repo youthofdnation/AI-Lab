@@ -616,6 +616,72 @@ async function relay(name,args,ownerApproved=false){
 /* V2 durable long-job MCP bridge. The isolated staging service owns jobs, approval and results;
    this gateway only adds OAuth and forwards reviewed V2 job and mail tools with a tenant-owner token. */
 const v2Url=env.RIAN_V2_MCP_URL||"",v2Key=env.RIAN_V2_OWNER_TOKEN||"";
+// The EEM staging connector keeps its existing issuer, registered clients and PKCE.
+// Only its owner interaction moves to the device's V2 permission center.
+const eemCenter="https://rian-v2-eemf-mail-stage-staging.up.railway.app";
+const connectEem=origin==="https://rian-v2-eemf-gateway-stage-staging.up.railway.app";
+const eemCookie="__Host-rian_eem_client";
+const eemRequests=new Map();
+const eemOpaque=v=>typeof v==="string"&&/^[A-Za-z0-9_-]{43}$/.test(v);
+const clientCookie=(v,age)=>eemCookie+"="+v+"; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age="+age;
+function eemReady(){
+ return connectEem && authReady && !bridgeReady && v2Ready && v2Url===eemCenter+"/v2/mcp";
+}
+async function centerCall(action,body){
+ if(!eemReady())throw Error("EEM_CENTER_UNAVAILABLE");
+ const response=await fetch(eemCenter+"/v2/permissions/eem-oauth/"+action,{
+  method:"POST",redirect:"error",signal:AbortSignal.timeout(7000),
+  headers:{authorization:"Bearer "+v2Key,"content-type":"application/json"},body:JSON.stringify(body)
+ });
+ if(!response.ok)throw Error("EEM_CENTER_UNAVAILABLE");
+ return await response.json();
+}
+function eemRedirect(location,cookie){
+ return new Response(null,{status:303,headers:{location,"set-cookie":cookie,
+   "cache-control":"no-store","referrer-policy":"no-referrer"}});
+}
+function sweepEem(){
+ for(const [id,row] of eemRequests)if(row.exp<=now())eemRequests.delete(id);
+ for(const [id,row] of codes)if(row.exp<=now())codes.delete(id);
+}
+async function beginEem(saved){
+ sweepEem();
+ if(eemRequests.size>=512)return res({error:"temporarily_unavailable"},503);
+ try{
+  const reply=await centerCall("prepare",{target:new URL(saved.redirect).hostname,offline:saved.scope.split(" ").includes("offline_access")});
+  if(!eemOpaque(reply.request_uri)||!eemOpaque(reply.binding))throw Error();
+  const browser=rand(32);
+  eemRequests.set(browser,{saved,binding:reply.binding,exp:now()+300});
+  const page=new URL("/v2/permissions/eem-oauth/enter",eemCenter);
+  page.searchParams.set("request_uri",reply.request_uri);
+  return eemRedirect(page.href,clientCookie(browser,300));
+ }catch{return html("<h1>V2 권한센터와 연결할 수 없습니다</h1><p>잠시 후 ChatGPT에서 다시 연결해 주세요.</p>",503)}
+}
+async function finishEem(req,url){
+ const failed=()=>html("<h1>연결 요청을 확인할 수 없습니다</h1><p>같은 브라우저에서 다시 연결해 주세요.</p>",400);
+ const browser=(req.headers.get("cookie")||"").split(";").map(x=>x.trim())
+   .find(x=>x.startsWith(eemCookie+"="))?.slice(eemCookie.length+1);
+ const receipt=url.searchParams.get("receipt");
+ if(!eemOpaque(browser)||url.searchParams.size!==1||!eemOpaque(receipt))return failed();
+ sweepEem();
+ const row=eemRequests.get(browser);
+ if(!row)return failed();
+ const saved=row.saved,cli=client(saved.client_id);
+ if(!cli||!cli.redirects.some(x=>redirectMatches(x,saved.redirect))||saved.resource!==resource)return failed();
+ try{
+  const reply=await centerCall("redeem",{binding:row.binding,receipt});
+  if(typeof reply.approved!=="boolean"||row.exp<=now()||!eemRequests.delete(browser))return failed();
+  const callback=new URL(saved.redirect);
+  if(reply.approved){
+   const code=rand(32);
+   codes.set(code,{...saved,exp:now()+90});
+   callback.searchParams.set("code",code);
+  }else callback.searchParams.set("error","access_denied");
+  if(saved.state)callback.searchParams.set("state",saved.state);
+  callback.searchParams.set("iss",origin);
+  return eemRedirect(callback.href,clientCookie("",0));
+ }catch{return failed()}
+}
 export const v2Ready=v2Key.length>=40&&(/^https:\/\/[a-z0-9.-]+\/v2\/mcp$/.test(v2Url)||env.RIAN_V2_ALLOW_LOOPBACK==="1"&&/^http:\/\/127\.0\.0\.1:\d+\/v2\/mcp$/.test(v2Url));
 let v2Cache=null;
 export async function v2Rpc(method,params,clientId){
@@ -972,6 +1038,13 @@ function denied(){return res({error:"unauthorized",message:"OAuth sign-in requir
 const meta={issuer:origin,authorization_endpoint:origin+"/oauth/authorize",token_endpoint:origin+"/oauth/token",registration_endpoint:origin+"/oauth/register",response_types_supported:["code"],grant_types_supported:["authorization_code","refresh_token"],code_challenge_methods_supported:["S256"],token_endpoint_auth_methods_supported:["none"],scopes_supported:["eemf:operate","offline_access"],authorization_response_iss_parameter_supported:true,client_id_metadata_document_supported:false};
 if(env.RIAN_TEST_MODE!=="1")Bun.serve({hostname:"0.0.0.0",port:Number(env.PORT||3000),async fetch(req){
  let u=new URL(req.url),p=u.pathname,m=req.method;
+ if(connectEem){
+  if(p==="/health"&&m==="GET")return res({alive:true,version:"0.5.1",owner_center:"v2",oauth_configured:authReady,
+    backend_configured:bridgeReady,v2_jobs:v2Ready,ready:eemReady(),manual_approval_required:true},eemReady()?200:503);
+  if(!eemReady())return res({error:"temporarily_unavailable"},503);
+  if(p==="/oauth/approve")return html("<h1>V2 권한센터에서 다시 연결해 주세요</h1><p>ChatGPT에서 다시 연결을 누르세요.</p>",410);
+  if(p==="/oauth/v2/complete"&&m==="GET")return finishEem(req,u);
+ }
  if(p==="/health"&&m==="GET")return res({alive:true,version:"0.5.0",oauth_configured:authReady,backend_configured:bridgeReady,v2_jobs:v2Ready,ready:authReady&&bridgeReady,read_only:false,manual_approval_required:true,device_only:"DESKTOP-EEMFO3L"});
  if(p==="/"&&m==="GET")return html("<h1>RIAN Commander</h1><p>ChatGPT 원격 MCP 연결. PC 조회를 위해 로그인 승인이 필요합니다.</p>");
  if(p==="/operator"||p.startsWith("/operator/"))return portalHandle(req,p,m);
@@ -1087,6 +1160,10 @@ if(p==="/oauth/register"&&m==="POST"){
   let q=u.searchParams,cid=q.get("client_id")||"",cli=client(cid),redirect=q.get("redirect_uri")||"",challenge=q.get("code_challenge")||"",scope=q.get("scope")||"",resourceClaim=q.get("resource")||"",state=q.get("state")||"";
   let sc=scope.split(/\s+/).filter(Boolean);
   if(!cli||!cli.redirects.some(x=>redirectMatches(x,redirect))||q.get("response_type")!=="code"||!sc.includes("eemf:operate")||sc.some(x=>!["eemf:operate","offline_access"].includes(x))||q.get("code_challenge_method")!=="S256"||!/^[\w-]{43}$/.test(challenge)||resourceClaim!==resource||state.length>2048)return html("<h1>잘못된 연결 요청</h1><p>ChatGPT OAuth 등록과 PKCE 값을 확인해 주세요.</p>",400);
+  if(connectEem){
+   if([...q.keys()].some(k=>q.getAll(k).length!==1)||new Set(sc).size!==sc.length)return res({error:"invalid_request"},400);
+   return beginEem({client_id:cid,redirect,scope:sc.join(" "),challenge,resource:resourceClaim,state});
+  }
   return loginPage(ticket({type:"authorization",exp:now()+300,client_id:cid,redirect,scope:sc.join(" "),challenge,resource:resourceClaim,state}));
  }
  if(p==="/oauth/approve"&&m==="POST"){
@@ -1109,7 +1186,9 @@ if(p==="/oauth/register"&&m==="POST"){
    let code=f.get("code")||"",v=f.get("code_verifier")||"",c=codes.get(code);codes.delete(code);
    let challenge=createHash("sha256").update(v).digest("base64url");
    if(!c||c.exp<=now()||c.client_id!==cid||c.redirect!==f.get("redirect_uri")||c.resource!==f.get("resource")||!/^[A-Za-z0-9_.~-]{43,128}$/.test(v)||!eq(challenge,c.challenge))return res({error:"invalid_grant"},400);
-   return res(issue(cid));
+   const issued=issue(cid);
+   if(connectEem&&!c.scope.split(" ").includes("offline_access"))delete issued.refresh_token;
+   return res(issued);
   }
   if(f.get("grant_type")==="refresh_token"){
    let token=decodeJWT(f.get("refresh_token")||"");
