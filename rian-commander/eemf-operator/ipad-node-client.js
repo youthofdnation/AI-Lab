@@ -315,22 +315,118 @@ function updateDockClock() {
   const now = new Date();
   const hh = String(now.getHours()).padStart(2, '0');
   const mm = String(now.getMinutes()).padStart(2, '0');
+  const ss = String(now.getSeconds()).padStart(2, '0');
   const clk = el('dock-clock');
   if (clk) clk.textContent = `${hh}:${mm}`;
+  const sec = el('dock-sec');
+  if (sec) sec.textContent = `:${ss}`;
   const dt = el('dock-date');
   if (dt) {
     const days = ['일', '월', '화', '수', '목', '금', '토'];
-    dt.textContent = `${now.getFullYear()}.${String(now.getMonth() + 1).padStart(2, '0')}.${String(now.getDate()).padStart(2, '0')} (${days[now.getDay()]}) · 충전 거치대 24h M1 GPU 노드`;
+    const pwaTag = detectedCaps?.pwaStandalone ? '전용 앱 실행 중' : 'Safari 거치대 모드';
+    dt.textContent = `${now.getFullYear()}.${String(now.getMonth() + 1).padStart(2, '0')}.${String(now.getDate()).padStart(2, '0')} (${days[now.getDay()]}) · ${pwaTag}`;
   }
-  // Gentle 60-second anti-burn-in pixel shift (max ±8px)
+  // Gentle 60-second anti-burn-in pixel shift (max ±6px)
   driftTick += 1;
-  if (driftTick % 12 === 0) {
+  if (driftTick % 60 === 0) {
     const inner = el('dock-inner');
     if (inner) {
-      const dx = ((driftTick / 12) % 5 - 2) * 3;
-      const dy = (((driftTick / 12) * 2) % 5 - 2) * 3;
+      const dx = ((driftTick / 60) % 5 - 2) * 3;
+      const dy = (((driftTick / 60) * 2) % 5 - 2) * 3;
       inner.style.transform = `translate(${dx}px, ${dy}px)`;
     }
+  }
+}
+
+function barClass(pct) {
+  return pct >= 80 ? 'crit' : pct >= 65 ? 'warn' : '';
+}
+
+function friendlyName(id) {
+  return ({
+    'Oui-MacStudio': 'Mac Studio',
+    'DESKTOP-EEMFO3L': 'EEM PC',
+    'DESKTOP-1QGT8D6': '1Q PC',
+  })[id] || id;
+}
+
+function renderDockFleet(state) {
+  const grid = el('dock-fleet-grid');
+  if (!grid || !state) return;
+  const hosts = state.fleet?.hosts || [];
+  const ipads = state.fleet?.ipads || [];
+  const cards = [];
+  for (const h of hosts) {
+    const cls = h.pressure_state === 'PROTECTED_HOLD' ? 'hold' : '';
+    const chipCls = h.pressure_state === 'OPTIMAL' ? 'ok' : h.pressure_state === 'BUSY' ? 'busy' : h.pressure_state === 'PROTECTED_HOLD' ? 'hold' : 'off';
+    const stateKo = {OPTIMAL: '여유(최적)', BUSY: '바쁨', PROTECTED_HOLD: '과부하 보호', OFFLINE: '오프라인'}[h.pressure_state] || h.pressure_state;
+    const vramPct = h.gpu_total_mib ? Math.round((h.gpu_used_mib / h.gpu_total_mib) * 100) : null;
+    const gpuHtml = vramPct !== null
+      ? `<div class="meter"><div class="meter-label"><span>GPU · ${esc(h.gpu_name || 'GPU')}</span><span>${h.gpu_used_mib}/${h.gpu_total_mib}MiB (${vramPct}%)</span></div><div class="meter-track"><div class="meter-fill gpu" style="width:${Math.min(100, vramPct)}%"></div></div></div>`
+      : `<div class="meter"><div class="meter-label"><span>GPU</span><span>${esc(h.gpu_name || '통합 GPU')}</span></div></div>`;
+    cards.push(`
+      <article class="dev-card ${cls}">
+        <div class="dev-head">
+          <div><div class="dev-name">${esc(friendlyName(h.device_id))}</div><div class="dev-sub">${esc(h.device_id)} · ${h.age_sec}초 전</div></div>
+          <span class="dev-chip ${chipCls}">${esc(stateKo)} · ${h.headroom_score}점</span>
+        </div>
+        <div class="meter"><div class="meter-label"><span>CPU 사용률</span><span>${h.cpu_pct}%</span></div><div class="meter-track"><div class="meter-fill ${barClass(h.cpu_pct)}" style="width:${Math.min(100, h.cpu_pct)}%"></div></div></div>
+        <div class="meter"><div class="meter-label"><span>RAM 사용률</span><span>${h.ram_used_pct}% (여유 ${h.ram_free_gb}/${h.ram_total_gb}GB)</span></div><div class="meter-track"><div class="meter-fill ${barClass(h.ram_used_pct)}" style="width:${Math.min(100, h.ram_used_pct)}%"></div></div></div>
+        ${gpuHtml}
+      </article>
+    `);
+  }
+  for (const p of ipads) {
+    const chipCls = p.pressure_state === 'OPTIMAL' ? 'ok' : p.pressure_state === 'BUSY' ? 'busy' : 'off';
+    const stateKo = {OPTIMAL: '24h 대기(최적)', BUSY: '연산 중', CONSOLE_ONLY: '일시정지', OFFLINE: '오프라인'}[p.pressure_state] || p.pressure_state;
+    const avgMs = state.sharing?.avg_webgpu_ms !== null && state.sharing?.avg_webgpu_ms !== undefined ? ` · 평균 ${state.sharing.avg_webgpu_ms}ms` : '';
+    cards.push(`
+      <article class="dev-card ipad">
+        <div class="dev-head">
+          <div><div class="dev-name">${esc(p.device_id)} (이 기기)</div><div class="dev-sub">iPadOS · ${p.age_sec}초 전</div></div>
+          <span class="dev-chip ${chipCls}">${esc(stateKo)} · ${p.headroom_score}점</span>
+        </div>
+        <div class="meter"><div class="meter-label"><span>Apple M1 WebGPU</span><span>${p.webgpu_f16 ? 'FP16 활성' : '활성'} · 버퍼 ${p.webgpu_max_buffer_gib} GiB</span></div><div class="meter-track"><div class="meter-fill gpu" style="width:${p.active_jobs ? 85 : 22}%"></div></div></div>
+        <div class="meter"><div class="meter-label"><span>공유 연산 처리</span><span>24h ${state.sharing?.jobs_24h ?? 0}건 / 누적 ${state.sharing?.webgpu_jobs ?? 0}건${avgMs}</span></div><div class="meter-track"><div class="meter-fill" style="width:${Math.min(100, (state.sharing?.succeeded_jobs || 0) * 12)}%"></div></div></div>
+      </article>
+    `);
+  }
+  grid.innerHTML = cards.join('') || '<article class="dev-card"><div class="dev-name">연결된 기기 데이터 수신 대기 중…</div></article>';
+
+  const sh = state.sharing;
+  if (sh) {
+    const mp = el('dock-m-pool');
+    if (mp) mp.textContent = `연결 기기: ${sh.pool.online_devices}/${sh.pool.total_devices}대${sh.pool.protected_hosts ? ` (보호 ${sh.pool.protected_hosts}대)` : ''}`;
+    const mr = el('dock-m-ram');
+    if (mr) mr.textContent = `통합 RAM: 여유 ${sh.pool.free_ram_gb} / ${sh.pool.total_ram_gb}GB`;
+    const mj = el('dock-m-jobs');
+    if (mj) mj.textContent = `공유 처리: 24h ${sh.jobs_24h}건 · 누적 ${sh.succeeded_jobs}건`;
+    const rt = el('dock-routing');
+    if (rt && sh.routing) {
+      rt.innerHTML = `
+        <span><strong>실시간 자동 배분</strong></span>
+        <span>RAG 랭킹 → <strong>${esc(friendlyName(sh.routing.rag_rerank || '대기'))}</strong></span>
+        <span>음성인식 → <strong>${esc(friendlyName(sh.routing.whisper_stt || '대기'))}</strong></span>
+        <span>대형 LLM → <strong>${esc(friendlyName(sh.routing.llm_inference || '대기'))}</strong></span>
+        <span>CPU 작업 → <strong>${esc(friendlyName(sh.routing.cpu_batch || '대기'))}</strong></span>
+      `;
+    }
+  }
+  const feed = el('dock-feed');
+  if (feed) {
+    const recent = (state.jobs || []).slice(0, 4);
+    feed.innerHTML = recent.length ? recent.map(j => {
+      const m = j.metrics || {};
+      const tm = j.created_at ? new Date(j.created_at * 1000).toTimeString().slice(0, 5) : '--:--';
+      const detail = j.state === 'SUCCEEDED'
+        ? `${m.backend || 'ok'} · ${m.elapsed_ms ?? '-'}ms${m.gflops ? ' · ' + m.gflops + ' GFLOPS' : ''}`
+        : j.state;
+      return `<li><span>${esc(tm)} · <strong>${esc(j.kind)}</strong></span><span>${esc(detail)}</span></li>`;
+    }).join('') : '<li><span>아직 공유 실행 이력이 없습니다.</span></li>';
+  }
+  const tip = el('dock-pwa-tip');
+  if (tip && detectedCaps?.pwaStandalone) {
+    tip.textContent = 'RIAN Fleet 전용 앱 실행 중 · 충전기 연결 + 자동 잠금 ‘안 함’ + 밝기 최저 권장';
   }
 }
 
@@ -343,24 +439,18 @@ function updateDockHud(statusText = null, pillClass = null) {
       pill.textContent = statusText;
       pill.className = 'dock-pill ' + (pillClass || '');
     } else if (busyJob) {
-      pill.textContent = '⚡ M1 WebGPU 연산 실행 중';
+      pill.textContent = '⚡ M1 WebGPU 공유 연산 실행 중';
       pill.className = 'dock-pill busy';
     } else if (nodeId && computeMode === 'compute_foreground') {
-      pill.textContent = '● M1 WebGPU 24h 거치대 대기 중 (영민이 자동 연동)';
+      pill.textContent = '● 4대 자원 공유 활성 · M1 WebGPU 대기';
       pill.className = 'dock-pill';
     } else {
       pill.textContent = '○ 콘솔 대기 모드 (노드 등록 필요)';
       pill.className = 'dock-pill off';
     }
   }
-  const mn = el('dock-m-node');
-  if (mn) mn.textContent = nodeId ? `노드: ${(el('ipad-label')?.value || 'iPad M1')} (${detectedCaps?.webgpuF16 ? 'M1 WebGPU FP16' : 'WebGPU'})` : '노드: 미등록';
   const mw = el('dock-m-wakelock');
   if (mw) mw.textContent = wakeLock ? '화면 유지: Wake Lock ON' : '화면 유지: 자동잠금 ‘안 함’ 권장';
-  const mj = el('dock-m-jobs');
-  if (mj) mj.textContent = `누적 처리: ${dockCompletedCount}건`;
-  const ml = el('dock-m-last');
-  if (ml) ml.textContent = `최근 연산: ${dockLastSummary}`;
 }
 
 async function setDockMode(on) {
@@ -450,6 +540,7 @@ function renderState(state) {
       <li><strong>${esc(j.kind)}</strong> · ${esc(j.state)} ${j.metrics ? `(${esc(j.metrics.backend)} · ${esc(j.metrics.elapsed_ms)}ms${j.metrics.gflops ? ' · ' + j.metrics.gflops + ' GFLOPS' : ''})` : ''}</li>
     `).join('') : '<li class="muted">최근 iPad 연산 이력이 없습니다.</li>';
   }
+  renderDockFleet(state);
   updateDockHud();
 }
 
@@ -543,11 +634,12 @@ async function init() {
     if (!document.hidden && (dockMode || computeMode === 'compute_foreground') && !wakeLock) {
       toggleWakeLock(true).catch(() => {});
     }
-  }, 5000);
+  }, 1000);
 
   el('btn-dock-enter')?.addEventListener('click', () => setDockMode(true).catch(e => setNotice(e.message, true)));
   el('btn-dock-exit')?.addEventListener('click', () => setDockMode(false).catch(e => setNotice(e.message, true)));
   el('btn-dock-bench')?.addEventListener('click', () => el('btn-bench')?.click());
+  el('btn-dock-refresh')?.addEventListener('click', () => refreshState());
 
   el('btn-register')?.addEventListener('click', async () => {
     try {
@@ -596,8 +688,13 @@ async function init() {
   });
 
   if (pollTimer) clearInterval(pollTimer);
+  let pollStep = 0;
   pollTimer = setInterval(() => {
-    if (!document.hidden && nodeId) heartbeatOnce();
+    if (!document.hidden && nodeId) {
+      heartbeatOnce();
+      pollStep += 1;
+      if (pollStep % 2 === 0) refreshState();
+    }
   }, 4000);
 }
 

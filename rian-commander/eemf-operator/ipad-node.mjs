@@ -585,4 +585,63 @@ export class IpadNodeManager {
       },
     };
   }
+
+  getSharingSummary({tenant, owner}) {
+    const now = this.#now();
+    this.#reap(now);
+    const fleet = this.listFleetHealth({tenant, owner});
+    const jobRow = this.#db().prepare(`
+      SELECT
+        COUNT(*) AS total_jobs,
+        SUM(CASE WHEN state='SUCCEEDED' THEN 1 ELSE 0 END) AS succeeded_jobs,
+        SUM(CASE WHEN state='SUCCEEDED' AND kind IN ('webgpu.benchmark','webgpu.cosine_batch','webgpu.infer_local') THEN 1 ELSE 0 END) AS webgpu_jobs,
+        SUM(CASE WHEN state='SUCCEEDED' AND kind='ui.review_card' THEN 1 ELSE 0 END) AS review_cards,
+        SUM(CASE WHEN state='SUCCEEDED' AND created >= ? THEN 1 ELSE 0 END) AS jobs_24h
+      FROM browser_compute_jobs WHERE tenant=? AND owner=?
+    `).get(now - 86400, tenant, owner);
+    const webgpuRows = this.#db().prepare(
+      "SELECT metrics_json FROM browser_compute_jobs WHERE tenant=? AND owner=? AND state='SUCCEEDED' AND kind IN ('webgpu.benchmark','webgpu.cosine_batch') AND metrics_json IS NOT NULL ORDER BY created DESC LIMIT 20"
+    ).all(tenant, owner);
+    const msVals = webgpuRows.map(r => {
+      try { return Number(JSON.parse(r.metrics_json)?.elapsed_ms); } catch { return NaN; }
+    }).filter(n => Number.isFinite(n) && n >= 0);
+    const avgWebgpuMs = msVals.length ? Number((msVals.reduce((a, b) => a + b, 0) / msVals.length).toFixed(1)) : null;
+
+    const onlineHosts = fleet.hosts.filter(h => h.online);
+    const totalRamGb = Number(onlineHosts.reduce((s, h) => s + (h.ram_total_gb || 0), 0).toFixed(1));
+    const freeRamGb = Number(onlineHosts.reduce((s, h) => s + (h.ram_free_gb || 0), 0).toFixed(1));
+    const totalVramMib = onlineHosts.reduce((s, h) => s + (h.gpu_total_mib || 0), 0);
+    const usedVramMib = onlineHosts.reduce((s, h) => s + (h.gpu_used_mib || 0), 0);
+    const readyIpads = fleet.ipads.filter(p => p.pressure_state === 'OPTIMAL' || p.pressure_state === 'BUSY').length;
+
+    const pick = (task, ram = 0.2) => {
+      const r = this.recommendPlacement({tenant, owner, taskKind: task, ramNeedGb: ram});
+      return r.recommended ? r.recommended.device_id : null;
+    };
+
+    return {
+      total_jobs: Number(jobRow.total_jobs || 0),
+      succeeded_jobs: Number(jobRow.succeeded_jobs || 0),
+      webgpu_jobs: Number(jobRow.webgpu_jobs || 0),
+      review_cards: Number(jobRow.review_cards || 0),
+      jobs_24h: Number(jobRow.jobs_24h || 0),
+      avg_webgpu_ms: avgWebgpuMs,
+      pool: {
+        online_devices: onlineHosts.length + readyIpads,
+        total_devices: fleet.hosts.length + fleet.ipads.length,
+        protected_hosts: fleet.hosts.filter(h => h.pressure_state === 'PROTECTED_HOLD').length,
+        total_ram_gb: totalRamGb,
+        free_ram_gb: freeRamGb,
+        used_ram_gb: Number(Math.max(0, totalRamGb - freeRamGb).toFixed(1)),
+        total_vram_mib: totalVramMib,
+        used_vram_mib: usedVramMib,
+      },
+      routing: {
+        rag_rerank: pick('rag_rerank', 0.2),
+        whisper_stt: pick('whisper_stt', 1.6),
+        llm_inference: pick('llm_inference', 4.0),
+        cpu_batch: pick('cpu_batch', 0.5),
+      },
+    };
+  }
 }

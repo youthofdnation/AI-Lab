@@ -116,6 +116,10 @@ test('2. Full HTTP PWA + MCP E2E: register iPad M1 -> ChatGPT MCP discovers node
   assert.ok(html.includes('iPad M1 자원 노드'));
   const manifest = await fetch(base + '/v2/ipad/manifest.json').then(r => r.json());
   assert.equal(manifest.display, 'standalone');
+  assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 2);
+  const iconRes = await fetch(base + '/v2/ipad/icon-180.png');
+  assert.equal(iconRes.status, 200);
+  assert.equal(iconRes.headers.get('content-type'), 'image/png');
   assert.equal((await fetch(base + '/v2/ipad/app.js')).status, 200);
   // Unauthenticated API returns 401
   assert.equal((await fetch(base + '/v2/ipad/api/state')).status, 401);

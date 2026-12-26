@@ -12,9 +12,78 @@
  *  POST /v2/ipad/api/remove            - Unregister node
  */
 import {readFileSync} from 'node:fs';
+import {deflateSync} from 'node:zlib';
 import {OwnerCenterStore} from './owner-center-store.mjs';
 
 const CLIENT_JS = readFileSync(new URL('./ipad-node-client.js', import.meta.url));
+
+function makeAppIconPng(size) {
+  // Pure stdlib RGBA PNG generator for crisp iPad Home Screen PWA icon (dark glass + emerald-cyan ring + R mark)
+  const raw = Buffer.alloc((size * 4 + 1) * size);
+  const cx = size / 2, cy = size / 2;
+  const rOuter = size * 0.37, rInner = size * 0.29;
+  for (let y = 0; y < size; y++) {
+    const rowOff = y * (size * 4 + 1);
+    raw[rowOff] = 0;
+    for (let x = 0; x < size; x++) {
+      const idx = rowOff + 1 + x * 4;
+      const dx = x - cx, dy = y - cy;
+      const dist = Math.hypot(dx, dy);
+      // Dark navy-black background with subtle radial glow
+      let r = 8 + Math.round(14 * (1 - Math.min(1, dist / (size * 0.7))));
+      let g = 18 + Math.round(22 * (1 - Math.min(1, dist / (size * 0.7))));
+      let b = 34 + Math.round(30 * (1 - Math.min(1, dist / (size * 0.7))));
+      // Outer glowing cyan/emerald ring
+      if (dist <= rOuter && dist >= rInner) {
+        const t = (x + y) / (2 * size);
+        r = Math.round(28 + 30 * (1 - t));
+        g = Math.round(215 - 35 * t);
+        b = Math.round(180 + 65 * t);
+      }
+      // Crisp geometric center 'R' / pulse bar mark
+      const nx = (x - cx) / (size * 0.22);
+      const ny = (y - cy) / (size * 0.22);
+      const inStem = nx >= -0.58 && nx <= -0.26 && ny >= -0.68 && ny <= 0.68;
+      const inTop = nx >= -0.58 && nx <= 0.38 && ny >= -0.68 && ny <= -0.38;
+      const inMid = nx >= -0.58 && nx <= 0.35 && ny >= -0.10 && ny <= 0.18;
+      const inRight = nx >= 0.16 && nx <= 0.46 && ny >= -0.68 && ny <= 0.14;
+      const inLeg = ny >= 0.10 && ny <= 0.68 && Math.abs((nx - 0.02) - (ny - 0.10) * 0.78) <= 0.20;
+      if (inStem || inTop || inMid || inRight || inLeg) {
+        r = 236; g = 246; b = 255;
+      }
+      raw[idx] = r; raw[idx + 1] = g; raw[idx + 2] = b; raw[idx + 3] = 255;
+    }
+  }
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = buf => {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type, data) => {
+    const t = Buffer.from(type, 'ascii');
+    const len = Buffer.alloc(4); len.writeUInt32BE(data.length, 0);
+    const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+    return Buffer.concat([len, t, data, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0); ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', deflateSync(raw)),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+const ICON_180_PNG = makeAppIconPng(180);
+const ICON_512_PNG = makeAppIconPng(512);
 const JSON_HEADERS = {'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff'};
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const json = (data, status = 200) => new Response(JSON.stringify(data), {status, headers: JSON_HEADERS});
@@ -41,9 +110,11 @@ const IPAD_HTML = `<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="RIAN iPad">
+<meta name="apple-mobile-web-app-title" content="RIAN Fleet">
+<link rel="apple-touch-icon" sizes="180x180" href="/v2/ipad/icon-180.png">
+<link rel="icon" type="image/png" sizes="180x180" href="/v2/ipad/icon-180.png">
 <link rel="manifest" href="/v2/ipad/manifest.json">
-<title>RIAN Commander · iPad M1 노드</title>
+<title>RIAN Fleet · iPad M1 실시간 자원 모니터</title>
 <style>
   body{margin:0;background:#0a1322;color:#ecf3ff;font:16px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;padding:env(safe-area-inset-top) 16px env(safe-area-inset-bottom)}
   main{max-width:980px;margin:16px auto;display:grid;gap:14px}
@@ -73,47 +144,95 @@ const IPAD_HTML = `<!doctype html>
   .notice.err{background:#3d2229;color:#ffb899;border-left:4px solid #f97316}
   ul{padding-left:18px;margin:8px 0 0}
   li{margin:6px 0}
-  #ipad-dock-overlay{position:fixed;inset:0;z-index:999;background:#000;color:#cfd9e6;display:flex;flex-direction:column;justify-content:space-between;align-items:center;padding:calc(env(safe-area-inset-top) + 24px) 24px calc(env(safe-area-inset-bottom) + 24px);box-sizing:border-box;text-align:center}
+  #ipad-dock-overlay{position:fixed;inset:0;z-index:999;background:#000;color:#d6e2f0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:calc(env(safe-area-inset-top) + 14px) 18px calc(env(safe-area-inset-bottom) + 16px);box-sizing:border-box}
   #ipad-dock-overlay[hidden]{display:none}
-  .dock-inner{max-width:760px;width:100%;display:grid;gap:18px;transition:transform 1.2s ease}
-  .dock-clock{font-size:clamp(3.2rem,9vw,5.4rem);font-weight:700;letter-spacing:.04em;color:#e6f0ff;line-height:1.05;margin:0}
-  .dock-date{color:#6f839c;font-size:1rem;margin:0}
-  .dock-pill{display:inline-flex;align-items:center;gap:8px;margin:0 auto;padding:8px 16px;border-radius:999px;background:#0d1a26;border:1px solid #1e3a52;color:#7ff0be;font-weight:700;font-size:.95rem}
+  .dock-inner{max-width:1120px;width:100%;margin:0 auto;display:grid;gap:12px;transition:transform 1.2s ease}
+  .dock-top{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;padding:6px 4px}
+  .dock-clock-wrap{text-align:left}
+  .dock-clock{font-size:clamp(2.8rem,7vw,4.6rem);font-weight:750;letter-spacing:.03em;color:#eef6ff;line-height:1;margin:0;font-variant-numeric:tabular-nums}
+  .dock-sec{font-size:.42em;color:#6c86a3;font-weight:600;margin-left:4px}
+  .dock-date{color:#768da8;font-size:.9rem;margin:4px 0 0}
+  .dock-summary-col{display:flex;flex-direction:column;align-items:flex-end;gap:8px;flex:1;min-width:260px}
+  .dock-pill{display:inline-flex;align-items:center;gap:8px;padding:7px 14px;border-radius:999px;background:#0a1926;border:1px solid #1b3d54;color:#7ff0be;font-weight:700;font-size:.88rem}
   .dock-pill.busy{border-color:#2563eb;color:#93c5fd}
   .dock-pill.off{border-color:#5c2832;color:#ffb4a2}
-  .dock-card{background:#090f18;border:1px solid #1b2c40;border-radius:16px;padding:18px 20px;text-align:left}
-  .dock-card h3{margin:0 0 6px;font-size:1.02rem;color:#93d6ff}
-  .dock-card p{margin:0;color:#c2d1e5;font-size:.95rem;white-space:pre-wrap;word-break:break-word}
-  .dock-metrics{display:flex;flex-wrap:wrap;justify-content:center;gap:10px;font-size:.86rem;color:#7d93ad}
-  .dock-metrics span{background:#0a111a;border:1px solid #192838;padding:6px 12px;border-radius:999px}
-  .dock-actions{display:flex;flex-wrap:wrap;gap:10px;justify-content:center}
-  .dock-actions button{background:#122234;border:1px solid #263f5b;color:#c8daf0;padding:10px 16px;min-height:42px;font-size:.9rem}
-  .dock-tip{font-size:.8rem;color:#52667d;margin:0}
+  .dock-pool-pills{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px;font-size:.8rem;color:#98b0cb}
+  .dock-pool-pills span{background:#0b121c;border:1px solid #1c2c3f;padding:5px 10px;border-radius:999px;font-variant-numeric:tabular-nums}
+  .dock-fleet-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px}
+  .dev-card{background:#080e17;border:1px solid #1b2c40;border-radius:14px;padding:13px 15px;text-align:left}
+  .dev-card.hold{border-color:#7c2d12;background:#120b08}
+  .dev-card.ipad{border-color:#164e63;background:#07131a}
+  .dev-head{display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:8px}
+  .dev-name{font-size:.98rem;font-weight:700;color:#eaf3ff}
+  .dev-sub{font-size:.76rem;color:#7188a3}
+  .dev-chip{padding:2px 8px;border-radius:999px;font-size:.74rem;font-weight:700;white-space:nowrap}
+  .dev-chip.ok{background:#0e3a2c;color:#7ff0be}
+  .dev-chip.busy{background:#3f2d0f;color:#fcd34d}
+  .dev-chip.hold{background:#4c1d1b;color:#fca5a5}
+  .dev-chip.off{background:#222831;color:#8e9bad}
+  .meter{margin:7px 0}
+  .meter-label{display:flex;justify-content:space-between;font-size:.78rem;color:#9ab0c9;margin-bottom:3px;font-variant-numeric:tabular-nums}
+  .meter-track{height:7px;background:#131e2c;border-radius:999px;overflow:hidden}
+  .meter-fill{height:100%;border-radius:999px;background:#34d399;transition:width .5s ease}
+  .meter-fill.warn{background:#f59e0b}
+  .meter-fill.crit{background:#ef4444}
+  .meter-fill.gpu{background:#38bdf8}
+  .dock-routing{background:#070d15;border:1px solid #182738;border-radius:12px;padding:10px 14px;display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;justify-content:space-between;font-size:.82rem;color:#9eb5cf;text-align:left}
+  .dock-routing strong{color:#7dd3fc}
+  .dock-bottom-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px}
+  .dock-card{background:#080e17;border:1px solid #1b2c40;border-radius:14px;padding:13px 16px;text-align:left}
+  .dock-card h3{margin:0 0 6px;font-size:.92rem;color:#93d6ff}
+  .dock-card p{margin:0;color:#c2d1e5;font-size:.86rem;white-space:pre-wrap;word-break:break-word}
+  .dock-feed{list-style:none;padding:0;margin:0;display:grid;gap:5px;font-size:.82rem;color:#a8bdd4}
+  .dock-feed li{display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid #121d2b;padding-bottom:4px}
+  .dock-feed li:last-child{border-bottom:0;padding-bottom:0}
+  .dock-actions{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;padding-top:2px}
+  .dock-actions button{background:#102032;border:1px solid #253f5c;color:#cfe0f5;padding:9px 14px;min-height:40px;font-size:.85rem}
+  .dock-tip{font-size:.76rem;color:#5b718a;margin:0;text-align:center}
 </style>
 </head>
 <body>
 <div id="ipad-dock-overlay" hidden>
   <div class="dock-inner" id="dock-inner">
-    <div>
-      <p id="dock-clock" class="dock-clock">--:--</p>
-      <p id="dock-date" class="dock-date">충전 거치대 24시간 M1 GPU 노드</p>
+    <div class="dock-top">
+      <div class="dock-clock-wrap">
+        <p class="dock-clock"><span id="dock-clock">--:--</span><span id="dock-sec" class="dock-sec">:00</span></p>
+        <p id="dock-date" class="dock-date">RIAN 4대 통합 자원 모니터 · 24h 거치대 앱</p>
+      </div>
+      <div class="dock-summary-col">
+        <div id="dock-status-pill" class="dock-pill">● M1 WebGPU 24h 대기 준비 중</div>
+        <div class="dock-pool-pills">
+          <span id="dock-m-pool">연결 기기: 확인 중</span>
+          <span id="dock-m-ram">통합 RAM: 확인 중</span>
+          <span id="dock-m-jobs">공유 처리: 0건</span>
+          <span id="dock-m-wakelock">화면 유지: 확인 중</span>
+        </div>
+      </div>
     </div>
-    <div id="dock-status-pill" class="dock-pill">● M1 WebGPU 24h 대기 준비 중</div>
-    <div class="dock-card">
-      <h3 id="dock-card-title">영민이 실시간 작업 현황</h3>
-      <p id="dock-card-body">영민이(Mac Studio)에서 RAG 연산이나 작업 요약이 들어오면 이 거치대 화면에 자동 표시됩니다.</p>
+
+    <div id="dock-fleet-grid" class="dock-fleet-grid"></div>
+
+    <div id="dock-routing" class="dock-routing">
+      <span>실시간 자동 배분 계산 중…</span>
     </div>
-    <div class="dock-metrics">
-      <span id="dock-m-node">노드: 확인 중</span>
-      <span id="dock-m-wakelock">화면 유지: 확인 중</span>
-      <span id="dock-m-jobs">누적 처리: 0건</span>
-      <span id="dock-m-last">최근 연산: 대기 중</span>
+
+    <div class="dock-bottom-grid">
+      <div class="dock-card">
+        <h3 id="dock-card-title">영민이 실시간 작업 현황</h3>
+        <p id="dock-card-body">영민이(Mac Studio)나 EEM/1Q에서 분산 연산·요약이 들어오면 이곳에 실시간 표시됩니다.</p>
+      </div>
+      <div class="dock-card">
+        <h3>최근 실제 자원 공유 이력</h3>
+        <ul id="dock-feed" class="dock-feed"><li><span>실시간 공유 기록 불러오는 중…</span></li></ul>
+      </div>
     </div>
+
     <div class="dock-actions">
       <button id="btn-dock-bench" type="button">M1 GPU 테스트 1회</button>
-      <button id="btn-dock-exit" type="button">일반 대시보드 열기</button>
+      <button id="btn-dock-refresh" type="button">지금 새로고침</button>
+      <button id="btn-dock-exit" type="button">상세 설정 열기</button>
     </div>
-    <p class="dock-tip">24h 거치대 권장 설정: 충전기 연결 · iPad 설정 → 디스플레이 및 밝기 → 자동 잠금 ‘안 함’ · 화면 밝기 최저</p>
+    <p id="dock-pwa-tip" class="dock-tip">앱 설치: Safari 공유(□↑) → ‘홈 화면에 추가’ → 주소창 없는 전용 RIAN Fleet 앱으로 24h 거치 실행</p>
   </div>
 </div>
 <main>
@@ -189,19 +308,30 @@ export function createIpadNodeHandler({store, directory, queue = null, ipadNodes
           'content-type': 'text/html; charset=utf-8',
           'cache-control': 'no-store',
           'x-content-type-options': 'nosniff',
-          'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'",
+          'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'",
         },
+      });
+    }
+    if (method === 'GET' && (path === '/v2/ipad/icon-180.png' || path === '/v2/ipad/icon-512.png')) {
+      return new Response(path.endsWith('512.png') ? ICON_512_PNG : ICON_180_PNG, {
+        status: 200,
+        headers: {'content-type': 'image/png', 'cache-control': 'public, max-age=86400', 'x-content-type-options': 'nosniff'},
       });
     }
     if (method === 'GET' && path === '/v2/ipad/manifest.json') {
       return json({
-        name: 'RIAN Commander iPad M1',
-        short_name: 'RIAN iPad',
+        name: 'RIAN Fleet · 실시간 자원 모니터',
+        short_name: 'RIAN Fleet',
         start_url: '/v2/ipad',
         scope: '/v2/',
         display: 'standalone',
-        background_color: '#0a1322',
-        theme_color: '#13243b',
+        orientation: 'any',
+        background_color: '#000000',
+        theme_color: '#000000',
+        icons: [
+          {src: '/v2/ipad/icon-180.png', sizes: '180x180', type: 'image/png', purpose: 'any'},
+          {src: '/v2/ipad/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any maskable'},
+        ],
       });
     }
     if (method === 'GET' && path === '/v2/ipad/app.js') {
@@ -248,15 +378,15 @@ export function createIpadNodeHandler({store, directory, queue = null, ipadNodes
 
     try {
       if (method === 'GET' && path === '/v2/ipad/api/state') {
+        const fleet = ipadNodes.listFleetHealth({tenant: s.tenant, owner: s.owner});
+        const sharing = ipadNodes.getSharingSummary({tenant: s.tenant, owner: s.owner});
         if (dockNodeId) {
           const ownNodes = ipadNodes.listNodes({tenant: s.tenant, owner: s.owner}).filter(n => n.node_id === dockNodeId);
           const ownJobs = ipadNodes.listJobs({tenant: s.tenant, owner: s.owner, limit: 20}).filter(j => j.node_id === dockNodeId);
-          const fleet = ipadNodes.listFleetHealth({tenant: s.tenant, owner: s.owner});
-          return json({owner: s.owner, tenant: s.tenant, nodes: ownNodes, jobs: ownJobs, devices: [], fleet, dock_scoped: true});
+          return json({owner: s.owner, tenant: s.tenant, nodes: ownNodes, jobs: ownJobs, devices: [], fleet, sharing, dock_scoped: true});
         }
         const actor = directory.ownerFromVerifiedSession(s.tenant, s.owner);
         const devices = queue ? queue.devices(actor) : [];
-        const fleet = ipadNodes.listFleetHealth({tenant: s.tenant, owner: s.owner});
         return json({
           owner: s.owner,
           tenant: s.tenant,
@@ -264,6 +394,7 @@ export function createIpadNodeHandler({store, directory, queue = null, ipadNodes
           jobs: ipadNodes.listJobs({tenant: s.tenant, owner: s.owner, limit: 20}),
           devices,
           fleet,
+          sharing,
         });
       }
       if (method === 'GET' && path === '/v2/ipad/api/fleet/status') {
