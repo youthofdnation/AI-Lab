@@ -194,4 +194,24 @@ test('2. Full HTTP PWA + MCP E2E: register iPad M1 -> ChatGPT MCP discovers node
   assert.equal(done.state, 'SUCCEEDED');
   assert.equal(done.result.ranked[0].id, 'doc-a');
   assert.equal(done.metrics.backend, 'webgpu');
+
+  // 7. Direct Youngmin Brain Owner Bearer API (NO Agent Rooms / NO browser cookie required)
+  const directState = await fetch(base + '/v2/ipad/api/state', {
+    headers: {authorization: 'Bearer ' + ownerTok},
+  }).then(r => r.json());
+  assert.equal(directState.nodes.length, 1);
+  const directJob = await fetch(base + '/v2/ipad/api/dispatch', {
+    method: 'POST',
+    headers: {authorization: 'Bearer ' + ownerTok, 'content-type': 'application/json'},
+    body: JSON.stringify({node_id: reg.node_id, kind: 'webgpu.benchmark', payload: {elements: 4096, iterations: 4}}),
+  }).then(r => r.json());
+  assert.equal(directJob.state, 'QUEUED');
+  const polled = await fetch(base + '/v2/ipad/api/jobs/' + directJob.job_id, {
+    headers: {authorization: 'Bearer ' + ownerTok},
+  }).then(r => r.json());
+  assert.equal(polled.job_id, directJob.job_id);
+  const cross = await fetch(base + '/v2/ipad/api/jobs/' + directJob.job_id, {
+    headers: {authorization: 'Bearer ' + ownerBTok},
+  });
+  assert.equal(cross.status, 404);
 });

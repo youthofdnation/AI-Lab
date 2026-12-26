@@ -166,7 +166,19 @@ export function createIpadNodeHandler({store, directory, queue = null, ipadNodes
       });
     }
 
-    const s = auth.session(cookie(request, '__Host-rian_owner'));
+    let s = auth.session(cookie(request, '__Host-rian_owner'));
+    let viaBearer = false;
+    if (!s) {
+      const authHeader = request.headers.get('authorization');
+      if (authHeader && directory) {
+        try {
+          const actor = directory.authenticate(authHeader);
+          directory.assertOwner(actor);
+          s = {tenant: actor.tenantId, owner: actor.id};
+          viaBearer = true;
+        } catch {}
+      }
+    }
     if (!s) return json({error: 'OWNER_LOGIN_REQUIRED'}, 401);
 
     try {
@@ -181,8 +193,14 @@ export function createIpadNodeHandler({store, directory, queue = null, ipadNodes
           devices,
         });
       }
+      if (method === 'GET') {
+        const jm = /^\/v2\/ipad\/api\/jobs\/([0-9a-f-]{36})$/.exec(path);
+        if (jm && UUID_RE.test(jm[1])) {
+          return json(ipadNodes.getJob({tenant: s.tenant, owner: s.owner, jobId: jm[1]}));
+        }
+      }
       if (method === 'POST' && path.startsWith('/v2/ipad/api/')) {
-        if (!sameOrigin(request)) return json({error: 'CROSS_ORIGIN_BLOCKED'}, 403);
+        if (!viaBearer && !sameOrigin(request)) return json({error: 'CROSS_ORIGIN_BLOCKED'}, 403);
         const body = await readJson(request);
         if (path === '/v2/ipad/api/register') {
           return json(ipadNodes.registerNode({
