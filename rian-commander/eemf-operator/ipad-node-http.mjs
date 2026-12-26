@@ -73,9 +73,49 @@ const IPAD_HTML = `<!doctype html>
   .notice.err{background:#3d2229;color:#ffb899;border-left:4px solid #f97316}
   ul{padding-left:18px;margin:8px 0 0}
   li{margin:6px 0}
+  #ipad-dock-overlay{position:fixed;inset:0;z-index:999;background:#000;color:#cfd9e6;display:flex;flex-direction:column;justify-content:space-between;align-items:center;padding:calc(env(safe-area-inset-top) + 24px) 24px calc(env(safe-area-inset-bottom) + 24px);box-sizing:border-box;text-align:center}
+  #ipad-dock-overlay[hidden]{display:none}
+  .dock-inner{max-width:760px;width:100%;display:grid;gap:18px;transition:transform 1.2s ease}
+  .dock-clock{font-size:clamp(3.2rem,9vw,5.4rem);font-weight:700;letter-spacing:.04em;color:#e6f0ff;line-height:1.05;margin:0}
+  .dock-date{color:#6f839c;font-size:1rem;margin:0}
+  .dock-pill{display:inline-flex;align-items:center;gap:8px;margin:0 auto;padding:8px 16px;border-radius:999px;background:#0d1a26;border:1px solid #1e3a52;color:#7ff0be;font-weight:700;font-size:.95rem}
+  .dock-pill.busy{border-color:#2563eb;color:#93c5fd}
+  .dock-pill.off{border-color:#5c2832;color:#ffb4a2}
+  .dock-card{background:#090f18;border:1px solid #1b2c40;border-radius:16px;padding:18px 20px;text-align:left}
+  .dock-card h3{margin:0 0 6px;font-size:1.02rem;color:#93d6ff}
+  .dock-card p{margin:0;color:#c2d1e5;font-size:.95rem;white-space:pre-wrap;word-break:break-word}
+  .dock-metrics{display:flex;flex-wrap:wrap;justify-content:center;gap:10px;font-size:.86rem;color:#7d93ad}
+  .dock-metrics span{background:#0a111a;border:1px solid #192838;padding:6px 12px;border-radius:999px}
+  .dock-actions{display:flex;flex-wrap:wrap;gap:10px;justify-content:center}
+  .dock-actions button{background:#122234;border:1px solid #263f5b;color:#c8daf0;padding:10px 16px;min-height:42px;font-size:.9rem}
+  .dock-tip{font-size:.8rem;color:#52667d;margin:0}
 </style>
 </head>
 <body>
+<div id="ipad-dock-overlay" hidden>
+  <div class="dock-inner" id="dock-inner">
+    <div>
+      <p id="dock-clock" class="dock-clock">--:--</p>
+      <p id="dock-date" class="dock-date">충전 거치대 24시간 M1 GPU 노드</p>
+    </div>
+    <div id="dock-status-pill" class="dock-pill">● M1 WebGPU 24h 대기 준비 중</div>
+    <div class="dock-card">
+      <h3 id="dock-card-title">영민이 실시간 작업 현황</h3>
+      <p id="dock-card-body">영민이(Mac Studio)에서 RAG 연산이나 작업 요약이 들어오면 이 거치대 화면에 자동 표시됩니다.</p>
+    </div>
+    <div class="dock-metrics">
+      <span id="dock-m-node">노드: 확인 중</span>
+      <span id="dock-m-wakelock">화면 유지: 확인 중</span>
+      <span id="dock-m-jobs">누적 처리: 0건</span>
+      <span id="dock-m-last">최근 연산: 대기 중</span>
+    </div>
+    <div class="dock-actions">
+      <button id="btn-dock-bench" type="button">M1 GPU 테스트 1회</button>
+      <button id="btn-dock-exit" type="button">일반 대시보드 열기</button>
+    </div>
+    <p class="dock-tip">24h 거치대 권장 설정: 충전기 연결 · iPad 설정 → 디스플레이 및 밝기 → 자동 잠금 ‘안 함’ · 화면 밝기 최저</p>
+  </div>
+</div>
 <main>
   <header>
     <div>
@@ -97,6 +137,7 @@ const IPAD_HTML = `<!doctype html>
     <div class="controls">
       <input id="ipad-label" type="text" placeholder="기기 이름 (예: 내 iPad M1)" value="iPad M1">
       <button id="btn-register" type="button">이 iPad M1 자동 진단 및 등록</button>
+      <button id="btn-dock-enter" type="button">충전 거치대(24h) 모드</button>
       <button id="btn-toggle-compute" class="secondary" type="button">포그라운드 M1 연산 모드 켜기</button>
       <button id="btn-bench" class="secondary" type="button">M1 WebGPU 벤치마크</button>
     </div>

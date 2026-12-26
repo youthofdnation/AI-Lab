@@ -3,6 +3,7 @@ const BASE = '/v2/ipad';
 const STORAGE_NODE_ID = 'rian-ipad-node-id-v1';
 const STORAGE_LABEL = 'rian-ipad-node-label-v1';
 const STORAGE_COMPUTE = 'rian-ipad-compute-v1';
+const STORAGE_DOCK = 'rian-ipad-dock-v1';
 
 const el = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -14,6 +15,16 @@ try {
   const savedMode = localStorage.getItem(STORAGE_COMPUTE);
   if (savedMode === 'console_only' || savedMode === 'compute_foreground') computeMode = savedMode;
 } catch {}
+let dockMode = true;
+try {
+  const savedDock = localStorage.getItem(STORAGE_DOCK);
+  if (savedDock === '0') dockMode = false;
+  else if (savedDock === '1') dockMode = true;
+} catch {}
+let dockCompletedCount = 0;
+let dockLastSummary = '대기 중';
+let clockTimer = null;
+let driftTick = 0;
 let wakeLock = null;
 let detectedCaps = null;
 let pollTimer = null;
@@ -263,6 +274,10 @@ async function executeJob(job) {
       box.hidden = false;
       box.innerHTML = `<h3>${esc(job.payload.title)}</h3><p>${esc(job.payload.summary)}</p>`;
     }
+    const dt = el('dock-card-title');
+    const db = el('dock-card-body');
+    if (dt) dt.textContent = String(job.payload.title || '영민이 작업 요약');
+    if (db) db.textContent = String(job.payload.summary || '');
     return {result: {ok: true, displayed: true}, metrics: {backend: 'ui', elapsed_ms: 1}};
   }
   return {
@@ -274,14 +289,87 @@ async function executeJob(job) {
 async function toggleWakeLock(enable) {
   if (!enable) {
     if (wakeLock) { try { await wakeLock.release(); } catch {} wakeLock = null; }
+    updateDockHud();
     return;
   }
   if (navigator.wakeLock?.request && !wakeLock) {
     try {
       wakeLock = await navigator.wakeLock.request('screen');
-      wakeLock.addEventListener('release', () => { wakeLock = null; });
+      wakeLock.addEventListener('release', () => {
+        wakeLock = null;
+        updateDockHud();
+      });
     } catch {}
   }
+  updateDockHud();
+}
+
+function updateDockClock() {
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  const clk = el('dock-clock');
+  if (clk) clk.textContent = `${hh}:${mm}`;
+  const dt = el('dock-date');
+  if (dt) {
+    const days = ['일', '월', '화', '수', '목', '금', '토'];
+    dt.textContent = `${now.getFullYear()}.${String(now.getMonth() + 1).padStart(2, '0')}.${String(now.getDate()).padStart(2, '0')} (${days[now.getDay()]}) · 충전 거치대 24h M1 GPU 노드`;
+  }
+  // Gentle 60-second anti-burn-in pixel shift (max ±8px)
+  driftTick += 1;
+  if (driftTick % 12 === 0) {
+    const inner = el('dock-inner');
+    if (inner) {
+      const dx = ((driftTick / 12) % 5 - 2) * 3;
+      const dy = (((driftTick / 12) * 2) % 5 - 2) * 3;
+      inner.style.transform = `translate(${dx}px, ${dy}px)`;
+    }
+  }
+}
+
+function updateDockHud(statusText = null, pillClass = null) {
+  const ov = el('ipad-dock-overlay');
+  if (ov) ov.hidden = !dockMode;
+  const pill = el('dock-status-pill');
+  if (pill) {
+    if (statusText) {
+      pill.textContent = statusText;
+      pill.className = 'dock-pill ' + (pillClass || '');
+    } else if (busyJob) {
+      pill.textContent = '⚡ M1 WebGPU 연산 실행 중';
+      pill.className = 'dock-pill busy';
+    } else if (nodeId && computeMode === 'compute_foreground') {
+      pill.textContent = '● M1 WebGPU 24h 거치대 대기 중 (영민이 자동 연동)';
+      pill.className = 'dock-pill';
+    } else {
+      pill.textContent = '○ 콘솔 대기 모드 (노드 등록 필요)';
+      pill.className = 'dock-pill off';
+    }
+  }
+  const mn = el('dock-m-node');
+  if (mn) mn.textContent = nodeId ? `노드: ${(el('ipad-label')?.value || 'iPad M1')} (${detectedCaps?.webgpuF16 ? 'M1 WebGPU FP16' : 'WebGPU'})` : '노드: 미등록';
+  const mw = el('dock-m-wakelock');
+  if (mw) mw.textContent = wakeLock ? '화면 유지: Wake Lock ON' : '화면 유지: 자동잠금 ‘안 함’ 권장';
+  const mj = el('dock-m-jobs');
+  if (mj) mj.textContent = `누적 처리: ${dockCompletedCount}건`;
+  const ml = el('dock-m-last');
+  if (ml) ml.textContent = `최근 연산: ${dockLastSummary}`;
+}
+
+async function setDockMode(on) {
+  dockMode = Boolean(on);
+  try { localStorage.setItem(STORAGE_DOCK, dockMode ? '1' : '0'); } catch {}
+  if (dockMode) {
+    computeMode = 'compute_foreground';
+    try { localStorage.setItem(STORAGE_COMPUTE, 'compute_foreground'); } catch {}
+    if (!nodeId) {
+      try { await registerThisIpad(); } catch {}
+    }
+    await toggleWakeLock(true);
+    if (nodeId) heartbeatOnce();
+  }
+  updateDockClock();
+  updateDockHud();
 }
 
 function renderCaps(cap, node = null) {
@@ -323,10 +411,24 @@ function renderState(state) {
   }
   const jobsBox = el('ipad-jobs-list');
   if (jobsBox) {
-    jobsBox.innerHTML = (state.jobs || []).length ? state.jobs.map(j => `
+    const jobs = state.jobs || [];
+    dockCompletedCount = jobs.filter(j => j.state === 'SUCCEEDED').length;
+    const latest = jobs.find(j => j.state === 'SUCCEEDED');
+    if (latest) {
+      const m = latest.metrics || {};
+      dockLastSummary = `${latest.kind} (${m.backend || 'ok'} ${m.elapsed_ms ?? '-'}ms${m.gflops ? ' · ' + m.gflops + ' GFLOPS' : ''})`;
+      if (latest.kind === 'ui.review_card' && latest.payload) {
+        const dt = el('dock-card-title');
+        const db = el('dock-card-body');
+        if (dt) dt.textContent = String(latest.payload.title || '영민이 작업 요약');
+        if (db) db.textContent = String(latest.payload.summary || '');
+      }
+    }
+    jobsBox.innerHTML = jobs.length ? jobs.map(j => `
       <li><strong>${esc(j.kind)}</strong> · ${esc(j.state)} ${j.metrics ? `(${esc(j.metrics.backend)} · ${esc(j.metrics.elapsed_ms)}ms${j.metrics.gflops ? ' · ' + j.metrics.gflops + ' GFLOPS' : ''})` : ''}</li>
     `).join('') : '<li class="muted">최근 iPad 연산 이력이 없습니다.</li>';
   }
+  updateDockHud();
 }
 
 async function refreshState() {
@@ -360,16 +462,28 @@ async function heartbeatOnce() {
     if (reply.job) {
       busyJob = true;
       setNotice(`M1 포그라운드 작업 실행 중: ${reply.job.kind}`);
+      updateDockHud(`⚡ 실행 중: ${reply.job.kind}`, 'busy');
       try {
         const out = await executeJob(reply.job);
         const outcome = out.result?.ok === false ? 'FAILED' : 'SUCCEEDED';
         await api(`jobs/${reply.job.job_id}/complete`, {outcome, result: out.result, metrics: out.metrics, error: out.result?.error || null});
+        if (outcome === 'SUCCEEDED') {
+          dockCompletedCount += 1;
+          dockLastSummary = `${reply.job.kind} (${out.metrics?.backend || 'ok'} ${out.metrics?.elapsed_ms ?? '-'}ms${out.metrics?.gflops ? ' · ' + out.metrics.gflops + ' GFLOPS' : ''})`;
+          if (reply.job.kind !== 'ui.review_card') {
+            const dt = el('dock-card-title');
+            const db = el('dock-card-body');
+            if (dt) dt.textContent = `영민이 M1 GPU 연산 완료 (${reply.job.kind})`;
+            if (db) db.textContent = `백엔드: ${out.metrics?.backend || 'webgpu'} · 소요: ${out.metrics?.elapsed_ms ?? '-'}ms${out.metrics?.gflops ? ' · ' + out.metrics.gflops + ' GFLOPS' : ''}`;
+          }
+        }
         setNotice(`완료 (${reply.job.kind}): ${out.metrics?.backend || ''} ${out.metrics?.elapsed_ms ?? ''}ms`);
       } catch (err) {
         await api(`jobs/${reply.job.job_id}/complete`, {outcome: 'FAILED', error: String(err.message || 'EXEC_ERROR')});
         setNotice(`작업 실패: ${err.message}`, true);
       } finally {
         busyJob = false;
+        updateDockHud();
         await refreshState();
       }
     }
@@ -388,10 +502,26 @@ async function init() {
     if (b) b.textContent = computeMode === 'compute_foreground' ? '포그라운드 M1 연산 모드 ON (중지)' : '포그라운드 M1 연산 모드 켜기';
   };
   syncToggleBtn();
+  if (!nodeId && dockMode && !document.hidden) {
+    try { await registerThisIpad(); } catch {}
+  }
   if (nodeId && !document.hidden) {
     await toggleWakeLock(computeMode === 'compute_foreground');
     heartbeatOnce();
   }
+  updateDockClock();
+  updateDockHud();
+  if (clockTimer) clearInterval(clockTimer);
+  clockTimer = setInterval(() => {
+    updateDockClock();
+    if (!document.hidden && (dockMode || computeMode === 'compute_foreground') && !wakeLock) {
+      toggleWakeLock(true).catch(() => {});
+    }
+  }, 5000);
+
+  el('btn-dock-enter')?.addEventListener('click', () => setDockMode(true).catch(e => setNotice(e.message, true)));
+  el('btn-dock-exit')?.addEventListener('click', () => setDockMode(false).catch(e => setNotice(e.message, true)));
+  el('btn-dock-bench')?.addEventListener('click', () => el('btn-bench')?.click());
 
   el('btn-register')?.addEventListener('click', async () => {
     try {
