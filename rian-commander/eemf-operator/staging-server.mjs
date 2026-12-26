@@ -151,7 +151,7 @@ export function createStagingService({store,config,clock=()=>Date.now(),log=()=>
       agentRoomsHandler=createAgentRoomsHandler({store,directory,rooms:agentRooms,runner:agentRoomRunner,memory,approvers:config.approvers,publicOrigin:config.publicOrigin,clock});
     }
   }
-  collaboration=memory ? memoryHandler(memory,config.publicOrigin,memoryOAuth,(agentRooms||ipadNodes) ? {rooms:agentRooms,runner:agentRoomRunner,clock,ipadNodes} : null) : null;
+  collaboration=memory ? memoryHandler(memory,config.publicOrigin,memoryOAuth,agentRooms ? {rooms:agentRooms,runner:agentRoomRunner,clock,ipadNodes} : null) : null;
   const reaper=jobs?setInterval(()=>{try{jobs.reap();store.sweep(Math.floor(clock()/1000));}catch{log('RIAN_STAGING_REAP_FAILED');}},5000):null;
   reaper?.unref?.();
   const server=createServer(async(req,res)=>{
