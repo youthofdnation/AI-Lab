@@ -1,0 +1,7 @@
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile.gateway-staging"
+
+[deploy]
+healthcheckPath = "/health"
+healthcheckTimeout = 60

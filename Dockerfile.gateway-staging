@@ -1,0 +1,13 @@
+# Isolated Mac staging gateway, repository-root build context.
+FROM oven/bun:1.3.8-alpine AS check
+WORKDIR /srv/rian-gateway
+COPY rian-commander/eemf-operator/gateway.ts rian-commander/eemf-operator/mac-reconnect.test.ts ./
+RUN bun test mac-reconnect.test.ts
+
+FROM oven/bun:1.3.8-alpine
+WORKDIR /srv/rian-gateway
+COPY --from=check /srv/rian-gateway/gateway.ts ./
+ENV NODE_ENV=production RIAN_MAC_V2_GATEWAY=1
+USER bun
+EXPOSE 3000
+CMD ["bun","gateway.ts"]

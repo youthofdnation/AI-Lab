@@ -1,0 +1,5 @@
+**
+!rian-commander/
+!rian-commander/eemf-operator/
+!rian-commander/eemf-operator/gateway.ts
+!rian-commander/eemf-operator/mac-reconnect.test.ts
