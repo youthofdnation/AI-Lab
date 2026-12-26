@@ -251,17 +251,23 @@ export function createIpadNodeHandler({store, directory, queue = null, ipadNodes
         if (dockNodeId) {
           const ownNodes = ipadNodes.listNodes({tenant: s.tenant, owner: s.owner}).filter(n => n.node_id === dockNodeId);
           const ownJobs = ipadNodes.listJobs({tenant: s.tenant, owner: s.owner, limit: 20}).filter(j => j.node_id === dockNodeId);
-          return json({owner: s.owner, tenant: s.tenant, nodes: ownNodes, jobs: ownJobs, devices: [], dock_scoped: true});
+          const fleet = ipadNodes.listFleetHealth({tenant: s.tenant, owner: s.owner});
+          return json({owner: s.owner, tenant: s.tenant, nodes: ownNodes, jobs: ownJobs, devices: [], fleet, dock_scoped: true});
         }
         const actor = directory.ownerFromVerifiedSession(s.tenant, s.owner);
         const devices = queue ? queue.devices(actor) : [];
+        const fleet = ipadNodes.listFleetHealth({tenant: s.tenant, owner: s.owner});
         return json({
           owner: s.owner,
           tenant: s.tenant,
           nodes: ipadNodes.listNodes({tenant: s.tenant, owner: s.owner}),
           jobs: ipadNodes.listJobs({tenant: s.tenant, owner: s.owner, limit: 20}),
           devices,
+          fleet,
         });
+      }
+      if (method === 'GET' && path === '/v2/ipad/api/fleet/status') {
+        return json(ipadNodes.listFleetHealth({tenant: s.tenant, owner: s.owner}));
       }
       if (method === 'GET') {
         if (dockNodeId) return json({error: 'ACCESS_DENIED'}, 403);
@@ -272,8 +278,28 @@ export function createIpadNodeHandler({store, directory, queue = null, ipadNodes
       }
       if (method === 'POST' && path.startsWith('/v2/ipad/api/')) {
         if (!viaBearer && !sameOrigin(request)) return json({error: 'CROSS_ORIGIN_BLOCKED'}, 403);
-        if (offloadAgentOnly && path !== '/v2/ipad/api/dispatch') return json({error: 'ACCESS_DENIED'}, 403);
+        const agentAllowedPost = new Set(['/v2/ipad/api/dispatch', '/v2/ipad/api/fleet/telemetry', '/v2/ipad/api/fleet/recommend']);
+        if (offloadAgentOnly && !agentAllowedPost.has(path)) return json({error: 'ACCESS_DENIED'}, 403);
         const body = await readJson(request);
+        if (path === '/v2/ipad/api/fleet/telemetry') {
+          if (dockNodeId) return json({error: 'ACCESS_DENIED'}, 403);
+          return json(ipadNodes.reportHostTelemetry({
+            tenant: s.tenant,
+            owner: s.owner,
+            deviceId: body.device_id,
+            metrics: body.metrics || body,
+          }));
+        }
+        if (path === '/v2/ipad/api/fleet/recommend') {
+          return json(ipadNodes.recommendPlacement({
+            tenant: s.tenant,
+            owner: s.owner,
+            taskKind: body.task_kind || 'rag_rerank',
+            ramNeedGb: body.ram_need_gb ?? 0.2,
+            vramNeedMib: body.vram_need_mib ?? 0,
+            excludeDeviceId: body.exclude_device_id || null,
+          }));
+        }
         if (dockNodeId) {
           const isComplete = /^\/v2\/ipad\/api\/jobs\/([0-9a-f-]{36})\/complete$/.exec(path);
           if (path === '/v2/ipad/api/heartbeat') {

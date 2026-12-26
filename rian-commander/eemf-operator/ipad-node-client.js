@@ -409,12 +409,27 @@ function renderState(state) {
   }
   const pcsBox = el('ipad-pcs-list');
   if (pcsBox) {
-    pcsBox.innerHTML = (state.devices || []).length ? state.devices.map(d => `
-      <article class="card">
-        <div class="row"><strong>${esc(d.device)}</strong><span class="badge ${d.online ? 'on' : 'off'}">${d.online ? '온라인' : '오프라인'}</span></div>
-        <p class="muted">허용 작업: ${esc((d.allowed_kinds || []).join(', ') || '기본')}</p>
-      </article>
-    `).join('') : '<p class="muted">연결된 PC 장치 정보를 불러오지 못했습니다.</p>';
+    const hosts = state.fleet?.hosts || [];
+    if (hosts.length) {
+      pcsBox.innerHTML = hosts.map(h => {
+        const badgeCls = h.pressure_state === 'OPTIMAL' ? 'on' : 'off';
+        const stateKo = {OPTIMAL: '여유(최적)', BUSY: '바쁨', PROTECTED_HOLD: '과부하 보호 중', OFFLINE: '오프라인'}[h.pressure_state] || h.pressure_state;
+        const gpu = h.gpu_total_mib ? ` · GPU ${h.gpu_used_mib}/${h.gpu_total_mib}MiB` : '';
+        return `
+          <article class="card">
+            <div class="row"><strong>${esc(h.device_id)}</strong><span class="badge ${badgeCls}">${esc(stateKo)} · 여유 ${h.headroom_score}점</span></div>
+            <p class="muted">CPU ${h.cpu_pct}% · RAM ${h.ram_used_pct}% (여유 ${h.ram_free_gb}/${h.ram_total_gb}GB${gpu})</p>
+            <p class="muted">역할: ${esc((h.capabilities || []).join(', ') || '기본')}</p>
+          </article>`;
+      }).join('');
+    } else {
+      pcsBox.innerHTML = (state.devices || []).length ? state.devices.map(d => `
+        <article class="card">
+          <div class="row"><strong>${esc(d.device)}</strong><span class="badge ${d.online ? 'on' : 'off'}">${d.online ? '온라인' : '오프라인'}</span></div>
+          <p class="muted">허용 작업: ${esc((d.allowed_kinds || []).join(', ') || '기본')}</p>
+        </article>
+      `).join('') : '<p class="muted">실시간 PC 자원 보고를 대기 중입니다.</p>';
+    }
   }
   const jobsBox = el('ipad-jobs-list');
   if (jobsBox) {
