@@ -361,13 +361,14 @@ function renderDockFleet(state) {
     const chipCls = h.pressure_state === 'OPTIMAL' ? 'ok' : h.pressure_state === 'BUSY' ? 'busy' : h.pressure_state === 'PROTECTED_HOLD' ? 'hold' : 'off';
     const stateKo = {OPTIMAL: '여유(최적)', BUSY: '바쁨', PROTECTED_HOLD: '과부하 보호', OFFLINE: '오프라인'}[h.pressure_state] || h.pressure_state;
     const vramPct = h.gpu_total_mib ? Math.round((h.gpu_used_mib / h.gpu_total_mib) * 100) : null;
+    const roleTag = h.stateless_only ? (h.worker_ready ? ' · 무저장 풀연산' : ' · 무저장') : '';
     const gpuHtml = vramPct !== null
       ? `<div class="meter"><div class="meter-label"><span>GPU · ${esc(h.gpu_name || 'GPU')}</span><span>${h.gpu_used_mib}/${h.gpu_total_mib}MiB (${vramPct}%)</span></div><div class="meter-track"><div class="meter-fill gpu" style="width:${Math.min(100, vramPct)}%"></div></div></div>`
       : `<div class="meter"><div class="meter-label"><span>GPU</span><span>${esc(h.gpu_name || '통합 GPU')}</span></div></div>`;
     cards.push(`
       <article class="dev-card ${cls}">
         <div class="dev-head">
-          <div><div class="dev-name">${esc(friendlyName(h.device_id))}</div><div class="dev-sub">${esc(h.device_id)} · ${h.age_sec}초 전</div></div>
+          <div><div class="dev-name">${esc(friendlyName(h.device_id))}${roleTag}</div><div class="dev-sub">${esc(h.device_id)} · ${h.age_sec}초 전</div></div>
           <span class="dev-chip ${chipCls}">${esc(stateKo)} · ${h.headroom_score}점</span>
         </div>
         <div class="meter"><div class="meter-label"><span>CPU 사용률</span><span>${h.cpu_pct}%</span></div><div class="meter-track"><div class="meter-fill ${barClass(h.cpu_pct)}" style="width:${Math.min(100, h.cpu_pct)}%"></div></div></div>
@@ -405,6 +406,7 @@ function renderDockFleet(state) {
     if (rt && sh.routing) {
       rt.innerHTML = `
         <span><strong>실시간 자동 배분</strong></span>
+        <span>GPU 풀연산 → <strong>${esc(friendlyName(sh.routing.gpu_compute || '대기'))}</strong></span>
         <span>RAG 랭킹 → <strong>${esc(friendlyName(sh.routing.rag_rerank || '대기'))}</strong></span>
         <span>음성인식 → <strong>${esc(friendlyName(sh.routing.whisper_stt || '대기'))}</strong></span>
         <span>대형 LLM → <strong>${esc(friendlyName(sh.routing.llm_inference || '대기'))}</strong></span>
@@ -414,13 +416,16 @@ function renderDockFleet(state) {
   }
   const feed = el('dock-feed');
   if (feed) {
-    const recent = (state.jobs || []).slice(0, 4);
-    feed.innerHTML = recent.length ? recent.map(j => {
+    const merged = [
+      ...(state.jobs || []).map(j => ({...j, _node: 'iPad M1'})),
+      ...(state.fleet_jobs || []).map(j => ({...j, _node: friendlyName(j.target_device_id)})),
+    ].sort((a, b) => (b.created_at || 0) - (a.created_at || 0)).slice(0, 5);
+    feed.innerHTML = merged.length ? merged.map(j => {
       const m = j.metrics || {};
       const tm = j.created_at ? new Date(j.created_at * 1000).toTimeString().slice(0, 5) : '--:--';
       const detail = j.state === 'SUCCEEDED'
-        ? `${m.backend || 'ok'} · ${m.elapsed_ms ?? '-'}ms${m.gflops ? ' · ' + m.gflops + ' GFLOPS' : ''}`
-        : j.state;
+        ? `${j._node} · ${m.backend || 'ok'} · ${m.elapsed_ms ?? '-'}ms${m.gflops ? ' · ' + m.gflops + ' GFLOPS' : ''}`
+        : `${j._node} · ${j.state}`;
       return `<li><span>${esc(tm)} · <strong>${esc(j.kind)}</strong></span><span>${esc(detail)}</span></li>`;
     }).join('') : '<li><span>아직 공유 실행 이력이 없습니다.</span></li>';
   }

@@ -287,4 +287,94 @@ test('2. Full HTTP PWA + MCP E2E: register iPad M1 -> ChatGPT MCP discovers node
   assert.equal(st.hosts.length, 2);
   assert.equal(st.hosts.find(h => h.device_id === 'DESKTOP-EEMFO3L').pressure_state, 'PROTECTED_HOLD');
   assert.equal(st.hosts.find(h => h.device_id === 'Oui-MacStudio').pressure_state, 'OPTIMAL');
+
+  // 11. Stateless 1Q RTX 5070 Full-Compute Worker: zero data storage, full GPU utilization, payload scrubbed on completion
+  const worker1qTok = tok();
+  svc.directory.addPrincipal?.(); // no-op guard if not exposed; test via Owner + Mac agent dispatch + Owner poll/complete
+  await fetch(base + '/v2/ipad/api/fleet/telemetry', {
+    method: 'POST',
+    headers: {authorization: 'Bearer ' + ownerTok, 'content-type': 'application/json'},
+    body: JSON.stringify({
+      device_id: 'DESKTOP-1QGT8D6', os_name: 'Windows', cpu_pct: 16.0, ram_total_gb: 31.38, ram_free_gb: 6.29,
+      ram_used_pct: 79.0, ram_reserve_gb: 2.0, gpu_name: 'NVIDIA GeForce RTX 5070', gpu_used_mib: 6000, gpu_total_mib: 12227,
+      gpu_util_pct: 0, protected_gpu: false, stateless_only: true, worker_ready: true,
+      capabilities: ['gpu_compute', 'rag_rerank', 'cpu_batch', 'llm_inference', 'embed_stateless', 'data_archive'],
+    }),
+  });
+  const stWith1q = await fetch(base + '/v2/ipad/api/fleet/status', {
+    headers: {authorization: 'Bearer ' + ownerTok},
+  }).then(r => r.json());
+  const h1q = stWith1q.hosts.find(h => h.device_id === 'DESKTOP-1QGT8D6');
+  assert.equal(h1q.stateless_only, true);
+  assert.equal(h1q.worker_ready, true);
+  assert.equal(h1q.pressure_state, 'OPTIMAL');
+  assert.ok(!h1q.capabilities.includes('data_archive'), 'stateless 1Q must never advertise data_archive');
+
+  // Data archive blocked on stateless 1Q, while GPU compute routes directly to 1Q RTX 5070!
+  const archiveRec = await fetch(base + '/v2/ipad/api/fleet/recommend', {
+    method: 'POST',
+    headers: {authorization: 'Bearer ' + ownerTok, 'content-type': 'application/json'},
+    body: JSON.stringify({task_kind: 'data_archive', ram_need_gb: 0.5}),
+  }).then(r => r.json());
+  assert.ok(archiveRec.held_back.some(h => h.device_id === 'DESKTOP-1QGT8D6' && h.reasons.includes('STATELESS_NO_DATA_STORAGE')));
+
+  const gpuRec = await fetch(base + '/v2/ipad/api/fleet/recommend', {
+    method: 'POST',
+    headers: {authorization: 'Bearer ' + ownerTok, 'content-type': 'application/json'},
+    body: JSON.stringify({task_kind: 'gpu_compute', ram_need_gb: 0.5, vram_need_mib: 1536, require_worker: true}),
+  }).then(r => r.json());
+  assert.equal(gpuRec.recommended.device_id, 'DESKTOP-1QGT8D6');
+
+  // Shell / file write kinds strictly rejected on stateless fleet compute queue
+  const badFleetJob = await fetch(base + '/v2/ipad/api/fleet/jobs/dispatch', {
+    method: 'POST',
+    headers: {authorization: 'Bearer ' + offloadAgentTok, 'content-type': 'application/json'},
+    body: JSON.stringify({target_device_id: 'DESKTOP-1QGT8D6', kind: 'exec.shell', payload: {cmd: 'whoami'}}),
+  });
+  assert.equal(badFleetJob.status, 400);
+
+  // Full stateless compute roundtrip: Mac agent dispatches cosine_batch -> 1Q worker polls -> completes -> payload scrubbed
+  const dispatched1q = await fetch(base + '/v2/ipad/api/fleet/jobs/dispatch', {
+    method: 'POST',
+    headers: {authorization: 'Bearer ' + offloadAgentTok, 'content-type': 'application/json'},
+    body: JSON.stringify({
+      kind: 'compute.cosine_batch',
+      payload: {
+        query: [1, 0, 0],
+        candidates: [{id: 'c1', vector: [0.98, 0.2, 0]}, {id: 'c2', vector: [0, 1, 0]}],
+        topK: 1,
+      },
+    }),
+  }).then(r => r.json());
+  assert.equal(dispatched1q.target_device_id, 'DESKTOP-1QGT8D6');
+  assert.equal(dispatched1q.state, 'QUEUED');
+
+  // Cross-device worker spoofing blocked (Mac agent cannot poll 1Q's jobs!)
+  const spoofPoll = await fetch(base + '/v2/ipad/api/fleet/worker/poll', {
+    method: 'POST',
+    headers: {authorization: 'Bearer ' + offloadAgentTok, 'content-type': 'application/json'},
+    body: JSON.stringify({device_id: 'DESKTOP-1QGT8D6'}),
+  });
+  assert.equal(spoofPoll.status, 403);
+
+  const polled1q = await fetch(base + '/v2/ipad/api/fleet/worker/poll', {
+    method: 'POST',
+    headers: {authorization: 'Bearer ' + ownerTok, 'content-type': 'application/json'},
+    body: JSON.stringify({device_id: 'DESKTOP-1QGT8D6'}),
+  }).then(r => r.json());
+  assert.equal(polled1q.job.job_id, dispatched1q.job_id);
+  assert.equal(polled1q.job.state, 'RUNNING');
+
+  const done1q = await fetch(base + '/v2/ipad/api/fleet/jobs/' + dispatched1q.job_id + '/complete', {
+    method: 'POST',
+    headers: {authorization: 'Bearer ' + ownerTok, 'content-type': 'application/json'},
+    body: JSON.stringify({
+      outcome: 'SUCCEEDED',
+      result: {ok: true, backend: 'cuda_rtx5070', ranked: [{id: 'c1', score: 0.9798}]},
+      metrics: {backend: 'cuda_rtx5070', elapsed_ms: 0.42, evaluated: 2},
+    }),
+  }).then(r => r.json());
+  assert.equal(done1q.state, 'SUCCEEDED');
+  assert.equal(done1q.stateless_scrubbed, true);
+  assert.equal(done1q.payload, null, 'transient input payload must be scrubbed after completion');
 });

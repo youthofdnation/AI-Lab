@@ -344,6 +344,7 @@ export function createIpadNodeHandler({store, directory, queue = null, ipadNodes
     let s = auth.session(cookie(request, '__Host-rian_owner'));
     let viaBearer = false;
     let offloadAgentOnly = false;
+    let actorDeviceId = null;
     let dockNodeId = null;
     if (!s) {
       const authHeader = request.headers.get('authorization');
@@ -361,6 +362,7 @@ export function createIpadNodeHandler({store, directory, queue = null, ipadNodes
               s = {tenant: actor.tenantId, owner: ownerId};
               viaBearer = true;
               offloadAgentOnly = true;
+              actorDeviceId = actor.deviceId || null;
             }
           }
         } catch {}
@@ -380,10 +382,11 @@ export function createIpadNodeHandler({store, directory, queue = null, ipadNodes
       if (method === 'GET' && path === '/v2/ipad/api/state') {
         const fleet = ipadNodes.listFleetHealth({tenant: s.tenant, owner: s.owner});
         const sharing = ipadNodes.getSharingSummary({tenant: s.tenant, owner: s.owner});
+        const fleetJobs = ipadNodes.listFleetJobs({tenant: s.tenant, owner: s.owner, limit: 15});
         if (dockNodeId) {
           const ownNodes = ipadNodes.listNodes({tenant: s.tenant, owner: s.owner}).filter(n => n.node_id === dockNodeId);
           const ownJobs = ipadNodes.listJobs({tenant: s.tenant, owner: s.owner, limit: 20}).filter(j => j.node_id === dockNodeId);
-          return json({owner: s.owner, tenant: s.tenant, nodes: ownNodes, jobs: ownJobs, devices: [], fleet, sharing, dock_scoped: true});
+          return json({owner: s.owner, tenant: s.tenant, nodes: ownNodes, jobs: ownJobs, fleet_jobs: fleetJobs, devices: [], fleet, sharing, dock_scoped: true});
         }
         const actor = directory.ownerFromVerifiedSession(s.tenant, s.owner);
         const devices = queue ? queue.devices(actor) : [];
@@ -392,6 +395,7 @@ export function createIpadNodeHandler({store, directory, queue = null, ipadNodes
           tenant: s.tenant,
           nodes: ipadNodes.listNodes({tenant: s.tenant, owner: s.owner}),
           jobs: ipadNodes.listJobs({tenant: s.tenant, owner: s.owner, limit: 20}),
+          fleet_jobs: fleetJobs,
           devices,
           fleet,
           sharing,
@@ -406,11 +410,22 @@ export function createIpadNodeHandler({store, directory, queue = null, ipadNodes
         if (jm && UUID_RE.test(jm[1])) {
           return json(ipadNodes.getJob({tenant: s.tenant, owner: s.owner, jobId: jm[1]}));
         }
+        const fjm = /^\/v2\/ipad\/api\/fleet\/jobs\/([0-9a-f-]{36})$/.exec(path);
+        if (fjm && UUID_RE.test(fjm[1])) {
+          return json(ipadNodes.getFleetJob({tenant: s.tenant, owner: s.owner, jobId: fjm[1]}));
+        }
       }
       if (method === 'POST' && path.startsWith('/v2/ipad/api/')) {
         if (!viaBearer && !sameOrigin(request)) return json({error: 'CROSS_ORIGIN_BLOCKED'}, 403);
-        const agentAllowedPost = new Set(['/v2/ipad/api/dispatch', '/v2/ipad/api/fleet/telemetry', '/v2/ipad/api/fleet/recommend']);
-        if (offloadAgentOnly && !agentAllowedPost.has(path)) return json({error: 'ACCESS_DENIED'}, 403);
+        const isFleetJobComplete = /^\/v2\/ipad\/api\/fleet\/jobs\/([0-9a-f-]{36})\/complete$/.exec(path);
+        const agentAllowedPost = new Set([
+          '/v2/ipad/api/dispatch',
+          '/v2/ipad/api/fleet/telemetry',
+          '/v2/ipad/api/fleet/recommend',
+          '/v2/ipad/api/fleet/jobs/dispatch',
+          '/v2/ipad/api/fleet/worker/poll',
+        ]);
+        if (offloadAgentOnly && !agentAllowedPost.has(path) && !isFleetJobComplete) return json({error: 'ACCESS_DENIED'}, 403);
         const body = await readJson(request);
         if (path === '/v2/ipad/api/fleet/telemetry') {
           if (dockNodeId) return json({error: 'ACCESS_DENIED'}, 403);
@@ -429,6 +444,44 @@ export function createIpadNodeHandler({store, directory, queue = null, ipadNodes
             ramNeedGb: body.ram_need_gb ?? 0.2,
             vramNeedMib: body.vram_need_mib ?? 0,
             excludeDeviceId: body.exclude_device_id || null,
+            requireWorker: Boolean(body.require_worker),
+          }));
+        }
+        if (path === '/v2/ipad/api/fleet/jobs/dispatch') {
+          if (dockNodeId) return json({error: 'ACCESS_DENIED'}, 403);
+          return json(ipadNodes.dispatchFleetJob({
+            tenant: s.tenant,
+            owner: s.owner,
+            targetDeviceId: body.target_device_id || null,
+            sourceDeviceId: body.source_device_id || actorDeviceId || null,
+            kind: body.kind,
+            payload: body.payload || {},
+          }));
+        }
+        if (path === '/v2/ipad/api/fleet/worker/poll') {
+          if (dockNodeId) return json({error: 'ACCESS_DENIED'}, 403);
+          const reqDev = String(body.device_id || actorDeviceId || '');
+          if (offloadAgentOnly && actorDeviceId && reqDev !== actorDeviceId) {
+            return json({error: 'ACCESS_DENIED'}, 403);
+          }
+          return json(ipadNodes.pollFleetWorker({
+            tenant: s.tenant,
+            owner: s.owner,
+            deviceId: reqDev,
+            metrics: body.metrics || null,
+          }));
+        }
+        if (isFleetJobComplete && UUID_RE.test(isFleetJobComplete[1])) {
+          if (dockNodeId) return json({error: 'ACCESS_DENIED'}, 403);
+          return json(ipadNodes.completeFleetJob({
+            tenant: s.tenant,
+            owner: s.owner,
+            jobId: isFleetJobComplete[1],
+            deviceId: offloadAgentOnly ? actorDeviceId : null,
+            outcome: body.outcome,
+            result: body.result ?? null,
+            metrics: body.metrics ?? null,
+            error: body.error ?? null,
           }));
         }
         if (dockNodeId) {
